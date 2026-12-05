@@ -4,7 +4,7 @@
 
 ## 一、日常使用方法（零代码）
 
-1. 在访达（Finder）中进入本项目目录：`/Users/taikangkang/.gemini/antigravity/scratch/astock-lens`
+1. 在访达（Finder）中进入项目根目录。
 2. 双击 **`start.command`**，系统将在 2 秒内启动并自动打开浏览器访问 `http://127.0.0.1:8686`
 3. 首次进入网页后，点击左侧菜单 **「系统设置与监控」**，在「DeepSeek（默认推荐）」卡片粘贴你的 API Key，点击「保存并测试连接」即可开启 AI 研报能力（未填写 Key 时，所有行情、图表与量化五维评分亦可正常使用）。
 
