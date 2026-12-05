@@ -1,0 +1,84 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif;
+  background-color: #f3f5f9;
+  color: #1e293b;
+}
+
+.markdown-body {
+  line-height: 1.78;
+  font-size: 14.5px;
+  color: #1e293b;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4 {
+  color: #0f172a;
+  margin-top: 16px;
+  margin-bottom: 8px;
+}
+
+.markdown-body p {
+  margin: 8px 0;
+}
+
+.markdown-body ul,
+.markdown-body ol {
+  padding-left: 20px;
+}
+
+.markdown-body li {
+  margin: 4px 0;
+}
+
+.markdown-body strong {
+  color: #0f172a;
+}
+
+.md-report-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  background: #fff;
+}
+
+.md-report-table th,
+.md-report-table td {
+  border: 1px solid #e2e8f0;
+  padding: 7px 12px;
+  text-align: left;
+}
+
+.md-report-table th {
+  background: #f8fafc;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.md-report-table tr:nth-child(even) td {
+  background: #fcfdff;
+}
+
+.stock-link {
+  cursor: pointer;
+  color: #1677ff;
+  font-weight: 500;
+  transition: color 0.15s;
+}
+
+.stock-link:hover {
+  color: #0958d9;
+  text-decoration: underline;
+}
+
+.metric-card-sub {
+  font-size: 12px;
+  color: #64748b;
+  margin-top: 4px;
+}

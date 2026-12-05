@@ -1,0 +1,29 @@
+# 预留云服务器部署配置（本机日常使用无需启动 Docker，直接双击 start.command 即可）
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: astock
+      POSTGRES_PASSWORD: change_me_in_prod
+      POSTGRES_DB: astock_lens
+      TZ: Asia/Shanghai
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+
+  astock-lens:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - postgres
+    ports:
+      - "8686:8686"
+    environment:
+      ASTOCK_HOST: "0.0.0.0"
+      ASTOCK_PORT: "8686"
+      ASTOCK_DATABASE_URL: "postgresql+psycopg://astock:change_me_in_prod@postgres:5432/astock_lens"
+    volumes:
+      - ./data:/app/data
+
+volumes:
+  pg_data:
