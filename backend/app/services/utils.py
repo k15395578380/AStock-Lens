@@ -1,7 +1,13 @@
-"""JSON 安全清洗工具：消除 pandas/numpy 的 NaN、Inf 与非原生标量导致的序列化报错。"""
+"""JSON 安全清洗与容错提取工具：
+- clean_json: 消除 pandas/numpy 的 NaN、Inf 与非原生标量导致的序列化报错。
+- extract_json_safely: 使用 JSONDecoder.raw_decode 安全提取模型输出中的首个完整 JSON，
+  彻底避免模型附带前后解释文字导致的 `Extra data: line X column Y` 解析崩溃。
+"""
 from __future__ import annotations
 
+import json
 import math
+import re
 from datetime import date, datetime
 from typing import Any
 
@@ -49,3 +55,33 @@ def safe_round(val: Any, digits: int = 2) -> float | None:
         return round(f, digits)
     except (TypeError, ValueError):
         return None
+
+
+def extract_json_safely(text: Any) -> Any:
+    """从大模型文本回复中安全提取首个合法 JSON 对象或数组，容忍 Markdown 代码块与尾随解释文本。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+
+    # 优先提取 Markdown 代码块中的内容
+    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw, flags=re.IGNORECASE)
+    candidates = [fenced.group(1).strip(), raw] if fenced else [raw]
+
+    decoder = json.JSONDecoder()
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            return json.loads(cand)
+        except Exception:
+            pass
+        # 逐个尝试从 '{' 或 '[' 位置 raw_decode，自动忽略尾部多余解释文本 (Extra data)
+        for m in re.finditer(r"[\{\[]", cand):
+            start = m.start()
+            try:
+                obj, _ = decoder.raw_decode(cand[start:])
+                if isinstance(obj, (dict, list)):
+                    return obj
+            except Exception:
+                continue
+    return None

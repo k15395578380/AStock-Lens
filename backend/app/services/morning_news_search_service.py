@@ -8,7 +8,7 @@ import re
 from datetime import datetime
 from typing import Any
 
-import httpx
+from .http_pool import get_http_client
 from sqlalchemy import desc, select
 
 from ..db import NewsItem, SessionLocal
@@ -51,10 +51,9 @@ def _search_eastmoney_news(keyword: str, limit: int = 8) -> list[dict[str, Any]]
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
         "Referer": "https://so.eastmoney.com/",
     }
-    with httpx.Client(timeout=8.0, follow_redirects=True) as client:
-        resp = client.get(url, params=params, headers=headers)
-        resp.raise_for_status()
-        text = resp.text.strip()
+    resp = get_http_client(follow_redirects=True).get(url, params=params, headers=headers, timeout=8.0)
+    resp.raise_for_status()
+    text = resp.text.strip()
 
     m = re.search(r"^[^(]*\((.*)\)[^)]*$", text, re.S)
     payload = json.loads(m.group(1) if m else text)

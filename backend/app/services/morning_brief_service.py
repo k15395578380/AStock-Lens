@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import Any
 
 import akshare as ak
-import httpx
+from .http_pool import get_http_client
 import pandas as pd
 from sqlalchemy import desc, select
 
@@ -32,6 +32,12 @@ from .data_watchdog import audit_morning_brief
 from .market_calendar import is_trade_date, latest_trade_date
 from .news_service import poll_telegraph_news
 from .review_service import build_market_review_data
+from .scenario_tracker_service import (
+    build_review_verification,
+    get_saved_morning_scenarios,
+    record_morning_scenarios,
+)
+from .style_memory_service import build_few_shot_style_prompt
 from .utils import clean_json, safe_round
 
 log = logging.getLogger(__name__)
@@ -40,7 +46,7 @@ CFG_KEY = "morning_brief_config"
 
 DEFAULT_BRIEF_CONFIG: dict[str, Any] = {
     "column_title": "盘前速递",
-    "subtitle": "晨间客观资讯与盘面三态观察",
+    "subtitle": "晨间客观资讯 · 盘面阶段定调与关键观察",
     "author_tag": "投研服务专席",
     "auto_email_enabled": False,
     "auto_email_time": "08:25",
@@ -98,9 +104,11 @@ def add_custom_morning_news(payload: dict[str, Any]) -> list[dict[str, Any]]:
         "source": str(payload.get("source") or "手工补充线索").strip(),
         "level": "P1",
         "sentiment": str(payload.get("sentiment") or "中性").strip() or "中性",
+        "focus_category": str(payload.get("focus_category") or "产业催化与前瞻").strip(),
         "tags": [],
         "headline": headline,
         "detail": detail,
+        "watchpoint": str(payload.get("watchpoint") or "").strip(),
         "sector": str(payload.get("sector") or _infer_news_sector(f"{headline} {detail}")).strip(),
         "raw_body": detail,
         "default_selected": True,
@@ -114,6 +122,83 @@ def add_custom_morning_news(payload: dict[str, Any]) -> list[dict[str, Any]]:
 def clear_custom_morning_news(today_str: str | None = None) -> list[dict[str, Any]]:
     set_setting(_custom_news_key(today_str), [])
     return []
+
+
+def distill_long_memo_to_morning_news(payload: dict[str, Any]) -> dict[str, Any]:
+    """将粘贴的长篇纪要/研报或整篇公众号早报一键 AI 脱水拆条为多条合规对客资讯入池，并提取定调提示。"""
+    raw_text = str(payload.get("raw_text") or "").strip()
+    source_name = str(payload.get("source") or "早报/纪要脱水").strip() or "早报/纪要脱水"
+    if len(raw_text) < 25:
+        raise ValueError("粘贴内容过短（建议至少 25 字），短线索可直接用手工标题添加")
+
+    sys_prompt = (
+        "你是一位严谨的买方投研编辑。用户粘贴了一段电话会纪要、卖方研报，或整篇财经公众号早报（可能包含多条编号资讯、作者观点、星标引导、二维码、点赞留言等噪音）。\n"
+        "请将其**清洗去噪并拆条脱水**为客观、专业、严守证券合规底线的对客晨报资讯。\n"
+        "【硬性准则】：\n"
+        "1. 彻底剥离公众号广告/星标提示/免责声明/留言区、卖方吹票词、游资黑话、具体个股代码及『空仓/满仓/做空/抄底』等个人喊单口吻；\n"
+        "2. 若原文仅讲 1 件事，输出 1 条；若原文是包含多条要闻的整篇早报，按事件拆分为 2~8 条最具盘前价值的核心资讯（保留硬数据、会议/法案前瞻节点与产业链映射）；\n"
+        "3. 100% 忠于原文事实，严禁编造原文没有的数字；\n"
+        "4. 严格输出 JSON 对象（不要输出多余解释），格式如下：\n"
+        '{"viewpoint_hint": "若原文含作者盘前大盘/仓位观点，转译为1句客观合规的盘面核心矛盾定调（25~65字，不含喊单词）；否则留空字符串", '
+        '"items": [{"headline": "客观简明标题（14~38字，含核心主体与数据）", "detail": "客观事实与核心数据摘要（2~3句，约55~140字）", '
+        '"watchpoint": "1句客观克制的盘前观察点（18~45字，讲清看什么信号或防什么误区）", '
+        '"sector": "涉及行业/产业链方向", "focus_category": "产业催化与前瞻|宏观与政策|海外与大类资产", "sentiment": "利好|中性|利空"}]}'
+    )
+    reply, model_name = llm.chat(
+        messages=[
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": f"待脱水原文：\n{raw_text[:8500]}"},
+        ],
+        scene="morning_client_brief",
+        temperature=0.15,
+    )
+    cleaned = reply.strip()
+    if "```" in cleaned:
+        cleaned = cleaned.split("```json")[-1].split("```")[0].strip() if "```json" in cleaned else cleaned.split("```")[1].strip()
+    parsed = json.loads(cleaned)
+
+    raw_items: list[dict[str, Any]] = []
+    viewpoint_hint = ""
+    if isinstance(parsed, dict):
+        viewpoint_hint = str(parsed.get("viewpoint_hint") or "").strip()
+        if isinstance(parsed.get("items"), list):
+            raw_items = [x for x in parsed["items"] if isinstance(x, dict) and x.get("headline")]
+        elif parsed.get("headline"):
+            raw_items = [parsed]
+    elif isinstance(parsed, list):
+        raw_items = [x for x in parsed if isinstance(x, dict) and x.get("headline")]
+
+    if not raw_items:
+        raise ValueError("AI 脱水解析异常，未提取到有效资讯条目，请重试")
+
+    added_entries: list[dict[str, Any]] = []
+    items_after: list[dict[str, Any]] = []
+    # 逆序插入，保证原顺序排在最前
+    for it in reversed(raw_items[:8]):
+        sentiment = str(it.get("sentiment") or "中性").strip()
+        if sentiment not in ("利好", "中性", "利空"):
+            sentiment = "中性"
+        items_after = add_custom_morning_news({
+            "headline": str(it.get("headline") or "").strip(),
+            "detail": str(it.get("detail") or "").strip(),
+            "watchpoint": str(it.get("watchpoint") or "").strip(),
+            "sector": str(it.get("sector") or "").strip(),
+            "focus_category": str(it.get("focus_category") or "产业催化与前瞻").strip(),
+            "sentiment": sentiment,
+            "source": source_name,
+        })
+        if items_after:
+            added_entries.insert(0, items_after[0])
+
+    return clean_json({
+        "ok": True,
+        "model": model_name,
+        "added_count": len(added_entries),
+        "viewpoint_hint": viewpoint_hint,
+        "distilled": added_entries[0] if added_entries else None,
+        "added_items": added_entries,
+        "items": items_after,
+    })
 
 
 def _fetch_global_overnight_anchors() -> list[dict[str, Any]]:
@@ -152,7 +237,7 @@ def _fetch_global_overnight_anchors() -> list[dict[str, Any]]:
             q_df = cache.cached("morning:proxy_etf", ttl=300, fn=lambda: source.spot_quotes(["513100", "513180", "518880", "511260"]))
             label_map = {"513100": "纳指100映射", "513180": "恒生科技映射", "518880": "国内黄金锚", "511260": "十年国债ETF"}
             if q_df is not None and not q_df.empty:
-                for _, r in q_df.iterrows():
+                for r in q_df.to_dict("records"):
                     c = str(r["code"]).zfill(6)
                     anchors.append({
                         "name": label_map.get(c, c),
@@ -198,10 +283,9 @@ OVERSEAS_TENCENT_TARGETS: list[dict[str, str]] = [
 def _fetch_tx_overseas_minute(item: dict[str, str]) -> dict[str, Any] | None:
     """通过腾讯极速接口获取美股三大指数与港股恒指/恒科真实 1 分钟级分时走势（零东财限流）。"""
     code = item["code"]
-    with httpx.Client(timeout=8.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
-        resp = client.get(item["url"])
-        resp.raise_for_status()
-        payload = resp.json()
+    resp = get_http_client().get(item["url"], headers={"User-Agent": "Mozilla/5.0"}, timeout=8.0)
+    resp.raise_for_status()
+    payload = resp.json()
 
     node = (payload.get("data") or {}).get(code) or {}
     m_data = (node.get("data") or {}).get("data") or []
@@ -326,7 +410,7 @@ def _yesterday_industry_rank(rev: dict[str, Any] | None = None) -> dict[str, lis
         if df is None or df.empty or "pct" not in df.columns:
             return {"top": [], "bottom": []}
         d = df[["name", "pct"]].dropna().sort_values("pct", ascending=False)
-        rows = [{"name": str(r["name"]), "pct": safe_round(r["pct"], 2)} for _, r in d.iterrows()]
+        rows = [{"name": str(n), "pct": safe_round(p, 2)} for n, p in zip(d["name"], d["pct"])]
         if not any(abs(r.get("pct") or 0) > 0.01 for r in rows):
             return {"top": [], "bottom": []}
         res = {"top": rows[:5], "bottom": list(reversed(rows[-5:]))}
@@ -528,7 +612,7 @@ def _fetch_today_macro_events(today_str: str) -> list[dict[str, Any]]:
             c_area = next((c for c in df.columns if "地区" in str(c) or "国家" in str(c)), None)
             c_ev = next((c for c in df.columns if "事件" in str(c) or "指标" in str(c)), None)
             c_imp = next((c for c in df.columns if "重要" in str(c)), None)
-            for _, r in df.iterrows():
+            for r in df.to_dict("records"):
                 area = str(r.get(c_area) or "") if c_area else ""
                 if area and not any(k in area for k in ("中国", "美国", "欧元")):
                     continue
@@ -548,25 +632,64 @@ def _fetch_today_macro_events(today_str: str) -> list[dict[str, Any]]:
     return events
 
 
-def _client_friendly_tone(temp: int, turnover_yi: float | None, themes: list[str]) -> dict[str, str]:
-    """将内部盘面温度转化为专业、稳健、合规的对客投顾表述。"""
-    t_str = f"两市成交额约 {turnover_yi} 亿元" if turnover_yi else "市场交投保持结构性分化"
-    th_str = "、".join(themes[:3]) if themes else "高股息红利与科技成长主线"
+def _build_rule_morning_verdict(
+    temp: int,
+    turnover_yi: float | None,
+    diff_pct: float | None,
+    sh_pct: float,
+    themes: list[str],
+    anchors: list[dict[str, Any]],
+    selected_news: list[dict[str, Any]],
+    today_events: list[dict[str, Any]],
+) -> tuple[str, str, list[str], str]:
+    """生成黄金三段式（当前盘面定调 + 今日核心变量 + 关键观察路标），不凑绿黄红三态、不两头和稀泥。"""
+    t_str = f"成交约 {turnover_yi:.0f} 亿元" if turnover_yi else "交投结构分化"
+    th_str = "、".join(themes[:3]) if themes else "高股息红利与核心科技"
+    vd = float(diff_pct) if diff_pct is not None else 0.0
 
-    if temp >= 72:
-        mood = "市场交投情绪偏积极，做多热情较高，但也需留意短期一致预期升温后的获利盘消化压力。"
-        action = "持仓结构上建议保持均衡，顺势持有核心优质筹码，避免在日内情绪高点盲目追涨后排弹性品种。"
-    elif temp >= 48:
-        mood = f"{t_str}，指数整体运行平稳，盘面呈现典型的『轻指数、重结构』行业轮动特征（近期活跃方向集中于 {th_str}）。"
-        action = "操作上宜采取『买跌不追高』的逆向节奏，利用盘中分歧低吸具备现金流或订单支撑的龙头资产。"
-    elif temp >= 30:
-        mood = f"{t_str}，市场风险偏好阶段性趋于审慎，资金向高确定性、低波动防御方向聚拢。"
-        action = "建议优先以高股息红利与高等级债基筑牢底仓安全垫，耐心等待成交量放大与产业催化信号明朗。"
+    # 1. 当前盘面定调（态度鲜明地钉死当前水温与总基调）
+    if sh_pct <= -0.7 or temp < 34:
+        vol_hint = "放量释放调整压力" if vd >= 6 else "尚未出现极致缩量平衡点与恐慌盘彻底出清"
+        stage_verdict = (
+            f"上一交易日市场明显调整（{t_str}，情绪温度 {temp}℃），当前{vol_hint}，"
+            "短期仍处于消化利空与等待企稳信号的休整观望窗口，操作上不急于左侧盲目接飞刀。"
+        )
+    elif temp >= 70:
+        stage_verdict = (
+            f"市场交投情绪处于高位活跃区（{t_str}，情绪温度 {temp}℃），做多共识较强但局部一致预期偏满，"
+            "当前处于去弱留强阶段，宜顺势持有核心底仓、忌在早盘一致高开时追高后排。"
+        )
     else:
-        mood = f"{t_str}，短期避险情绪宣泄较为充分，市场进入缩量筑底与估值性价比修复区间。"
-        action = "底部区域切忌受短期情绪干扰盲目恐慌杀跌，优质资产赔率正在抬升，宜保持定力分批布局。"
+        stage_verdict = (
+            f"当前大盘处于存量震荡与结构轮动阶段（{t_str}，情绪温度 {temp}℃，活跃方向集中在 {th_str}），"
+            "指数上下空间受量能约束，整体宜保持『重结构催化、买分歧不追一致』的稳健节奏。"
+        )
 
-    return {"mood": mood, "action": action, "themes_text": th_str}
+    # 2. 今日核心变量（只抓隔夜最大外盘扰动 + 今日最重磅资讯/日历）
+    var_parts: list[str] = []
+    movers = [a for a in anchors if a.get("pct") is not None]
+    if movers:
+        big = max(movers, key=lambda x: abs(float(x["pct"])))
+        var_parts.append(f"隔夜 {big['name']} {'+' if big['pct'] > 0 else ''}{big['pct']}% 对 A 股映射板块的开盘情绪传导")
+    if selected_news:
+        var_parts.append(f"核心消息面聚焦「{selected_news[0]['headline'][:34]}」")
+    if today_events:
+        e0 = today_events[0]
+        var_parts.append(f"今日日历关注 {e0.get('time', '')} {e0.get('region', '')}{e0.get('event', '')}".strip())
+    key_variables = "；".join(var_parts[:2]) + "。" if var_parts else "隔夜外围消息面相对平稳，今日核心变量回归场内成交量能变化与主线资金回流力度。"
+
+    # 3. 关键观察与应对路标（只给真正值得盯的 2~3 个硬信号）
+    if sh_pct <= -0.7 or temp < 34:
+        watch_signals = [
+            f"企稳信号确认：观察早盘抛压释放后能否缩量企稳，或由宽基 ETF 及 {th_str} 放量带动上涨家数回升，未见企稳信号前保持耐心观望。",
+            "仓位应对节奏：红利低波底仓保持定力不动；高波动成长方向耐心等待重要事件靴子落地或右侧放量承接后再择机布局。",
+        ]
+    else:
+        watch_signals = [
+            f"量能与主线验证：盯紧早盘前 30 分钟量能较昨日（{f'{turnover_yi:.0f}亿' if turnover_yi else '基准量'}）是否有效放大，以及【{th_str}】有无实质订单/政策增量支撑。",
+            "盘中应对节奏：红利收息底仓稳健持有；弹性方向仅在分歧回踩且承接有力时择优关注，严防对纯概念脉冲的日内追高。",
+        ]
+    return stage_verdict, key_variables, watch_signals, th_str
 
 
 def _compose_structured_client_copy(
@@ -577,7 +700,7 @@ def _compose_structured_client_copy(
     rev: dict[str, Any],
     today_events: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """生成零延迟、100% 合规得体的三套默认对客沟通成品。"""
+    """生成零延迟、100% 合规且观点鲜明的三套默认对客沟通成品（黄金三段式）。"""
     col_title = cfg.get("column_title") or "盘前速递"
     footer = cfg.get("compliance_footer") or DEFAULT_BRIEF_CONFIG["compliance_footer"]
 
@@ -595,18 +718,41 @@ def _compose_structured_client_copy(
     idxs = rev.get("indices") or []
     idx_parts = [f"{x['name']} {'+' if (x.get('pct') or 0) > 0 else ''}{x.get('pct')}%" for x in idxs[:3] if x.get("pct") is not None]
     idx_line = "、".join(idx_parts) if idx_parts else "主要宽基指数窄幅震荡"
+    sh_node = next((x for x in idxs if "上证" in str(x.get("name"))), {})
+    sh_pct = float(sh_node.get("pct") or 0.0)
     temp = int((rev.get("sentiment") or {}).get("temperature") or 50)
     turnover_yi = rev.get("total_turnover_yi")
+    diff_pct = rev.get("turnover_diff_pct")
     themes = [x.get("name") for x in (rev.get("main_themes") or [])[:3] if x.get("name")]
-    tone = _client_friendly_tone(temp, turnover_yi, themes)
 
-    # 3. 核心资讯提炼（清晰标题 + 具体内容 + 涉及行业/方向 + 时间来源溯源）
+    rule_verdict, rule_vars, rule_signals, themes_text = _build_rule_morning_verdict(
+        temp=temp,
+        turnover_yi=turnover_yi,
+        diff_pct=diff_pct,
+        sh_pct=sh_pct,
+        themes=themes,
+        anchors=anchors,
+        selected_news=selected_news,
+        today_events=today_events,
+    )
+
+    saved_m = get_saved_morning_scenarios(date_label) or {}
+    if str(saved_m.get("source_mode") or "") in ("custom", "ai") and (saved_m.get("stage_verdict") or saved_m.get("watch_signals")):
+        stage_verdict = str(saved_m.get("stage_verdict") or rule_verdict).strip()
+        key_variables = str(saved_m.get("key_variables") or rule_vars).strip()
+        watch_signals = [str(x).strip() for x in (saved_m.get("watch_signals") or []) if str(x).strip()] or rule_signals
+    else:
+        stage_verdict, key_variables, watch_signals = rule_verdict, rule_vars, rule_signals
+
+    # 3. 核心资讯提炼
     news_lines = []
     for i, n in enumerate(selected_news[:5]):
         s_tag = "📈[偏暖]" if n.get("sentiment") == "利好" else "⚠️[审慎]" if n.get("sentiment") == "利空" else "📌[重点]" if n.get("level") == "P1" else "•"
         line = f"{i+1}. {s_tag} {n['headline']}"
         if n.get("detail"):
             line += f"\n   具体内容：{n['detail']}"
+        if n.get("watchpoint"):
+            line += f"\n   盘前观察：{n['watchpoint']}"
         if n.get("sector"):
             line += f"\n   涉及行业/方向：{n['sector']}"
         src_str = str(n.get("source") or "公开电报").strip()
@@ -622,24 +768,34 @@ def _compose_structured_client_copy(
         ev_items = [f"{e['time']} {e['region']}{e['event']}" for e in today_events[:3]]
         ev_line = "\n📅 【今日重点日历】：" + "；".join(ev_items)
 
-    # 形态 A：微信精炼晨报（带重点高亮符号，一键复制直发）
+    sig_lines = "\n".join(f"{idx + 1}. {s}" for idx, s in enumerate(watch_signals[:3]))
+
+    from .compliance_guard import build_morning_card_hero
+
+    card_hero = build_morning_card_hero(
+        anchors=anchors,
+        prev_turnover_yi=turnover_yi,
+        top_sectors=[x.strip() for x in str(themes_text or "").split("、") if x.strip()],
+    )
+
+    # 形态 A：微信精炼晨报（黄金三段式：阶段定调 -> 核心变量 -> 关键观察路标）
     wechat_short = (
-        f"【{col_title}｜{date_label} 晨间视点】\n"
-        f"━━━━━━━━━━━━━━\n"
+        f"【{card_hero['headline']}】\n"
+        f"{col_title}｜{date_label}\n"
         f"🔴 【今日 30 秒核心看点】\n"
         f"▸ 外盘映射：{anc_line}\n"
         f"▸ 量价定格：上一交易日 {idx_line}"
         + (f"（成交额约 {turnover_yi} 亿）" if turnover_yi else "")
-        + f"\n▸ 活跃主线：{tone['themes_text']}\n\n"
-        f"📰 【昨夜今晨重点资讯（客观事实）】\n"
+        + f"\n▸ 活跃主线：{themes_text}\n\n"
+        f"🎯 【当前盘面定调】\n"
+        f"{stage_verdict}\n\n"
+        f"⚡ 【今日核心变量】\n"
+        f"{key_variables}\n\n"
+        f"👀 【关键观察与应对路标】\n"
+        f"{sig_lines}\n\n"
+        f"📰 【昨夜今晨重点资讯】\n"
         + "\n".join(news_lines)
-        + f"{ev_line}\n\n"
-        f"📊 【市场传导解读】\n"
-        f"{tone['mood']}\n\n"
-        f"🎯 今日三态观察锚点\n"
-        f"🟢 乐观情形：若早盘放量且【{tone['themes_text']}】延续净流入、指数稳住近期平台，以横代跌则有望打开上行空间；\n"
-        f"🟡 基准情形：量能维持、题材轮动，{tone['action']}\n"
-        f"🔴 审慎情形：若横不住并跌破近期平台，需警惕高位板块拥挤度回吐与汇率波动带来的回调风险。\n"
+        + f"{ev_line}\n"
         f"━━━━━━━━━━━━━━\n"
         f"💡 {footer}"
     )
@@ -651,7 +807,7 @@ def _compose_structured_client_copy(
         f"近期盘面越是震荡轮动，低估值高股息资产的压舱石价值越突出；操作上建议安心持有收息底仓，若遇大盘情绪波动带来回调，反而是按目标股息率分批增配的舒适窗口。"
     )
     growth_talk = (
-        f"您好！跟您同步一下今天盘前重点关注的信息：隔夜海外科技与宏观表现（{anc_line}），近期市场围绕【{tone['themes_text']}】等成长方向交投较为活跃。"
+        f"您好！跟您同步一下今天盘前重点关注的信息：隔夜海外科技与宏观表现（{anc_line}），近期市场围绕【{themes_text}】等成长方向交投较为活跃。"
         f"对于咱们关注的【硬科技与成长进取仓位】，现阶段最关键的是区分『有真实订单/财报增速支撑的龙头』与『纯情绪跟风概念』。"
         f"今日盘中建议重点观察两市成交量能配合度：若量能温和放大可继续持有核心品种让利润奔跑；但若局部成交过热拥挤冲高乏力，不建议在日内高点盲目追涨加仓，保持『底仓+机动仓』进退有度更稳妥。"
     )
@@ -659,9 +815,10 @@ def _compose_structured_client_copy(
     # 形态 C：洁净晨报卡片结构（供视觉导出）
     card_spec = {
         "header_title": col_title,
-        "subtitle": cfg.get("subtitle") or "晨间客观资讯与盘面三态观察",
+        "subtitle": cfg.get("subtitle") or "晨间客观资讯 · 盘面阶段定调与关键观察",
         "author_tag": cfg.get("author_tag") or "投研服务专席",
         "date_str": date_label,
+        "card_hero": card_hero,
         "anchors": anchors[:6],
         "facts_bullets": [n["headline"] for n in selected_news[:4]],
         "news_items": [
@@ -669,18 +826,16 @@ def _compose_structured_client_copy(
                 "tag": "重点" if n.get("level") == "P1" else (n.get("sentiment") or "资讯"),
                 "title": n["headline"],
                 "detail": n.get("detail") or "",
+                "watchpoint": n.get("watchpoint") or "",
                 "sector": n.get("sector") or "宏观与市场综合",
                 "pub_time": n.get("pub_time") or "",
                 "source": n.get("source") or "公开电报",
             }
             for n in selected_news[:5]
         ],
-        "interpretation": f"上一交易日 {idx_line}。{tone['mood']}",
-        "scenarios": [
-            {"tag": "🟢 乐观情形", "tone": "green", "desc": f"若早盘放量且【{tone['themes_text']}】延续净流入、指数稳住近期平台，以横代跌则有望打开上行空间。"},
-            {"tag": "🟡 基准情形", "tone": "yellow", "desc": f"量能维持、题材轮动，{tone['action']}"},
-            {"tag": "🔴 审慎情形", "tone": "red", "desc": "若横不住并跌破近期平台，需警惕高位板块拥挤度回吐与汇率波动带来的回调风险。"},
-        ],
+        "stage_verdict": stage_verdict,
+        "key_variables": key_variables,
+        "watch_signals": watch_signals[:3],
         "compliance_footer": footer,
     }
 
@@ -698,12 +853,15 @@ def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
     if force:
         cache.set("morning:overseas_intraday:tx_v2", None, -1)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+    from .ipo_radar_service import get_today_ipo_banner
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         f_intra = pool.submit(_fetch_overseas_intraday)
         f_anc = pool.submit(_fetch_global_overnight_anchors)
         f_news = pool.submit(_fetch_overnight_public_news, 30, force, force)
         f_rev = pool.submit(build_market_review_data, None, False)
         f_cal = pool.submit(_fetch_today_macro_events, today_str)
+        f_ipo = pool.submit(get_today_ipo_banner)
 
         intraday = f_intra.result()
         anchors = f_anc.result()
@@ -713,6 +871,10 @@ def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
         except Exception:
             rev = {}
         today_events = f_cal.result()
+        try:
+            ipo_today_banner = f_ipo.result()
+        except Exception:
+            ipo_today_banner = {"has_events": False, "summary_line": "", "items": []}
         ind_rank = _yesterday_industry_rank(rev)
 
     # 若东财全球快照受限，自动用腾讯真实分时收盘快照补齐外盘锚点
@@ -737,6 +899,15 @@ def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
     selected = [n for n in news_list if n.get("default_selected")] or news_list[:5]
     key_points = _build_key_points(intraday, anchors, selected, rev, ind_rank)
     drafts = _compose_structured_client_copy(cfg, today_str, anchors, selected, rev, today_events)
+    spec = drafts["card_spec"]
+    record_morning_scenarios(
+        trade_date=today_str,
+        stage_verdict=spec.get("stage_verdict") or "",
+        key_variables=spec.get("key_variables") or "",
+        watch_signals=spec.get("watch_signals") or [],
+        source_mode="rule",
+    )
+    prior_verification = build_review_verification(rev) if rev else None
 
     payload_out = {
         "today_date": today_str,
@@ -748,6 +919,8 @@ def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
         "overnight_news": news_list,
         "ai_pending": ai_pending,
         "today_events": today_events,
+        "ipo_today_banner": ipo_today_banner,
+        "prior_verification": prior_verification,
         "yesterday_snapshot": {
             "indices": (rev.get("indices") or [])[:4],
             "total_turnover_yi": rev.get("total_turnover_yi"),
@@ -756,6 +929,7 @@ def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
             "industry_rank": ind_rank,
         },
         "drafts": drafts,
+        "card_hero": spec.get("card_hero"),
     }
     payload_out["watchdog"] = audit_morning_brief(payload_out)
     return clean_json(payload_out)
@@ -785,32 +959,35 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
                 "sentiment": n.get("sentiment") or "中性",
                 "title": n["headline"],
                 "raw_body": n.get("raw_body") or n.get("detail") or n["headline"],
+                "watchpoint": n.get("watchpoint") or "",
                 "sector_hint": n.get("sector") or "宏观与市场综合",
             }
             for n in picked_news
         ],
         "上一交易日A股收盘客观快照": ws["yesterday_snapshot"],
         "今日重点财经日历": ws["today_events"],
-        "投顾今日特别想向客户强调的侧重点": custom_focus or "保持客观稳健，兼顾红利底仓客户与硬科技成长客户心理",
+        "投顾今日一句话定调与侧重点": custom_focus or "鲜明指出当前盘面所处阶段与今日最大新变量，只给真正关键的观察与应对信号，绝不和稀泥凑三态",
         "合规尾巴": cfg["compliance_footer"],
     }
 
     sys_prompt = (
-        "你是一位资深私人银行首席投资顾问，负责在每天开盘前为投顾撰写专业、客观、得体、严守合规底线的对客沟通材料。\n"
-        "【硬性认识论与合规准则】：\n"
-        "1. 严禁出现任何游资黑话（如核按钮、割肉、杀猪盘、梭哈等）、严禁直接推荐具体个股代码或承诺涨跌收益、严禁编造输入卷宗之外的数据；\n"
-        "2. 严格区分【已发生的隔夜客观事实】、【传导逻辑解读】与【今日盘面待验证观察信号】，同时保留上行催化与潜在波动风险的双边提示；\n"
-        "3. 针对每条勾选的核心资讯，必须写清楚『清晰标题 + 政策/事件具体内容（完整说清来龙去脉与关键数据，不截断）+ 涉及行业/方向 + 原始出处与发布时间（必须严格照抄输入的 source 和 pub_time，确保可溯源）』；\n"
-        "4. 请严格输出 JSON 对象（不要用代码块包裹以外的多余解释），包含以下 4 个字段：\n"
-        "   - `wechat_short`: 适合一键复制发微信群/朋友圈的精炼晨报（450~650字，带清晰标题『【" + col_title + "｜日期】』、分段图标，其中『昨夜今晨重点资讯』每条必须包含标题、具体内容、涉及行业/方向及『出处：source · pub_time』；并且**必须原样包含以下三态观察锚点段落标题与三行图标**：\n"
-        "     🎯 今日三态观察锚点\n"
-        "     🟢 乐观情形：...\n"
-        "     🟡 基准情形：...\n"
-        "     🔴 审慎情形：...\n"
-        "     最后附上合规尾巴）；\n"
-        "   - `dividend_client_script`: 面向持有『银行/水电/红利低波』稳健收息型客户的 1对1 微信/电话沟通话术（约180~240字，温和有定力）；\n"
-        "   - `growth_client_script`: 面向持有『半导体/AI算力/新能源』进取成长型客户的 1对1 微信/电话沟通话术（约180~240字，讲清产业逻辑与拥挤度风控节奏）；\n"
-        "   - `card_news`: 数组（对应勾选的核心资讯，最多5条），每条为 {\"id\": 原新闻id, \"tag\": \"重点/偏暖/审慎/资讯\", \"title\": \"清晰简明的资讯标题\", \"detail\": \"政策或事件的具体内容（2~3句完整说清主体、动作与关键数据）\", \"sector\": \"涉及行业/方向\"}。"
+        "你是一位实战派买方首席与资深私人银行投顾主编，负责在开盘前撰写干脆、说人话、有明确主心骨且严守证券合规底线的《盘前速递》。\n"
+        "【硬性写作与合规准则】：\n"
+        "1. 严禁出现游资黑话、严禁推荐具体个股代码或『空仓/满仓/做空/抄底』等个人单边喊单词、严禁编造输入之外的数据；\n"
+        "2. **彻底废除涨跌平两头堵的绿/黄/红三态套话**！采用实战黄金三段式：\n"
+        "   - `stage_verdict`（🎯 当前盘面定调）：1~2句话（40~85字）态度鲜明地钉死市场当前所处位置、水温与总应对基调（例如急跌后未见恐慌出清与极致缩量则明确提示仍处休整观望窗口，不急于左侧抢反弹）；\n"
+        "   - `key_variables`（⚡ 今日核心变量）：1~2句话（35~80字）只抓今天最影响盘面定价的 1~2 个核心增量变化（如外盘异动/交易机制变化、重磅会议或数据节点），不面面俱到；\n"
+        "   - `watch_signals`（👀 关键观察与应对路标）：数组（1~3条字符串，每条28~60字，不带序号前缀），按需给出真正值得盯的企稳/突破确认条件、主线政策/订单验证层次及仓位应对节奏；\n"
+        "3. 针对每条勾选的核心资讯，写清『标题 + 具体内容 + 盘前观察点 + 涉及行业/方向 + 出处与时间（照抄输入）』；\n"
+        "4. 请严格输出 JSON 对象（无多余解释），包含以下 7 个字段：\n"
+        "   - `stage_verdict`: 字符串\n"
+        "   - `key_variables`: 字符串\n"
+        "   - `watch_signals`: 字符串数组（1~3条）\n"
+        "   - `wechat_short`: 适合一键复制发微信群的精炼晨报（450~680字，带标题『【" + col_title + "｜日期 晨间视点】』，**必须与上面三段式完全一致**，依次包含 `🎯 【当前盘面定调】`、`⚡ 【今日核心变量】`、`👀 【关键观察与应对路标】` 以及 `📰 【昨夜今晨重点资讯】`，最后附合规尾巴）；\n"
+        "   - `dividend_client_script`: 面向稳健红利收息型客户的 1对1 沟通话术（180~240字）；\n"
+        "   - `growth_client_script`: 面向进取科技成长型客户的 1对1 沟通话术（180~240字）；\n"
+        "   - `card_news`: 数组（对应勾选资讯，最多6条），每条含 `id`、`tag`、`title`、`detail`、`watchpoint`、`sector`。"
+        + build_few_shot_style_prompt(scene_type="盘前早报", max_examples=2)
     )
 
     raw_text, model_name = llm.chat(
@@ -839,7 +1016,7 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
     raw_card_news = parsed.get("card_news")
     card_news: list[dict[str, Any]] = []
     if isinstance(raw_card_news, list) and raw_card_news:
-        for idx, item in enumerate(raw_card_news[:5]):
+        for idx, item in enumerate(raw_card_news[:6]):
             if not isinstance(item, dict):
                 continue
             orig = by_id.get(item.get("id")) or (picked_news[idx] if idx < len(picked_news) else None)
@@ -847,6 +1024,7 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
                 "tag": item.get("tag") or ("重点" if orig and orig.get("level") == "P1" else (orig.get("sentiment") if orig else "资讯")),
                 "title": item.get("title") or (orig["headline"] if orig else ""),
                 "detail": item.get("detail") or (orig.get("detail") if orig else ""),
+                "watchpoint": item.get("watchpoint") or (orig.get("watchpoint") if orig else ""),
                 "sector": item.get("sector") or (orig.get("sector") if orig else "宏观与市场综合"),
                 "pub_time": (orig.get("pub_time") if orig else "") or "",
                 "source": (orig.get("source") if orig else "") or "公开电报",
@@ -858,25 +1036,48 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
                 "tag": "重点" if n.get("level") == "P1" else (n.get("sentiment") or "资讯"),
                 "title": n["headline"],
                 "detail": n.get("detail") or "",
+                "watchpoint": n.get("watchpoint") or "",
                 "sector": n.get("sector") or "宏观与市场综合",
                 "pub_time": n.get("pub_time") or "",
                 "source": n.get("source") or "公开电报",
             }
-            for n in picked_news[:5]
+            for n in picked_news[:6]
         ]
 
+    import re as _re
+
+    def _clean_sig(s: Any) -> str:
+        return _re.sub(r"^[\d①②③④•·.\s、]+", "", str(s or "").strip()).strip()
+
+    out_verdict = str(parsed.get("stage_verdict") or ws["drafts"]["card_spec"].get("stage_verdict") or "").strip()
+    out_vars = str(parsed.get("key_variables") or ws["drafts"]["card_spec"].get("key_variables") or "").strip()
+    raw_sigs = parsed.get("watch_signals")
+    if isinstance(raw_sigs, list):
+        out_sigs = [_clean_sig(x) for x in raw_sigs if _clean_sig(x)][:3]
+    else:
+        out_sigs = ws["drafts"]["card_spec"].get("watch_signals") or []
+
+    if out_verdict or out_sigs:
+        record_morning_scenarios(
+            trade_date=str(ws.get("today_date") or datetime.now().strftime("%Y-%m-%d")),
+            stage_verdict=out_verdict,
+            key_variables=out_vars,
+            watch_signals=out_sigs,
+            source_mode="ai",
+        )
+
     final_wechat = parsed.get("wechat_short") or ws["drafts"]["wechat_short"]
-    if "今日三态观察锚点" not in final_wechat:
-        default_anchor = (
-            "\n\n🎯 今日三态观察锚点\n"
-            "🟢 乐观情形：指数在当前位置稳住并延续放量，主线继续净流入，有望打开上行空间；\n"
-            "🟡 基准情形：量能维持、题材轮动，指数窄幅震荡消化获利盘；\n"
-            "🔴 审慎情形：若横不住并跌破近期平台，需警惕高位板块拥挤度回吐与回调风险。"
+    if "当前盘面定调" not in final_wechat and "盘面阶段定调" not in final_wechat:
+        sig_txt = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(out_sigs))
+        verdict_block = (
+            f"\n\n🎯 【当前盘面定调】\n{out_verdict}\n\n"
+            f"⚡ 【今日核心变量】\n{out_vars}\n\n"
+            f"👀 【关键观察与应对路标】\n{sig_txt}"
         )
         if "━━━━━━━━━━━━━━\n💡" in final_wechat:
-            final_wechat = final_wechat.replace("━━━━━━━━━━━━━━\n💡", f"{default_anchor.lstrip()}\n━━━━━━━━━━━━━━\n💡", 1)
+            final_wechat = final_wechat.replace("━━━━━━━━━━━━━━\n💡", f"{verdict_block.lstrip()}\n━━━━━━━━━━━━━━\n💡", 1)
         else:
-            final_wechat = f"{final_wechat.rstrip()}{default_anchor}"
+            final_wechat = f"{final_wechat.rstrip()}{verdict_block}"
 
     return clean_json({
         "model": model_name,
@@ -885,6 +1086,9 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
         "dividend_client_script": parsed.get("dividend_client_script") or ws["drafts"]["dividend_client_script"],
         "growth_client_script": parsed.get("growth_client_script") or ws["drafts"]["growth_client_script"],
         "card_news": card_news,
+        "stage_verdict": out_verdict,
+        "key_variables": out_vars,
+        "watch_signals": out_sigs,
     })
 
 
@@ -945,33 +1149,40 @@ def send_morning_brief_email(manual: bool = False, custom_text: str | None = Non
 
 
 def polish_morning_viewpoint(payload: dict[str, Any]) -> dict[str, Any]:
-    """根据投顾自己填写的市场传导观点与绿黄红三态观察，调用 AI 润色为专业、合规、简洁的对客书面表达。"""
-    interpretation = str(payload.get("interpretation") or "").strip()
-    optimistic = str(payload.get("optimistic") or "").strip()
-    base = str(payload.get("base") or "").strip()
-    cautious = str(payload.get("cautious") or "").strip()
-    if not any((interpretation, optimistic, base, cautious)):
-        raise ValueError("请先填写至少一项核心观点或三态观察内容，再进行 AI 润色")
+    """根据投顾填写的一句话想法或黄金三段式草稿（阶段定调 / 核心变量 / 观察路标），调用 AI 润色为干脆、合规、有主心骨的对客书面表达。"""
+    import re
+
+    stage_verdict = str(payload.get("stage_verdict") or payload.get("interpretation") or "").strip()
+    key_variables = str(payload.get("key_variables") or "").strip()
+    raw_signals = payload.get("watch_signals")
+    if isinstance(raw_signals, list):
+        sig_list = [str(x).strip() for x in raw_signals if str(x or "").strip()]
+    elif isinstance(raw_signals, str) and raw_signals.strip():
+        sig_list = [ln.strip() for ln in raw_signals.splitlines() if ln.strip()]
+    else:
+        sig_list = []
+
+    if not any((stage_verdict, key_variables, sig_list)):
+        raise ValueError("请先填写至少一项盘面定调、核心变量或观察信号，再进行 AI 润色")
 
     ws = get_morning_brief_workspace(force=False)
     facts_ctx = {
         "今日日期": ws.get("today_date"),
         "隔夜外盘": [(a.get("name"), a.get("pct")) for a in (ws.get("global_anchors") or [])[:5]],
         "上一交易日快照": ws.get("yesterday_snapshot"),
-        "投顾原始观点": {
-            "市场传导逻辑": interpretation,
-            "乐观情形": optimistic,
-            "基准情形": base,
-            "审慎情形": cautious,
+        "投顾原始输入": {
+            "当前盘面定调": stage_verdict,
+            "今日核心变量": key_variables,
+            "关键观察与应对路标": sig_list,
         },
     }
     sys_prompt = (
-        "你是一位资深私人银行首席投资顾问。投顾已经写好了今日盘前对客长卡的核心观点与三态观察，请帮他润色成专业、克制、通顺、符合证券合规规范的对客表达。\n"
+        "你是一位实战派买方首席与私人银行投顾主编。请将投顾填写的盘前原始想法，润色补全为干脆、说人话、有明确主心骨且符合证券合规规范的【黄金三段式观点】。\n"
         "【硬性要求】：\n"
-        "1. 必须忠实保留投顾原有的判断方向与核心意思，不得篡改立场或编造未提及的数据；\n"
-        "2. 严禁出现游资黑话、具体个股代码或承诺收益词汇；\n"
-        "3. 严禁输出多余解释，严格返回 JSON 对象，包含 4 个字符串字段：\n"
-        '   {"interpretation": "市场传导逻辑（1~2句，约45~85字）", "optimistic": "🟢乐观情形（1句，约25~55字，不带标签前缀）", "base": "🟡基准情形（1句，约25~55字，不带标签前缀）", "cautious": "🔴审慎情形（1句，约25~55字，不带标签前缀）"}'
+        "1. 忠实保留投顾原有的判断立场（若投顾只写了简短定调，请结合今日外盘与昨日快照补全核心变量与 2~3 条关键观察信号）；\n"
+        "2. 将『空仓/满仓/抄底/做空』等个人口语自然转译为合规专业的机构表达，严禁出现游资黑话、具体个股代码或涨跌收益承诺；\n"
+        "3. 严禁写成涨跌平两头堵的和稀泥废话，严格返回 JSON 对象：\n"
+        '{"stage_verdict": "🎯当前盘面定调（1~2句，40~85字）", "key_variables": "⚡今日核心变量（1~2句，35~80字）", "watch_signals": ["观察与应对信号1（28~60字，不带序号）", "观察与应对信号2"]}'
     )
     raw_text, model_name = llm.chat(
         messages=[
@@ -979,7 +1190,7 @@ def polish_morning_viewpoint(payload: dict[str, Any]) -> dict[str, Any]:
             {"role": "user", "content": json.dumps(facts_ctx, ensure_ascii=False, indent=2)},
         ],
         scene="morning_client_brief",
-        temperature=0.25,
+        temperature=0.2,
     )
     cleaned = raw_text.strip()
     if "```" in cleaned:
@@ -988,14 +1199,24 @@ def polish_morning_viewpoint(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("AI 润色返回格式异常")
 
-    def _strip_prefix(s: str) -> str:
-        import re
-        return re.sub(r"^[🟢🟡🔴🔵🟠\s]*(?:乐观情形|基准情形|审慎情形)[：:]*\s*", "", str(s or "").strip()).strip()
+    out_verdict = str(parsed.get("stage_verdict") or stage_verdict).strip()
+    out_vars = str(parsed.get("key_variables") or key_variables).strip()
+    p_sigs = parsed.get("watch_signals")
+    if isinstance(p_sigs, list):
+        out_sigs = [re.sub(r"^[\d①②③④•·.\s、]+", "", str(x).strip()).strip() for x in p_sigs if str(x or "").strip()][:3]
+    else:
+        out_sigs = sig_list[:3]
 
+    record_morning_scenarios(
+        trade_date=str(ws.get("today_date") or datetime.now().strftime("%Y-%m-%d")),
+        stage_verdict=out_verdict,
+        key_variables=out_vars,
+        watch_signals=out_sigs,
+        source_mode="custom",
+    )
     return clean_json({
         "model": model_name,
-        "interpretation": str(parsed.get("interpretation") or interpretation).strip(),
-        "optimistic": _strip_prefix(parsed.get("optimistic") or optimistic),
-        "base": _strip_prefix(parsed.get("base") or base),
-        "cautious": _strip_prefix(parsed.get("cautious") or cautious),
+        "stage_verdict": out_verdict,
+        "key_variables": out_vars,
+        "watch_signals": out_sigs,
     })

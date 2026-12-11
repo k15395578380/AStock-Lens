@@ -13,7 +13,7 @@ from typing import Any
 import akshare as ak
 import pandas as pd
 
-from ..datasource.akshare_source import source
+from ..datasource.akshare_source import source, tracked_call
 from ..db import get_setting, set_setting
 from . import cache
 from .market_calendar import get_all_trade_dates, latest_trade_date
@@ -30,6 +30,13 @@ SSE_BROAD_ETFS: dict[str, str] = {
     "512100": "南方中证1000ETF",
     "588000": "华夏科创50ETF",
     "588080": "易方达科创50ETF",
+}
+
+SZSE_CORE_BROAD_ETFS: dict[str, str] = {
+    "159915": "易方达创业板ETF",
+    "159919": "嘉实沪深300ETF",
+    "159845": "华夏中证1000ETF",
+    "159949": "华安创业板50ETF",
 }
 
 ETF_SCALE_STORE_KEY = "macro_sse_broad_etf_shares_v1"
@@ -60,7 +67,11 @@ def _parse_sse_scale_total_yi(df: pd.DataFrame) -> float | None:
 
 def _fetch_single_sse_date(d_str: str) -> tuple[str, float | None]:
     try:
-        df = ak.fund_etf_scale_sse(date=d_str.replace("-", ""))
+        df = tracked_call(
+            "宽基ETF规模(上交所)",
+            lambda: ak.fund_etf_scale_sse(date=d_str.replace("-", "")),
+            retries=0,
+        )
         return d_str, _parse_sse_scale_total_yi(df)
     except Exception:
         return d_str, None
@@ -126,7 +137,11 @@ def _fetch_etf_nav(fund_code: str = "510300") -> pd.DataFrame:
     if code not in SSE_BROAD_ETFS:
         code = "510300"
     try:
-        df = ak.fund_etf_fund_info_em(fund=code)
+        df = tracked_call(
+            "ETF单位净值(东财)",
+            lambda: ak.fund_etf_fund_info_em(fund=code),
+            retries=0,
+        )
         if df is not None and not df.empty:
             dt_col = next((c for c in df.columns if "日期" in str(c)), None)
             nav_col = next((c for c in df.columns if "单位净值" in str(c)), None)
@@ -228,6 +243,28 @@ def get_etf_flow_overview(window: str = "1y", nav_code: str = "510300", force: b
         f"随后回补 {rebound_amt:,.0f} 亿份（谷底回升 {rebound_pct:+.1f}%，回补前期回落的 {recovery_pct:.1f}%）。"
     )
 
+    # 补充沪深代表性核心宽基 ETF 实时量价矩阵（严格腾讯同源快照，不与上交所日频历史份额曲线混算）
+    cross_market_spot: list[dict[str, Any]] = []
+    try:
+        spot_codes = ["510300", "510050", "510500", "512100", "588000"] + list(SZSE_CORE_BROAD_ETFS.keys())
+        all_names = {**SSE_BROAD_ETFS, **SZSE_CORE_BROAD_ETFS}
+        qdf = cache.cached("etf_flow:cross_spot", ttl=60, fn=lambda: source.spot_quotes(spot_codes))
+        if qdf is not None and not qdf.empty:
+            for _, r in qdf.iterrows():
+                c = str(r.get("code") or "").zfill(6)
+                amt = r.get("amount")
+                cross_market_spot.append({
+                    "code": c,
+                    "market": "深市" if c.startswith("159") else "沪市",
+                    "name": all_names.get(c) or str(r.get("name") or c),
+                    "price": round(float(r["price"]), 3) if pd.notna(r.get("price")) else None,
+                    "pct": round(float(r["pct"]), 2) if pd.notna(r.get("pct")) else None,
+                    "amount_yi": round(float(amt) / 1e8, 2) if pd.notna(amt) else None,
+                    "vol_ratio": round(float(r["vol_ratio"]), 2) if pd.notna(r.get("vol_ratio")) else None,
+                })
+    except Exception:
+        pass
+
     return clean_json({
         "available": True,
         "window": window,
@@ -237,6 +274,7 @@ def get_etf_flow_overview(window: str = "1y", nav_code: str = "510300", force: b
         "end_date": series[-1]["date"],
         "etf_count": len(SSE_BROAD_ETFS),
         "etf_list": [{"code": k, "name": v} for k, v in SSE_BROAD_ETFS.items()],
+        "cross_market_spot": cross_market_spot,
         "phase_label": phase_label,
         "summary_text": summary_text,
         "stats": {
@@ -253,9 +291,9 @@ def get_etf_flow_overview(window: str = "1y", nav_code: str = "510300", force: b
             "latest_nav_510300": latest_item.get("nav_510300"),
         },
         "boundaries": [
-            "仅统计沪市 8 只固定代表性宽基 ETF 的份额扩张或收缩，不代表全市场（含深市/场外）全部资金流向。",
-            "份额变化反映机构与长期资金申赎节奏，不能直接作为短期指数涨跌的因果推导依据。",
-            "上交所 ETF 规模数据为日频收盘后披露，盘中时段展示截至上一完整披露日的数据。",
+            "左侧双轴历史份额曲线严格按上交所官方披露口径统计沪市 8 只代表性宽基 ETF，绝不混拼深市不同统计口径。",
+            "下方沪深核心宽基实时矩阵（含深市 159915 创业板ETF、159919 沪深300ETF、159845 中证1000ETF）统一采用腾讯实时快照展示当日量价与量比活跃度。",
+            "份额变化反映机构与长期资金申赎节奏，不能直接作为短期指数涨跌的单一推导依据。",
         ],
         "series": series,
     })

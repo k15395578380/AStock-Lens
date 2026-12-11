@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 
@@ -19,6 +20,7 @@ from ..db import NewsItem, Report, SessionLocal, TaskLog
 from ..market_store import market_store
 from . import cache, llm
 from .intraday_markers_service import sample_intraday_markers_silent
+from .ipo_radar_service import get_ipo_radar_config, send_weekly_ipo_push
 from .market_calendar import is_trade_date, latest_trade_date
 from .morning_brief_service import get_morning_brief_config, send_morning_brief_email
 from .news_service import poll_telegraph_news
@@ -30,6 +32,7 @@ _scheduler: BackgroundScheduler | None = None
 _sync_lock = threading.Lock()
 _poll_lock = threading.Lock()
 _last_catchup_attempt = {"ts": 0.0}
+_last_offhours_telegraph_ts = {"ts": 0.0}
 
 
 def _check_and_catchup_missed_sync(now: datetime) -> None:
@@ -76,39 +79,47 @@ def _log_instant(task_name: str, status: str, message: str) -> None:
 
 
 def poll_realtime_stream_job() -> None:
-    """每 2 分钟执行：准实时快讯轮询 + 盘中分时异动静默采样。"""
+    """动态节流准实时轮询：交易时段 2 分钟、非交易时段 10 分钟、夜间休眠。"""
     if not _poll_lock.acquire(blocking=False):
         return
     try:
         now = datetime.now()
         hm = now.hour * 100 + now.minute
-        if 30 <= hm <= 720:
+        if hm >= 2345 or hm <= 720:
             return
 
-        notes: list[str] = []
-        try:
-            tel_res = poll_telegraph_news()
-            if tel_res.get("inserted", 0) > 0:
-                notes.append(f"新增电报 {tel_res['inserted']} 条")
-        except Exception as e:
-            log.warning("准实时电报轮询异常: %s", e)
-
         today_str = now.strftime("%Y-%m-%d")
-        in_trading_hours = is_trade_date(today_str) and ((925 <= hm <= 1135) or (1300 <= hm <= 1505))
+        is_td = is_trade_date(today_str)
+        in_active_window = is_td and (730 <= hm <= 1530)
+
+        notes: list[str] = []
+        now_ts = time.time()
+        should_poll_news = in_active_window or (now_ts - _last_offhours_telegraph_ts["ts"] >= 600)
+        if should_poll_news:
+            if not in_active_window:
+                _last_offhours_telegraph_ts["ts"] = now_ts
+            try:
+                tel_res = poll_telegraph_news()
+                if tel_res.get("inserted", 0) > 0:
+                    notes.append(f"新增电报 {tel_res['inserted']} 条")
+            except Exception as e:
+                log.warning("准实时电报轮询异常: %s", e)
+
+        in_trading_hours = is_td and ((925 <= hm <= 1135) or (1300 <= hm <= 1505))
         if in_trading_hours:
             sample_intraday_markers_silent()
 
         if notes:
-            _log_instant("准实时轮询(2m)", "success", " | ".join(notes))
+            _log_instant("准实时轮询", "success", " | ".join(notes))
 
         _check_and_catchup_missed_sync(now)
-        if is_trade_date(today_str) and 810 <= hm <= 925:
+        if is_td and 810 <= hm <= 925:
             try:
                 from .morning_news_curator import get_curated_morning_news_with_status
                 get_curated_morning_news_with_status(limit=30, force=False, allow_sync_ai=False)
             except Exception as e:
                 log.debug("盘前新闻预热跳过: %s", e)
-        if is_trade_date(today_str) and 825 <= hm <= 925:
+        if is_td and 825 <= hm <= 925:
             mb_cfg = get_morning_brief_config()
             if mb_cfg.get("auto_email_enabled") and mb_cfg.get("last_sent_date") != today_str:
                 threading.Thread(target=morning_brief_push_job, daemon=True).start()
@@ -123,6 +134,42 @@ def morning_brief_push_job() -> None:
             _log_instant("盘前速递自动邮件(08:25)", "success", f"已发送 {res.get('date')} 盘前对客晨报草稿至邮箱")
     except Exception as e:
         log.warning("盘前速递自动邮件任务异常: %s", e)
+
+
+def weekly_ipo_push_job() -> None:
+    try:
+        cfg = get_ipo_radar_config()
+        if not cfg.get("auto_sunday_push", True):
+            return
+        res = send_weekly_ipo_push(manual=False)
+        if res.get("ok") and not res.get("skipped"):
+            _log_instant("每周打新雷达自动推送(周日20:00)", "success", f"已推送 {res.get('week_label')} 跨市场打新汇总")
+    except Exception as e:
+        log.warning("每周打新雷达自动推送异常: %s", e)
+
+
+def periodic_weekly_auto_job() -> None:
+    try:
+        from .periodic_report_service import run_scheduled_periodic_report
+
+        res = run_scheduled_periodic_report(granularity="weekly", manual=False)
+        if res.get("ok") and not res.get("skipped"):
+            pushed = ",".join(res.get("pushed") or []) or "本地草稿"
+            _log_instant("每周战略研报自动成稿(周五15:50)", "success", f"已完成 {res.get('period_key_date')} 周报成稿（推送：{pushed}）")
+    except Exception as e:
+        log.warning("每周战略研报自动成稿异常: %s", e)
+
+
+def periodic_monthly_auto_job() -> None:
+    try:
+        from .periodic_report_service import run_scheduled_periodic_report
+
+        res = run_scheduled_periodic_report(granularity="monthly", manual=False)
+        if res.get("ok") and not res.get("skipped"):
+            pushed = ",".join(res.get("pushed") or []) or "本地草稿"
+            _log_instant("月度战略研报自动成稿(月末16:00)", "success", f"已完成 {res.get('period_key_date')} 月报成稿（推送：{pushed}）")
+    except Exception as e:
+        log.warning("月度战略研报自动成稿异常: %s", e)
 
 
 def sync_after_market_job(manual: bool = False) -> dict[str, Any]:
@@ -142,14 +189,42 @@ def sync_after_market_job(manual: bool = False) -> dict[str, Any]:
         ref_date = latest_trade_date()
         steps_done: list[str] = []
 
-        review = build_market_review_data(ref_date, force=True)
-        steps_done.append(f"盘后复盘({ref_date}, 情绪{review['sentiment']['temperature']}℃)")
+        def _run_macro():
+            from .periodic_data_ledger import sync_macro_and_erp_ledger
+            return sync_macro_and_erp_ledger(force=False)
 
-        try:
-            tel_r = poll_telegraph_news()
-            steps_done.append(f"快讯+{tel_r.get('inserted', 0)}")
-        except Exception as e:
-            log.warning("盘后快讯同步异常: %s", e)
+        def _run_sim_nav():
+            from .sim_portfolio_service import get_portfolio_dashboard
+            return get_portfolio_dashboard()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            fut_review = pool.submit(build_market_review_data, ref_date, True)
+            fut_macro = pool.submit(_run_macro)
+            fut_news = pool.submit(poll_telegraph_news)
+            fut_sim = pool.submit(_run_sim_nav)
+
+            review = fut_review.result()
+            steps_done.append(f"盘后复盘({ref_date}, 情绪{review['sentiment']['temperature']}℃)")
+
+            try:
+                m_res = fut_macro.result()
+                steps_done.append(f"宏观与ERP台账({len(m_res.get('synced') or [])}项更新)")
+            except Exception as e:
+                log.warning("盘后宏观与ERP台账同步异常: %s", e)
+
+            try:
+                tel_r = fut_news.result()
+                steps_done.append(f"快讯+{tel_r.get('inserted', 0)}")
+            except Exception as e:
+                log.warning("盘后快讯同步异常: %s", e)
+
+            try:
+                sim_res = fut_sim.result()
+                nav = sim_res.get("account", {}).get("nav")
+                if nav is not None:
+                    steps_done.append(f"模拟盘净值({nav:.4f})")
+            except Exception as e:
+                log.warning("盘后模拟盘净值快照异常: %s", e)
 
         cfg = llm.get_llm_config(masked=False)
         if cfg.get("auto_review_ai") and llm.available("market_review"):
@@ -159,9 +234,9 @@ def sync_after_market_job(manual: bool = False) -> dict[str, Any]:
             except Exception as e:
                 steps_done.append(f"AI复盘跳过({e})")
 
-        cleaned = cache.cleanup(max_age_days=7)
+        cleaned = cache.cleanup(max_age_days=3, max_files=400)
         if cleaned:
-            steps_done.append(f"清理过期缓存({cleaned}个)")
+            steps_done.append(f"清理过期/冗余缓存({cleaned}个)")
 
         summary = " | ".join(steps_done)
         _log_finish(log_id, "success", summary)
@@ -184,6 +259,7 @@ def trigger_background_sync(manual: bool = True) -> dict[str, str]:
 
 def _initial_warmup_worker() -> None:
     try:
+        cache.cleanup(max_age_days=3, max_files=400)
         _check_and_catchup_missed_sync(datetime.now())
         with SessionLocal() as s:
             news_n = int(s.execute(select(func.count(NewsItem.id))).scalar() or 0)
@@ -226,9 +302,37 @@ def start_scheduler() -> None:
         id="morning_client_brief_0825",
         replace_existing=True,
     )
+    _scheduler.add_job(
+        weekly_ipo_push_job,
+        trigger="cron",
+        day_of_week="sun",
+        hour=20,
+        minute=0,
+        id="weekly_ipo_sunday_2000",
+        replace_existing=True,
+    )
+    _scheduler.add_job(
+        periodic_weekly_auto_job,
+        trigger="cron",
+        day_of_week="fri",
+        hour=15,
+        minute=50,
+        id="periodic_weekly_fri_1550",
+        replace_existing=True,
+    )
+    _scheduler.add_job(
+        periodic_monthly_auto_job,
+        trigger="cron",
+        day_of_week="mon-fri",
+        day="25-31",
+        hour=16,
+        minute=0,
+        id="periodic_monthly_eom_1600",
+        replace_existing=True,
+    )
     _scheduler.start()
     threading.Thread(target=_initial_warmup_worker, daemon=True).start()
-    log.info("APScheduler 精简调度器已启动（盘前08:25 + 2分钟快讯轮询 + 盘后15:35同步）")
+    log.info("APScheduler 调度器已启动（盘前08:25 + 2分钟快讯 + 盘后15:35 + 周五15:50周报 + 月末16:00月报 + 周日20:00打新）")
 
 
 def stop_scheduler() -> None:

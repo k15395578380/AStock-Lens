@@ -5,7 +5,8 @@
 2. 仅做基础数据清洗：标题去重、剔除纯行情结果播报（如「收评」「三大指数收跌」）、剔除常规个股公告；
 3. 按时间分段均衡采样后，将「今日指数/领涨领跌主线 + 全天去重快讯上下文」交给 LLM 理解真实因果传导，
    输出 0~4 条真正解释今日市场涨跌的核心驱动事件；
-4. 所有输出严格回溯到原始 DB NewsItem 记录，确保来源、时间、原文 100% 可核实。
+4. 所有输出严格回溯到原始 DB NewsItem 记录，确保来源、时间、原文 100% 可核实；
+5. 严禁将模型调用失败/网关繁忙结果写入 30 分钟缓存或 SQLite 持久化记录，并自动清理历史已被毒化的脏记录。
 """
 from __future__ import annotations
 
@@ -17,13 +18,31 @@ from typing import Any
 
 from sqlalchemy import asc, select
 
-from ..db import NewsItem, SessionLocal, get_setting, set_setting
+from ..db import NewsItem, SessionLocal, Setting, delete_setting, get_setting, set_setting
 from . import cache, llm
+from .utils import extract_json_safely
 
 _review_cat_inflight: set[str] = set()
 _review_cat_lock = threading.Lock()
 
 log = logging.getLogger(__name__)
+
+# 客户端卡片中性兜底文案（绝不暴露系统报错/模型配置文案）
+NEUTRAL_FALLBACK_NOTE = (
+    "今日交易时段（08:30-15:05）公开快讯中未见足以单独解释大盘涨跌的重磅事件，"
+    "盘面波动主要受场内资金轮动与量价结构驱动。"
+)
+
+# 历史上可能被错误写入缓存/SQLite 的报错特征词
+POISON_NOTE_MARKERS = (
+    "盘面催化智能归因暂不可用",
+    "暂不可用（请检查系统设置",
+    "请检查系统设置中的 AI 模型配置",
+    "AI 模型配置",
+    "upstream_busy",
+    "Please retry",
+    "返回错误 (",
+)
 
 # 仅剔除“结果播报类行情快讯”与“纯上市公司例行公告”，绝不锁死任何行业/宏观/海外主题关键词
 RESULT_BROADCAST_PATTERNS = (
@@ -71,6 +90,49 @@ CORP_ANNOUNCEMENT_PATTERNS = (
     "半年度报告",
     "年度报告",
 )
+
+
+def is_poisoned_catalyst_result(res: Any) -> bool:
+    """判断一条催化缓存/持久化记录是否被失败结果毒化。"""
+    if not isinstance(res, dict) or "catalysts" not in res:
+        return True
+    if res.get("error") is True or res.get("ok") is False:
+        return True
+    note = str(res.get("note") or "")
+    if any(m in note for m in POISON_NOTE_MARKERS):
+        return True
+    return False
+
+
+def purge_poisoned_catalyst_records() -> int:
+    """扫描并清理本地 SQLite 与内存/磁盘缓存中已被报错毒化的 review_catalysts_last:* 记录。"""
+    removed = 0
+    poisoned_dates: list[str] = []
+    try:
+        with SessionLocal() as s:
+            rows = s.execute(
+                select(Setting).where(Setting.key.like("review_catalysts_last:%"))
+            ).scalars().all()
+            for row in rows:
+                try:
+                    val = json.loads(row.value) if row.value else None
+                except Exception:
+                    val = None
+                if is_poisoned_catalyst_result(val):
+                    date_str = row.key.split("review_catalysts_last:", 1)[-1]
+                    poisoned_dates.append(date_str)
+                    s.delete(row)
+                    removed += 1
+            if removed > 0:
+                s.commit()
+    except Exception as e:
+        log.warning("清理历史盘面催化脏缓存异常: %s", e)
+
+    for d in poisoned_dates:
+        cache.invalidate(f"review:ai_catalysts:v3:{d}")
+    if removed > 0:
+        log.info("已自动清理 %d 条被报错毒化的盘面催化持久化记录: %s", removed, poisoned_dates)
+    return removed
 
 
 def _clean_text(s: Any) -> str:
@@ -179,20 +241,140 @@ def _sample_balanced_by_hour(items: list[dict[str, Any]], max_total: int = 110) 
 
 
 def _extract_json_block(text: str) -> Any:
-    raw = (text or "").strip()
-    m = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
-    if m:
-        raw = m.group(1).strip()
-    try:
-        return json.loads(raw)
-    except Exception:
-        m2 = re.search(r"(\[[\s\S]*\]|\{[\s\S]*\})", raw)
-        if m2:
-            try:
-                return json.loads(m2.group(1))
-            except Exception:
-                return None
-    return None
+    return extract_json_safely(text)
+
+
+def _run_catalyst_attribution(
+    date_str: str,
+    indices: list[dict[str, Any]],
+    ind_top: list[dict[str, Any]],
+    ind_bottom: list[dict[str, Any]],
+    market_stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """执行一次真实 AI 盘面因果归因。成功返回 {"ok": True, "catalysts": ..., "note": ..., "model": ...}，失败抛异常。"""
+    from .scenario_tracker_service import record_review_scenarios
+
+    all_clean = _load_clean_session_news(date_str)
+    sampled = _sample_balanced_by_hour(all_clean, max_total=65) if all_clean else []
+    by_id = {x["id"]: x for x in sampled}
+
+    idx_summary = "；".join(
+        f"{x.get('name')} {x.get('pct', 0):+.2f}%"
+        for x in (indices or [])[:6]
+        if x.get("pct") is not None
+    )
+    top_str = "、".join(f"{x.get('name')}({x.get('pct', 0):+.2f}%)" for x in (ind_top or [])[:5])
+    bot_str = "、".join(f"{x.get('name')}({x.get('pct', 0):+.2f}%)" for x in (ind_bottom or [])[:5])
+    stats_str = json.dumps(market_stats or {}, ensure_ascii=False, separators=(",", ":"))
+
+    news_lines = [
+        f"[{x['id']}] {x['pub_time'][11:16]} ({x['source']}) {x['title']}"
+        for x in sampled
+    ]
+
+    system_prompt = (
+        "你是一位实战派买方 A 股归因研究员与投顾主编。请完成两件事：\n"
+        "第一：从当日全时段（08:30-15:05）公开快讯中，找出真正解释今日大盘或领涨/领跌主线的【真实驱动原因】（最多4条，无合适消息则返回空数组 [] 并诚实说明）；\n"
+        "第二：结合今日收盘指数、两市成交额放缩量、涨跌家数、涨跌停/炸板/昨日涨停溢价与情绪温度，写出**态度鲜明、不说套话、不凑绿黄红三态**的黄金三段式（`stage_verdict` 收盘定调 + `key_variables` 核心变量 + `watch_signals` 次日关键观察信号）。\n"
+        "【硬性准则】：\n"
+        "1. 严禁编造数据、游资黑话、具体个股代码或喊单词汇；\n"
+        "2. **彻底废除涨跌平两头堵的绿/黄/红三态套话**：\n"
+        "   - `stage_verdict`（🎯 当前盘面定调）：1~2句（40~85字）鲜明钉死今日收盘后市场所处阶段与总应对基调（如普跌未见恐慌出清/缩量平衡点时明确提示处于休整观望窗口，不宜急于左侧抢反弹）；\n"
+        "   - `key_variables`（⚡ 核心变量与矛盾）：1~2句（35~75字）点出今日量能、情绪溢价或主线分化中的最大矛盾；\n"
+        "   - `watch_signals`（👀 次日关键观察与应对路标）：数组（1~3条，每条28~60字，不带序号），直接点明次日该盯哪几个企稳/续航信号及对应仓位节奏；\n"
+        "3. 严格返回 JSON 对象：\n"
+        '{"items":[{"id":123,"tag":"海外冲击|宏观政策|板块催化|流动性","sector":"受影响板块或大盘","reason_hint":"一句话讲清传导逻辑"}],'
+        '"fallback_note":"若items为空，用一句话客观说明今日主要受资金轮动/技术结构驱动",'
+        '"stage_verdict":"...","key_variables":"...","watch_signals":["...","..."]}'
+    )
+    user_prompt = (
+        f"日期：{date_str}\n"
+        f"今日指数收盘：{idx_summary or '暂无'}\n"
+        f"量能与情绪客观指标：{stats_str}\n"
+        f"领涨前五行业：{top_str or '暂无'}\n"
+        f"领跌前五行业：{bot_str or '暂无'}\n\n"
+        f"以下是当日 08:30-15:05 去重后的候选快讯：\n"
+        + ("\n".join(news_lines) if news_lines else "（当日暂无快讯记录）")
+    )
+
+    parsed, model_tag = llm.chat_json(
+        [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+        scene="review_catalyst",
+        temperature=0.15,
+        max_tokens=4096,
+        expected_type=dict,
+    )
+    if isinstance(parsed, dict):
+        raw_items = parsed.get("items") or []
+        fb_note = str(parsed.get("fallback_note") or "").strip()
+    elif isinstance(parsed, list):
+        raw_items = parsed
+        fb_note = ""
+    else:
+        raw_items = []
+        fb_note = ""
+
+    out: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        try:
+            nid = int(it.get("id"))
+        except Exception:
+            continue
+        orig = by_id.get(nid)
+        if not orig or nid in seen_ids:
+            continue
+        seen_ids.add(nid)
+        out.append({
+            "id": nid,
+            "tag": str(it.get("tag") or "市场驱动")[:10],
+            "sentiment": orig["sentiment"],
+            "title": orig["title"],
+            "detail": orig["detail"],
+            "reason_hint": str(it.get("reason_hint") or "").strip()[:120],
+            "sector": str(it.get("sector") or "大盘")[:30],
+            "source": orig["source"],
+            "pub_time": orig["pub_time"],
+        })
+        if len(out) >= 4:
+            break
+
+    note = "" if out else (fb_note or NEUTRAL_FALLBACK_NOTE)
+    if isinstance(parsed, dict):
+        ai_verdict = str(parsed.get("stage_verdict") or "").strip()
+        ai_vars = str(parsed.get("key_variables") or "").strip()
+        raw_sigs = parsed.get("watch_signals")
+        ai_sigs = [
+            re.sub(r"^[\d①②③④•·.\s、]+", "", str(x).strip()).strip()
+            for x in (raw_sigs if isinstance(raw_sigs, list) else [])
+            if str(x or "").strip()
+        ][:3]
+        if ai_verdict or ai_sigs:
+            record_review_scenarios(
+                trade_date=date_str,
+                stage_verdict=ai_verdict,
+                key_variables=ai_vars,
+                watch_signals=ai_sigs,
+                source_mode="ai",
+            )
+    return {"ok": True, "catalysts": out, "note": note, "model": model_tag}
+
+
+def _persist_clean_result(date_str: str, res: dict[str, Any]) -> None:
+    """仅当结果健康且非报错时写入 30 分钟缓存与 SQLite 持久化记录。"""
+    if is_poisoned_catalyst_result(res):
+        return
+    cache_key = f"review:ai_catalysts:v3:{date_str}"
+    clean_obj = {
+        "ok": True,
+        "catalysts": res.get("catalysts") or [],
+        "note": str(res.get("note") or ""),
+        "model": str(res.get("model") or ""),
+    }
+    cache.set(cache_key, clean_obj, ttl=1800)
+    set_setting(f"review_catalysts_last:{date_str}", clean_obj)
 
 
 def extract_market_catalysts(
@@ -213,6 +395,31 @@ def extract_market_catalysts(
     return cats, note
 
 
+def refresh_market_catalysts_sync(
+    date_str: str,
+    indices: list[dict[str, Any]],
+    ind_top: list[dict[str, Any]],
+    ind_bottom: list[dict[str, Any]],
+    market_stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """独立秒刷盘面催化归因：先清脏缓存，再同步调用 LLM（含繁忙重试与备用切换），失败时绝不污染缓存并抛出异常。"""
+    cache_key = f"review:ai_catalysts:v3:{date_str}"
+    cache.invalidate(cache_key)
+    last_val = get_setting(f"review_catalysts_last:{date_str}")
+    if is_poisoned_catalyst_result(last_val):
+        delete_setting(f"review_catalysts_last:{date_str}")
+
+    res = _run_catalyst_attribution(
+        date_str=date_str,
+        indices=indices,
+        ind_top=ind_top,
+        ind_bottom=ind_bottom,
+        market_stats=market_stats,
+    )
+    _persist_clean_result(date_str, res)
+    return res
+
+
 def extract_market_catalysts_async(
     date_str: str,
     indices: list[dict[str, Any]],
@@ -220,122 +427,57 @@ def extract_market_catalysts_async(
     ind_bottom: list[dict[str, Any]],
     force: bool = False,
     allow_sync_ai: bool = False,
+    market_stats: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str, bool]:
-    """用上下文理解提取当日真正解释盘面涨跌的 0~4 条核心驱动事件（支持非阻塞后台异步）。"""
-    cache_key = f"review:ai_catalysts:{date_str}"
+    """用上下文理解提取当日真正解释盘面涨跌的 0~4 条核心驱动事件，并同步生成切中当日核心矛盾的黄金三段式。"""
+    cache_key = f"review:ai_catalysts:v3:{date_str}"
     if force:
         cache.invalidate(cache_key)
     else:
         cached_res = cache.get(cache_key)
-        if isinstance(cached_res, dict) and "catalysts" in cached_res:
-            return cached_res.get("catalysts") or [], str(cached_res.get("note") or ""), False
-
-    def _run() -> dict[str, Any]:
-        all_clean = _load_clean_session_news(date_str)
-        if not all_clean:
-            return {
-                "catalysts": [],
-                "note": "当日交易时段（08:30-15:05）暂无可核实的公开快讯记录，盘面波动以资金轮动与技术结构为主。",
-            }
-
-        sampled = _sample_balanced_by_hour(all_clean, max_total=110)
-        by_id = {x["id"]: x for x in sampled}
-
-        idx_summary = "；".join(
-            f"{x.get('name')} {x.get('pct', 0):+.2f}%"
-            for x in (indices or [])[:6]
-            if x.get("pct") is not None
-        )
-        top_str = "、".join(f"{x.get('name')}({x.get('pct', 0):+.2f}%)" for x in (ind_top or [])[:5])
-        bot_str = "、".join(f"{x.get('name')}({x.get('pct', 0):+.2f}%)" for x in (ind_bottom or [])[:5])
-
-        news_lines = [
-            f"[{x['id']}] {x['pub_time'][11:16]} ({x['source']}) {x['title']}"
-            for x in sampled
-        ]
-
-        system_prompt = (
-            "你是一位资深 A 股盘面归因研究员。你的任务是从当日全时段（08:30-15:05）公开快讯中，"
-            "找出真正能够解释今日 A 股大盘或领涨/领跌主线走势的【真实驱动原因】（因果归因，不是事后行情播报）。\n"
-            "严格规则：\n"
-            "1. 必须具备清晰的因果传导逻辑（含跨市场传导，如海外科技巨头业绩/美股期货大跌→A股科技成长承压；重要宏观政策/数据→大盘或对应板块异动）；\n"
-            "2. 严禁选择行情播报/收评，严禁在大跌日强行塞入不相关的偏利好边角新闻；\n"
-            "3. 同一事件若有多条快讯，只选最关键或最先触发的那 1 条（最多选 4 条）；若全天确实无公开消息能合理解释今日涨跌，请返回空数组 [] 并给出客观说明；\n"
-            "4. 只允许返回严格 JSON 对象，格式为：\n"
-            '{"items":[{"id":123,"tag":"海外冲击|宏观政策|板块催化|流动性","sector":"受影响板块或大盘","reason_hint":"一句话讲清事件如何传导影响今日盘面"}],'
-            '"fallback_note":"若items为空，用一句话客观说明今日主要受资金轮动/技术结构驱动"}'
-        )
-        user_prompt = (
-            f"日期：{date_str}\n"
-            f"今日指数收盘：{idx_summary or '暂无'}\n"
-            f"领涨前五行业：{top_str or '暂无'}\n"
-            f"领跌前五行业：{bot_str or '暂无'}\n\n"
-            f"以下是当日 08:30-15:05 去重后的全部候选快讯（按时间顺序）：\n"
-            + "\n".join(news_lines)
-        )
-
-        try:
-            reply, _ = llm.chat(
-                [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-                scene="review_catalyst",
-                temperature=0.15,
-            )
-            parsed = _extract_json_block(reply)
-            if isinstance(parsed, dict):
-                raw_items = parsed.get("items") or []
-                fb_note = str(parsed.get("fallback_note") or "").strip()
-            elif isinstance(parsed, list):
-                raw_items = parsed
-                fb_note = ""
+        if cached_res is not None:
+            if is_poisoned_catalyst_result(cached_res):
+                cache.invalidate(cache_key)
             else:
-                raw_items = []
-                fb_note = ""
+                return cached_res.get("catalysts") or [], str(cached_res.get("note") or ""), False
 
-            out: list[dict[str, Any]] = []
-            seen_ids: set[int] = set()
-            for it in raw_items:
-                if not isinstance(it, dict):
-                    continue
-                try:
-                    nid = int(it.get("id"))
-                except Exception:
-                    continue
-                orig = by_id.get(nid)
-                if not orig or nid in seen_ids:
-                    continue
-                seen_ids.add(nid)
-                out.append({
-                    "id": nid,
-                    "tag": str(it.get("tag") or "市场驱动")[:10],
-                    "sentiment": orig["sentiment"],
-                    "title": orig["title"],
-                    "detail": orig["detail"],
-                    "reason_hint": str(it.get("reason_hint") or "").strip()[:120],
-                    "sector": str(it.get("sector") or "大盘")[:30],
-                    "source": orig["source"],
-                    "pub_time": orig["pub_time"],
-                })
-                if len(out) >= 4:
-                    break
-
-            note = "" if out else (
-                fb_note
-                or "今日交易时段（08:30-15:05）公开快讯中未见足以单独解释大盘涨跌的重磅事件，盘面波动主要受场内资金轮动与量价结构驱动。"
+    def _safe_run_and_persist() -> dict[str, Any] | None:
+        try:
+            res = _run_catalyst_attribution(
+                date_str=date_str,
+                indices=indices,
+                ind_top=ind_top,
+                ind_bottom=ind_bottom,
+                market_stats=market_stats,
             )
-            return {"catalysts": out, "note": note}
+            _persist_clean_result(date_str, res)
+            return res
         except Exception as e:
-            log.warning("AI 盘面因果归因调用失败: %s", e)
-            return {
-                "catalysts": [],
-                "note": "盘面催化智能归因暂不可用（请检查系统设置中的 AI 模型配置），暂不强行匹配无关快讯。",
-            }
+            log.warning("AI 盘面因果归因调用失败（已禁止写入缓存）: %s", e)
+            return None
 
-    if allow_sync_ai or force or not llm.available():
-        res = _run()
-        if res.get("catalysts"):
-            cache.set(cache_key, res, ttl=1800)
-            set_setting(f"review_catalysts_last:{date_str}", res)
-        return res.get("catalysts") or [], str(res.get("note") or ""), False
+    # 无可用 AI 通道时，绝不写入报错缓存，直接返回中性客显文案
+    if not llm.available(scene="review_catalyst"):
+        last_valid = get_setting(f"review_catalysts_last:{date_str}")
+        if last_valid is not None:
+            if is_poisoned_catalyst_result(last_valid):
+                delete_setting(f"review_catalysts_last:{date_str}")
+            else:
+                return last_valid.get("catalysts") or [], str(last_valid.get("note") or ""), False
+        return [], NEUTRAL_FALLBACK_NOTE, False
+
+    if allow_sync_ai or force:
+        res = _safe_run_and_persist()
+        if res is not None:
+            return res.get("catalysts") or [], str(res.get("note") or ""), False
+        # 失败时回退到历史健康记录（若有），否则返回中性文案，绝不写入报错缓存
+        last_valid = get_setting(f"review_catalysts_last:{date_str}")
+        if last_valid is not None:
+            if is_poisoned_catalyst_result(last_valid):
+                delete_setting(f"review_catalysts_last:{date_str}")
+            else:
+                return last_valid.get("catalysts") or [], str(last_valid.get("note") or ""), False
+        return [], NEUTRAL_FALLBACK_NOTE, False
 
     with _review_cat_lock:
         should_spawn = cache_key not in _review_cat_inflight
@@ -345,10 +487,7 @@ def extract_market_catalysts_async(
     if should_spawn:
         def _bg() -> None:
             try:
-                res = _run()
-                if res.get("catalysts"):
-                    cache.set(cache_key, res, ttl=1800)
-                    set_setting(f"review_catalysts_last:{date_str}", res)
+                _safe_run_and_persist()
             except Exception as e:
                 log.debug("盘后催化后台归因异常: %s", e)
             finally:
@@ -358,7 +497,10 @@ def extract_market_catalysts_async(
         threading.Thread(target=_bg, daemon=True).start()
 
     last_valid = get_setting(f"review_catalysts_last:{date_str}")
-    if isinstance(last_valid, dict) and "catalysts" in last_valid:
-        return last_valid.get("catalysts") or [], str(last_valid.get("note") or ""), True
+    if last_valid is not None:
+        if is_poisoned_catalyst_result(last_valid):
+            delete_setting(f"review_catalysts_last:{date_str}")
+        else:
+            return last_valid.get("catalysts") or [], str(last_valid.get("note") or ""), True
 
-    return [], "AI 正在结合全天电报上下文做盘面因果归因，稍后自动更新...", True
+    return [], NEUTRAL_FALLBACK_NOTE, True

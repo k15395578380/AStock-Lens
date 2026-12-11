@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Button, Card, Col, Empty, Row, Space, Spin, Tag, Typography } from 'antd';
-import ReactECharts from 'echarts-for-react';
+import ReactEChart from '../../components/ReactEChart';
 import { A_DOWN_COLOR, A_UP_COLOR, apiFetch, fmtNum, fmtPct, pctColor } from '../../api';
 
 const { Text } = Typography;
@@ -107,7 +107,7 @@ export const ReviewIndexPanel: React.FC<ReviewIndexPanelProps> = ({
               <Spin size="small" tip="加载分时走势..." />
             </div>
           ) : idxCurve?.points?.length > 1 ? (
-            <ReactECharts
+            <ReactEChart
               style={{ height: 155 }}
               option={{
                 grid: { left: 46, right: 14, top: 12, bottom: 22 },

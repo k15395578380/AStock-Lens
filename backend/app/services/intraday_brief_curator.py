@@ -1,12 +1,10 @@
-"""盘中快报三岗独立采编、时间门禁与盘面一致性审核模块（上下文完全隔离）。
+"""盘中快报单次直出采编、规则硬门禁与盘面一致性审核模块。
 
-三岗独立架构（各自只接收当前岗位所需输入，绝不共享前序对话历史）：
-1. 盘中归因精选编辑（_ai_curate_catalysts）：从严格时间门禁 `[上一交易日 15:00 ~ 当前时刻]` 内的一手电报中，
-   筛选真正与今日大盘或领涨主线相关的催化线索；无匹配时诚实留空，严禁硬凑无关外盘消息。
-2. 独立风控审核官（_ai_risk_inspector）：只查硬伤，不刻意挑刺。核验：① pub_time <= snapshot_time；
-   ② 与领涨主线/A股大盘存在真实关联；③ 定调徽章与四大指数正负方向不矛盾；④ 文案完整无 `...` 截断或广告。
-3. 独立定稿官（_ai_final_approver）：统一输出完整不截断的一句话催化（严格保留原始 source 与 pub_time 溯源），
-   无有效催化时输出诚实兜底说明，并敲定最终定调徽章。
+架构优化说明（高稳定 & 降本 90%）：
+- 将原 3 次串行大模型调用（精选编辑 -> 风控官 -> 定稿官）合并为 1 次结构化直出（_ai_curate_single_pass），
+  同时产出：① 因果真实的一句话催化；② 校验后的定调徽章；③ 盘中黄金三段式（定调 / 核心变量 / 观察信号）。
+- 时间窗口门禁 `[上一交易日 15:00 ~ 当前时刻]`、广告降噪、防截断与溯源字段由 Python 硬门禁 100% 锁定。
+- 缓存键移除高频跳动的 `max_id`，改按 15 分钟时间桶 + 领涨板块 + 定调徽章缓存；且 AI 失败/降级结果绝不写入缓存或持久化记录，杜绝脏缓存毒化。
 """
 from __future__ import annotations
 
@@ -22,6 +20,7 @@ from sqlalchemy import desc, select
 from ..db import NewsItem, SessionLocal, get_setting, set_setting
 from . import cache, llm
 from .market_calendar import is_trade_date
+from .utils import extract_json_safely
 
 _inflight_keys: set[str] = set()
 _inflight_lock = threading.Lock()
@@ -160,7 +159,7 @@ def _collect_intraday_candidates(
     curve_date: str,
     snapshot_time: str,
     up_sector_names: list[str],
-    max_pool: int = 30,
+    max_pool: int = 25,
 ) -> tuple[list[dict[str, Any]], int, tuple[str, str]]:
     """严格按 `[上一交易日 15:00:00 ~ {curve_date} {snapshot_time}:59]` 收集候选电报。"""
     start_dt, end_dt = compute_intraday_window(curve_date, snapshot_time)
@@ -242,6 +241,7 @@ def _build_market_snapshot_context(
     indices_bar: list[dict[str, Any]],
     me: dict[str, Any],
     vp: dict[str, Any],
+    ss: dict[str, Any],
     up_sectors: list[dict[str, Any]],
     down_sectors: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -255,22 +255,31 @@ def _build_market_snapshot_context(
         "up_count": me.get("up_count"),
         "down_count": me.get("down_count"),
         "up_ratio_pct": me.get("up_ratio_pct"),
+        "limit_up_count": me.get("limit_up_count"),
+        "limit_down_count": me.get("limit_down_count"),
+        "current_turnover_yi": vp.get("current_turnover_yi"),
+        "est_full_day_yi": vp.get("est_full_day_yi"),
+        "vol_diff_pct": vp.get("vol_diff_pct"),
         "volume_label": vp.get("label"),
+        "scissors_pct": ss.get("scissors_pct"),
+        "style_label": ss.get("label"),
         "up_sectors": [x.get("name") for x in (up_sectors or [])[:3]],
         "down_sectors": [x.get("name") for x in (down_sectors or [])[:3]],
     }
 
 
-# ==================== 岗位 1：盘中归因精选编辑（独立上下文） ====================
-def _ai_curate_catalysts(
+def _ai_curate_single_pass(
     candidates: list[dict[str, Any]],
     market_ctx: dict[str, Any],
+    rule_badge: dict[str, str],
+    window: tuple[str, str],
     limit: int,
-) -> list[dict[str, Any]] | None:
-    if not llm.available():
-        return None
-    if not candidates:
-        return []
+) -> tuple[bool, list[dict[str, Any]], dict[str, str], str, str, list[str], str]:
+    """单次直出：同时完成盘中催化精选与合规校验 + 定调徽章核准 + 盘中黄金三段式定稿。
+    返回 (ai_ok, final_catalysts, final_badge, stage_verdict, key_variables, watch_signals, polished_headline)。
+    """
+    if not llm.available(scene="intraday_catalyst_editor"):
+        return False, [], dict(rule_badge), "", "", [], ""
 
     pack = [
         {
@@ -281,211 +290,104 @@ def _ai_curate_catalysts(
             "title": c["title"],
             "body": c["raw_body"],
         }
-        for c in candidates[:25]
+        for c in candidates[:22]
     ]
 
     sys_prompt = (
-        "你是 A 股【盘中归因精选编辑】。请根据当前盘面（指数与领涨主线）以及严格在时间窗口内的候选电报，"
-        f"挑选出最多 {limit} 条真正能解释今日 A 股盘面或领涨主线的核心催化线索。\n"
-        "【硬性要求】：\n"
-        "1. 因果必须真实：只选与今日领涨板块（如化学、软件、贵金属等）或 A 股整体宏观流动性直接相关的消息；\n"
-        "2. 严禁硬凑：若候选列表里只有无关的海外琐碎快讯（例如某个小国电价、与当前领涨板块无关的海外个股异动），**必须直接输出空数组 `[]`**，绝不能硬塞；\n"
-        "3. 表达完整：不要出现 `...` 截断，每条写一句完整客观事实。\n"
-        "严格输出 JSON 数组，每项格式：{\"id\": 123, \"summary\": \"完整一句话事实（不带前缀和省略号）\", \"reason\": \"与哪个板块或大盘有关\"}"
+        "你是 A 股【盘中快报总编兼风控定稿官】。请基于当前时刻真实盘面快照与严格时间窗口内的候选电报，"
+        f"一次性完成：1) 挑选最多 {limit} 条真正能解释今日 A 股大盘或领涨主线的核心催化；"
+        "2) 校验定调徽章与四大指数正负方向及涨跌家数是否一致；"
+        "3) 写出态度鲜明、不说两头堵套话的盘中黄金三段式。\n"
+        "【硬性风控要求】：\n"
+        f"1. 时间与因果门禁：只能从给定候选电报中选取 `id`，`pub_time` 均已限定在 `{window[0]} ~ {window[1]}` 内；"
+        "必须与今日领涨主线或 A 股宏观流动性直接相关。若只有无关海外琐讯或广告，**必须输出空数组 `[]`**，绝不硬凑；\n"
+        "2. 文本完整与合规：催化润色为客观完整的一句话（严禁 `...` 截断、严禁编造数据、游资黑话、个股代码、买卖指令或收益承诺）；\n"
+        "3. 徽章一致性：若拟定徽章与指数正负方向矛盾（如指数多数收绿但个股普涨却写了“权重普涨”），请给出修正后的 `badge_text`（不超过14字）；\n"
+        "4. 黄金三段式：\n"
+        "   - `stage_verdict`（当前盘面定调）：1~2句（35~75字），明确钉死当前水温与基调；\n"
+        "   - `key_variables`（盘中核心变量）：1句（30~65字），点出量能预估、大小盘剪刀差或主线分化中的最大矛盾；\n"
+        "   - `watch_signals`（关键观察与应对路标）：数组（1~2条，每条28~58字，不带序号），点明后半程/尾盘看什么硬信号确认企稳或续航；\n"
+        "   - `polished_headline`：10~24字纯客观盘面数据与事实凝练标题。\n"
+        "严格仅输出一个 JSON 对象，不要附加任何解释文字：\n"
+        '{"catalysts": [{"id": 123, "title": "完整客观一句话。"}], '
+        '"badge_text": "不超过14字", "badge_bg": "#d97706", '
+        '"polished_headline": "10~24字客观事实标题", '
+        '"stage_verdict": "...", "key_variables": "...", "watch_signals": ["...", "..."]}'
     )
 
     try:
-        raw_text, _ = llm.chat(
+        parsed, _ = llm.chat_json(
             messages=[
                 {"role": "system", "content": sys_prompt},
                 {
                     "role": "user",
                     "content": (
-                        f"当前盘面快照：\n{json.dumps(market_ctx, ensure_ascii=False)}\n\n"
-                        f"时间窗口内候选电报：\n```json\n{json.dumps(pack, ensure_ascii=False, indent=2)}\n```"
+                        f"当前盘面快照：\n{json.dumps(market_ctx, ensure_ascii=False, separators=(',', ':'))}\n"
+                        f"规则拟定徽章：{json.dumps(rule_badge, ensure_ascii=False, separators=(',', ':'))}\n"
+                        f"时间窗口内候选电报：\n```json\n{json.dumps(pack, ensure_ascii=False, separators=(',', ':'))}\n```"
                     ),
                 },
             ],
             scene="intraday_catalyst_editor",
-            temperature=0.1,
+            temperature=0.15,
+            max_tokens=6144,
+            expected_type=dict,
         )
-        cleaned = raw_text.strip()
-        if "```" in cleaned:
-            cleaned = (
-                cleaned.split("```json")[-1].split("```")[0].strip()
-                if "```json" in cleaned
-                else cleaned.split("```")[1].strip()
-            )
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, list):
-            return None
     except Exception as e:
-        log.warning("盘中精选编辑降级至规则匹配: %s", e)
-        return None
+        log.warning("盘中单次采编降级至规则兜底: %s", e)
+        return False, [], dict(rule_badge), "", "", [], ""
 
-    by_id = {c["id"]: c for c in candidates}
-    out: list[dict[str, Any]] = []
-    for it in parsed:
-        if not isinstance(it, dict) or it.get("id") is None:
-            continue
-        base = by_id.get(int(it["id"]))
-        if not base:
-            continue
-        out.append({
-            **base,
-            "title": str(it.get("summary") or base["title"]).strip(),
-            "match_reason": str(it.get("reason") or "").strip(),
-        })
-    return out[:limit]
-
-
-# ==================== 岗位 2：独立风控审核官（不刻意挑刺，独立上下文） ====================
-def _ai_risk_inspector(
-    items: list[dict[str, Any]],
-    market_ctx: dict[str, Any],
-    proposed_badge: dict[str, str],
-    window: tuple[str, str],
-) -> dict[str, Any] | None:
-    if not llm.available():
-        return None
-
-    sys_prompt = (
-        "你是独立的 A 股盘中快报【风控审核官】。你看不到前序编辑的对话，只对提交的催化列表与定调徽章做 4 项硬伤核验（不刻意挑刺）：\n"
-        f"1. 时间门禁：每条新闻 `pub_time` 必须严格落在 `{window[0]} ~ {window[1]}` 内，超期一律否决；\n"
-        "2. 关联度核验：催化是否确实与 A 股大盘或领涨板块有关？明显风马牛不相及的外盘琐事一律否决；\n"
-        "3. 定调徽章一致性：核对 `proposed_badge` 与 `indices`（四大指数涨跌幅）及 `up_ratio_pct` 是否矛盾；"
-        "例如指数多数收绿而个股普涨时，不能叫“权重普涨”，应建议改为“缩量分化 · 指数微绿个股普涨”；\n"
-        "4. 文本完整性：检查是否存在 `...` 截断或付费推广词。\n"
-        "严格输出 JSON 对象：\n"
-        "{\"approved_ids\": [123], \"rejected\": [{\"id\": 456, \"reason\": \"...\"}], "
-        "\"badge_ok\": true/false, \"fixed_badge_text\": \"若badge_ok为false则填修正文案\", \"fixed_badge_bg\": \"#d97706\"}"
-    )
-
-    review_pack = [
-        {
-            "id": it["id"],
-            "pub_time": it["pub_time"],
-            "source": it["source"],
-            "title": it["title"],
-            "match_reason": it.get("match_reason", ""),
-        }
-        for it in items
-    ]
-
-    try:
-        raw_text, _ = llm.chat(
-            messages=[
-                {"role": "system", "content": sys_prompt},
-                {
-                    "role": "user",
-                    "content": (
-                        f"盘面快照：\n{json.dumps(market_ctx, ensure_ascii=False)}\n"
-                        f"拟定调徽章：{json.dumps(proposed_badge, ensure_ascii=False)}\n"
-                        f"待核验催化：\n```json\n{json.dumps(review_pack, ensure_ascii=False, indent=2)}\n```"
-                    ),
-                },
-            ],
-            scene="intraday_catalyst_risk_officer",
-            temperature=0.0,
-        )
-        cleaned = raw_text.strip()
-        if "```" in cleaned:
-            cleaned = (
-                cleaned.split("```json")[-1].split("```")[0].strip()
-                if "```json" in cleaned
-                else cleaned.split("```")[1].strip()
-            )
-        parsed = json.loads(cleaned)
-        return parsed if isinstance(parsed, dict) else None
-    except Exception as e:
-        log.warning("盘中风控官降级至规则门禁: %s", e)
-        return None
-
-
-# ==================== 岗位 3：独立定稿官（独立上下文） ====================
-def _ai_final_approver(
-    approved_items: list[dict[str, Any]],
-    market_ctx: dict[str, Any],
-    checked_badge: dict[str, str],
-) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    if not llm.available():
-        return approved_items, checked_badge
-    if not approved_items:
-        return [], checked_badge
-
-    pack = [
-        {
-            "id": it["id"],
-            "pub_time": it["pub_time"],
-            "source": it["source"],
-            "title": it["title"],
-        }
-        for it in approved_items
-    ]
-
-    sys_prompt = (
-        "你是独立的【盘中快报定稿官】。你看不到前两岗内部讨论，只负责把已通过风控的催化润色为通顺、客观、完整不截断的一句话短讯。\n"
-        "【硬性要求】：\n"
-        "1. 严禁修改或丢失任何一条的 `id`、`pub_time`、`source`；\n"
-        "2. 严禁编造数据或出现 `...` 截断，每条控制在一句话（22~68字）且以句号结尾；\n"
-        "3. 可微调 `badge_text` 使其与盘面完全自洽（不超过14字）。\n"
-        "严格输出 JSON 对象：{\"catalysts\": [{\"id\": 123, \"title\": \"完整一句话。\"}], \"badge_text\": \"...\"}"
-    )
-
-    try:
-        raw_text, _ = llm.chat(
-            messages=[
-                {"role": "system", "content": sys_prompt},
-                {
-                    "role": "user",
-                    "content": (
-                        f"盘面摘要：{json.dumps(market_ctx, ensure_ascii=False)}\n"
-                        f"风控核准徽章：{json.dumps(checked_badge, ensure_ascii=False)}\n"
-                        f"已放行催化：\n```json\n{json.dumps(pack, ensure_ascii=False, indent=2)}\n```"
-                    ),
-                },
-            ],
-            scene="intraday_catalyst_final_approver",
-            temperature=0.1,
-        )
-        cleaned = raw_text.strip()
-        if "```" in cleaned:
-            cleaned = (
-                cleaned.split("```json")[-1].split("```")[0].strip()
-                if "```json" in cleaned
-                else cleaned.split("```")[1].strip()
-            )
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, dict):
-            return approved_items, checked_badge
-    except Exception as e:
-        log.warning("盘中定稿官降级至风控原稿: %s", e)
-        return approved_items, checked_badge
-
-    by_id = {int(it["id"]): it for it in approved_items}
+    by_id = {int(c["id"]): c for c in candidates}
+    seen_ids: set[int] = set()
     final_cats: list[dict[str, Any]] = []
     for c in (parsed.get("catalysts") or []):
         if not isinstance(c, dict) or c.get("id") is None:
             continue
-        orig = by_id.get(int(c["id"]))
+        try:
+            cid = int(c["id"])
+        except (TypeError, ValueError):
+            continue
+        if cid in seen_ids:
+            continue
+        orig = by_id.get(cid)
         if not orig:
             continue
+        # Python 规则硬门禁二次锁定：时间窗 + 防广告
+        if not _in_window(orig.get("pub_time", ""), window[0], window[1]):
+            continue
         txt = str(c.get("title") or orig["title"]).strip()
-        if txt.endswith("..."):
+        if not txt or txt.endswith("...") or _is_ad_noise(txt, orig.get("raw_body", "")):
             txt = orig["title"]
+        seen_ids.add(cid)
         final_cats.append({
             **orig,
             "title": txt,
-            # 强制保留原始时间与来源
             "pub_time": orig["pub_time"],
             "time": orig["time"],
             "source": orig["source"],
         })
+        if len(final_cats) >= limit:
+            break
 
-    final_badge = dict(checked_badge)
+    final_badge = dict(rule_badge)
     if str(parsed.get("badge_text") or "").strip():
         final_badge["text"] = str(parsed["badge_text"]).strip()[:18]
-    return (final_cats or approved_items), final_badge
+    if str(parsed.get("badge_bg") or "").strip().startswith("#"):
+        bg_val = str(parsed["badge_bg"]).strip()
+        if len(bg_val) in (4, 7):
+            final_badge["bg"] = bg_val
+
+    verdict = str(parsed.get("stage_verdict") or "").strip()
+    k_vars = str(parsed.get("key_variables") or "").strip()
+    raw_sigs = parsed.get("watch_signals")
+    sigs = [
+        re.sub(r"^[\d①②③④•·.\s、]+", "", str(x).strip()).strip()
+        for x in (raw_sigs if isinstance(raw_sigs, list) else [])
+        if str(x or "").strip()
+    ][:3]
+    polished_headline = str(parsed.get("polished_headline") or "").strip()
+
+    return True, final_cats, final_badge, verdict, k_vars, sigs, polished_headline
 
 
 def _execute_curate_pipeline(
@@ -497,43 +399,19 @@ def _execute_curate_pipeline(
     indices_bar: list[dict[str, Any]],
     me: dict[str, Any],
     vp: dict[str, Any],
+    ss: dict[str, Any],
     up_sectors: list[dict[str, Any]],
     down_sectors: list[dict[str, Any]],
     limit: int,
     cache_key: str,
 ) -> dict[str, Any]:
-    market_ctx = _build_market_snapshot_context(curve_date, snapshot_time, indices_bar, me, vp, up_sectors, down_sectors)
+    market_ctx = _build_market_snapshot_context(
+        curve_date, snapshot_time, indices_bar, me, vp, ss, up_sectors, down_sectors
+    )
 
-    # 岗位 1：精选编辑（纯上下文语义理解，不退回关键词）
-    curated = _ai_curate_catalysts(candidates, market_ctx, limit=limit)
-    if curated is None:
-        curated = []
-
-    # 规则硬门禁兜底：二次校验 pub_time <= end_dt 且无省略号
-    rule_checked: list[dict[str, Any]] = []
-    for it in curated:
-        if not _in_window(it.get("pub_time", ""), window[0], window[1]):
-            continue
-        if _is_ad_noise(it.get("title", ""), it.get("raw_body", "")):
-            continue
-        rule_checked.append(it)
-
-    # 岗位 2：独立风控审核官
-    inspector_res = _ai_risk_inspector(rule_checked, market_ctx, rule_badge, window)
-    checked_badge = dict(rule_badge)
-    approved_items = list(rule_checked)
-    if inspector_res:
-        if inspector_res.get("badge_ok") is False and str(inspector_res.get("fixed_badge_text") or "").strip():
-            checked_badge["text"] = str(inspector_res["fixed_badge_text"]).strip()[:18]
-            if str(inspector_res.get("fixed_badge_bg") or "").startswith("#"):
-                checked_badge["bg"] = str(inspector_res["fixed_badge_bg"]).strip()
-        approved_ids = inspector_res.get("approved_ids")
-        if isinstance(approved_ids, list):
-            id_set = {int(x) for x in approved_ids if x is not None}
-            approved_items = [x for x in rule_checked if int(x["id"]) in id_set]
-
-    # 岗位 3：独立定稿官
-    final_catalysts, final_badge = _ai_final_approver(approved_items[:limit], market_ctx, checked_badge)
+    ai_ok, final_catalysts, final_badge, ai_verdict, ai_vars, ai_signals, polished_headline = (
+        _ai_curate_single_pass(candidates, market_ctx, rule_badge, window, limit=limit)
+    )
 
     fallback_note = (
         f"截至 {snapshot_time}，领涨主线暂未见单一公开重磅消息突发，盘面以场内资金结构轮动为主。"
@@ -556,11 +434,18 @@ def _execute_curate_pipeline(
             }
             for c in final_catalysts[:limit]
         ],
+        "polished_headline": polished_headline,
+        "stage_verdict": ai_verdict,
+        "key_variables": ai_vars,
+        "watch_signals": ai_signals,
         "fallback_note": fallback_note,
         "ai_pending": False,
     }
-    cache.set(cache_key, res, ttl=900)
-    set_setting(f"intraday_flash_last:{curve_date}", res)
+
+    # 仅在 AI 真正成功产出时写入 15 分钟缓存与持久化记录，杜绝失败/降级结果毒化缓存
+    if ai_ok:
+        cache.set(cache_key, res, ttl=900)
+        set_setting(f"intraday_flash_last:{curve_date}", res)
     return res
 
 
@@ -577,24 +462,28 @@ def curate_intraday_flash_brief(
     force: bool = False,
     allow_sync_ai: bool = True,
 ) -> dict[str, Any]:
-    """对外统一入口：优先命中缓存；非强制模式下后台异步跑三岗上下文 AI，绝不阻塞首屏且绝不退回关键词匹配。"""
+    """对外统一入口：优先命中 15 分钟桶缓存；非强制模式下后台异步跑单次直出 AI，绝不阻塞首屏。"""
     up_names = [str(x.get("name") or "") for x in (up_sectors or [])[:3] if x.get("name")]
-    candidates, max_id, window = _collect_intraday_candidates(curve_date, snapshot_time, up_names, max_pool=30)
+    candidates, _max_id, window = _collect_intraday_candidates(curve_date, snapshot_time, up_names, max_pool=25)
     rule_badge = build_rule_verdict_badge(indices_bar, me, vp, ss)
 
     hh, mm = (snapshot_time or "15:00").split(":")[:2]
-    bucket_15m = f"{hh}{int(mm) // 15 * 15:02d}"
+    try:
+        bucket_15m = f"{hh}{int(mm) // 15 * 15:02d}"
+    except ValueError:
+        bucket_15m = "1500"
     sec_key = "_".join(up_names)
-    cache_key = f"intraday:curated_flash:v1:{curve_date}:{bucket_15m}:{max_id}:{sec_key}:{rule_badge['text']}"
+    # 缓存键刻意不包含 max_id，避免无关新快讯入库导致频繁缓存击穿与重复烧 Token
+    cache_key = f"intraday:curated_flash:v4:{curve_date}:{bucket_15m}:{sec_key}:{rule_badge['text']}"
     if not force:
         cached_res = cache.get(cache_key)
         if isinstance(cached_res, dict) and "catalysts" in cached_res and "verdict_badge" in cached_res:
             return cached_res
 
-    if allow_sync_ai or not llm.available():
+    if allow_sync_ai or not llm.available(scene="intraday_catalyst_editor"):
         return _execute_curate_pipeline(
             curve_date, snapshot_time, candidates, window, rule_badge,
-            indices_bar, me, vp, up_sectors, down_sectors, limit, cache_key,
+            indices_bar, me, vp, ss, up_sectors, down_sectors, limit, cache_key,
         )
 
     with _inflight_lock:
@@ -607,10 +496,10 @@ def curate_intraday_flash_brief(
             try:
                 _execute_curate_pipeline(
                     curve_date, snapshot_time, candidates, window, rule_badge,
-                    indices_bar, me, vp, up_sectors, down_sectors, limit, cache_key,
+                    indices_bar, me, vp, ss, up_sectors, down_sectors, limit, cache_key,
                 )
             except Exception as e:
-                log.debug("盘中三岗 AI 后台采编异常: %s", e)
+                log.debug("盘中单次 AI 后台采编异常: %s", e)
             finally:
                 with _inflight_lock:
                     _inflight_keys.discard(cache_key)

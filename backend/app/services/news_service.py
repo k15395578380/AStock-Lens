@@ -537,58 +537,9 @@ def poll_telegraph_news() -> dict[str, Any]:
             new_pairs.append((obj, cls_res["p1_reason"]))
         s.commit()
 
-        if new_pairs and llm.available():
-            _batch_calibrate_db_news_sentiment(s, [obj for obj, _ in new_pairs[:30]])
-
+    # P0 性能与成本止血：电报轮询入库仅走 0.1ms 白盒规则分级，严禁在 2 分钟定时任务及 SQLite 事务内同步调用 LLM
     pushed = 0 if is_cold_boot else _dispatch_new_items(new_pairs)
     return {"fetched": len(candidates), "inserted": len(new_pairs), "pushed": pushed, "cold_boot": is_cold_boot}
-
-
-def _batch_calibrate_db_news_sentiment(session: Any, objs: list[NewsItem]) -> None:
-    """对新入库电报做批量上下文语义级 价值分级(P1/P2/P3) + 情绪(利好/中性/利空) 校准。"""
-    if not objs or not llm.available():
-        return
-    import json
-
-    pack = [{"id": idx, "title": o.title or "", "body": (o.content or "")[:150]} for idx, o in enumerate(objs)]
-    sys_prompt = (
-        "你是资深A股投研资讯主编，请结合上下文语义（含否定句、宏观预期差、政策/产业传导力度）评估每条资讯的价值分级与情绪性质：\n"
-        "- level: P1（国家级宏观/监管政策、央行降准降息、全市场级产业重大突破或重大风险）、P2（明确影响某行业板块或重要公司的实质催化）、P3（一般日常快讯、例行数据播报、无实质影响内容）\n"
-        "- sentiment: 利好 | 中性 | 利空\n"
-        '严格输出 JSON 数组：[{"id": 整数序号, "level": "P1"|"P2"|"P3", "sentiment": "利好"|"中性"|"利空"}]，不要输出其他内容。'
-    )
-    try:
-        raw_txt, _ = llm.chat(
-            messages=[
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": json.dumps(pack, ensure_ascii=False)},
-            ],
-            scene="news_sentiment_calibrate",
-            temperature=0.05,
-        )
-        cleaned = raw_txt.strip()
-        if "```" in cleaned:
-            cleaned = cleaned.split("```json")[-1].split("```")[0].strip() if "```json" in cleaned else cleaned.split("```")[1].strip()
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, list):
-            m_map = {int(x["id"]): x for x in parsed if isinstance(x, dict) and x.get("id") is not None}
-            changed = False
-            for idx, o in enumerate(objs):
-                node = m_map.get(idx)
-                if not node:
-                    continue
-                s_val = str(node.get("sentiment") or "").strip()
-                l_val = str(node.get("level") or "").strip().upper()
-                if s_val in ("利好", "中性", "利空") and o.sentiment != s_val:
-                    o.sentiment = s_val
-                    changed = True
-                if l_val in ("P1", "P2", "P3") and o.level != l_val:
-                    o.level = l_val
-                    changed = True
-            if changed:
-                session.commit()
-    except Exception as e:
-        log.debug("资讯池价值与情绪批量AI校准跳过: %s", e)
 
 
 def poll_watchlist_announcements(days: int = 14) -> dict[str, Any]:

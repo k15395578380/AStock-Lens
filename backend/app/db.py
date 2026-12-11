@@ -18,9 +18,22 @@ if DATABASE_URL.startswith("sqlite"):
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragma(dbapi_connection, _connection_record):  # type: ignore[no-untyped-def]
         cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL;")
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL;")
+        except Exception:
+            try:
+                cursor.execute("PRAGMA journal_mode=DELETE;")
+            except Exception:
+                pass
         cursor.execute("PRAGMA synchronous=NORMAL;")
         cursor.execute("PRAGMA busy_timeout=30000;")
+        # P0 读速调优：64MB 页缓存 + 内存临时表 + 256MB mmap 内存映射
+        cursor.execute("PRAGMA cache_size=-64000;")
+        cursor.execute("PRAGMA temp_store=MEMORY;")
+        try:
+            cursor.execute("PRAGMA mmap_size=268435456;")
+        except Exception:
+            pass
         cursor.close()
 
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
@@ -232,6 +245,75 @@ class InvestmentThesis(Base):
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, index=True)
 
 
+# ==================== 第四期新增：知行合一模拟盘 ====================
+class SimAccount(Base):
+    """公开模拟盘账户（知行合一实盘验证）。"""
+    __tablename__ = "sim_accounts"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, default=1, index=True)
+    name = Column(String(80), default="知行合一 · 公开模拟盘")
+    philosophy = Column(Text, default="高股息红利打底 + 景气成长波段轮动，严格执行看错修正线")
+    initial_cash = Column(Float, default=1000000.0)
+    cash = Column(Float, default=1000000.0)
+    benchmark_code = Column(String(12), default="000300")
+    benchmark_start_nav = Column(Float, nullable=True)
+    last_t1_refresh_date = Column(String(12), default="")
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class SimPosition(Base):
+    """模拟盘当前持仓（含 A 股 T+1 可用股数约束与逻辑备注）。"""
+    __tablename__ = "sim_positions"
+    __table_args__ = (UniqueConstraint("account_id", "code"),)
+    id = Column(Integer, primary_key=True)
+    account_id = Column(Integer, index=True)
+    code = Column(String(12), index=True)
+    name = Column(String(60), default="")
+    shares = Column(Integer, default=0)
+    available_shares = Column(Integer, default=0)
+    avg_cost = Column(Float, default=0.0)
+    thesis = Column(Text, default="")
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class SimTrade(Base):
+    """模拟盘交割单/调仓流水（每笔记录操作理由，形成闭环）。"""
+    __tablename__ = "sim_trades"
+    id = Column(Integer, primary_key=True)
+    account_id = Column(Integer, index=True)
+    trade_date = Column(String(12), index=True)
+    executed_at = Column(DateTime, default=datetime.now, index=True)
+    code = Column(String(12), index=True)
+    name = Column(String(60), default="")
+    side = Column(String(10))  # BUY / SELL
+    price = Column(Float)
+    shares = Column(Integer)
+    amount = Column(Float)
+    fee = Column(Float, default=0.0)
+    realized_pnl = Column(Float, nullable=True)
+    reason = Column(Text, default="")
+    review_ref = Column(String(40), default="")
+
+
+class SimNavHistory(Base):
+    """模拟盘每日净值与沪深300基准对照曲线。"""
+    __tablename__ = "sim_nav_history"
+    __table_args__ = (UniqueConstraint("account_id", "nav_date"),)
+    id = Column(Integer, primary_key=True)
+    account_id = Column(Integer, index=True)
+    nav_date = Column(String(12), index=True)
+    total_assets = Column(Float)
+    cash = Column(Float)
+    market_value = Column(Float)
+    nav = Column(Float)
+    daily_pct = Column(Float, default=0.0)
+    cum_pct = Column(Float, default=0.0)
+    benchmark_pct = Column(Float, default=0.0)
+    alpha_pct = Column(Float, default=0.0)
+    position_pct = Column(Float, default=0.0)
+
+
 def init_db() -> None:
     Base.metadata.create_all(engine)
     with SessionLocal() as s:
@@ -338,3 +420,23 @@ def set_setting(key: str, value: Any) -> None:
         else:
             row.value = data
         s.commit()
+
+
+def delete_setting(key: str) -> bool:
+    with SessionLocal() as s:
+        row = s.get(Setting, key)
+        if row is None:
+            return False
+        s.delete(row)
+        s.commit()
+        return True
+
+
+def delete_setting(key: str) -> bool:
+    with SessionLocal() as s:
+        row = s.get(Setting, key)
+        if row is None:
+            return False
+        s.delete(row)
+        s.commit()
+        return True

@@ -1,7 +1,25 @@
-import React from 'react';
-import { Button, Col, Input, Radio, Row, Space } from 'antd';
-import { CopyOutlined, DownloadOutlined } from '@ant-design/icons';
-import { fmtNum, fmtPct } from '../../api';
+import React, { useState } from 'react';
+import { Button, Card, Col, Input, Radio, Row, Space, Tooltip } from 'antd';
+import { CopyOutlined, DownloadOutlined, EditOutlined, ReloadOutlined, RobotOutlined, SaveOutlined } from '@ant-design/icons';
+import { A_DOWN_BAR, A_DOWN_COLOR, A_UP_BAR, A_UP_COLOR, fmtNum, fmtPct } from '../../api';
+import {
+  ClientCardTemplateSegmented,
+  getClientCardPalette,
+  useClientCardTemplate,
+} from '../../components/ClientCardTheme';
+import {
+  CardHeadlineEditorBar,
+  CardViewMode,
+  CardViewModeSegmented,
+} from '../../components/ClientCardHero';
+import { ClientReportCanvas } from '../../components/ClientReportCanvas';
+import {
+  CardNewsRow,
+  CardSectionHeader,
+  CardSectorRankGrid,
+  CardVerdictPanel,
+} from '../../components/ClientCardPrimitives';
+import { CardHeroSpec, CardHeroStat, checkHeadlineCompliance } from '../../utils/complianceGuard';
 import { HighlightedText } from './HighlightedText';
 
 interface ReviewClientCardProps {
@@ -10,10 +28,33 @@ interface ReviewClientCardProps {
   setCardTitle: (v: string) => void;
   authorTag: string;
   setAuthorTag: (v: string) => void;
+  savingCardCfg?: boolean;
+  onSaveAuthorTag?: () => void;
   exportingImg: boolean;
   onExportPng: (copyToClipboard: boolean) => void;
   onCopyWechat: () => void;
+  scenarioFocus?: string;
+  onChangeScenarioFocus?: (v: string) => void;
+  polishingScenarios?: boolean;
+  onChangeVerdict?: (field: 'stage_verdict' | 'key_variables' | 'watch_signals', val: string) => void;
+  onGenerateScenariosAi?: () => void;
+  refreshingCatalysts?: boolean;
+  onRefreshCatalysts?: () => void;
 }
+
+const NEUTRAL_CATALYST_NOTE =
+  '今日交易时段公开快讯中未见单一重磅事件驱动，盘面波动主要受场内资金轮动与量价结构影响。';
+
+const SYSTEM_ERROR_NOTE_RE =
+  /暂不可用|系统设置|AI\s*模型配置|upstream_busy|Please\s+retry|返回错误\s*\(|正在结合全天电报上下文/i;
+
+const getSafeClientCatalystNote = (rawNote: any): string => {
+  const txt = String(rawNote || '').trim();
+  if (!txt || SYSTEM_ERROR_NOTE_RE.test(txt)) {
+    return NEUTRAL_CATALYST_NOTE;
+  }
+  return txt;
+};
 
 export const ReviewClientCard: React.FC<ReviewClientCardProps> = ({
   data,
@@ -21,10 +62,24 @@ export const ReviewClientCard: React.FC<ReviewClientCardProps> = ({
   setCardTitle,
   authorTag,
   setAuthorTag,
+  savingCardCfg = false,
+  onSaveAuthorTag,
   exportingImg,
   onExportPng,
   onCopyWechat,
+  scenarioFocus = '',
+  onChangeScenarioFocus,
+  polishingScenarios = false,
+  onChangeVerdict,
+  onGenerateScenariosAi,
+  refreshingCatalysts = false,
+  onRefreshCatalysts,
 }) => {
+  const [showScenarioEditor, setShowScenarioEditor] = useState<boolean>(false);
+  const [template, setTemplate] = useClientCardTemplate('review', 'classic');
+  const [viewMode, setViewMode] = useState<CardViewMode>('full');
+  const [customHeadline, setCustomHeadline] = useState<string>('');
+
   const sent = data.sentiment || {};
   const breadth = data.breadth || {};
   const diffYi = data.turnover_diff_yi;
@@ -33,6 +88,391 @@ export const ReviewClientCard: React.FC<ReviewClientCardProps> = ({
   const catalysts: any[] = data.news_catalysts || [];
   const topInds: any[] = data.industry_top || [];
   const botInds: any[] = data.industry_bottom || [];
+  const priorVerif = data.prior_verification;
+
+  const backendHero: CardHeroSpec | undefined = data?.card_hero || card?.card_hero;
+  const shIdx = (data.indices || [])[0];
+  const fallbackHeroStats: CardHeroStat[] = [
+    {
+      label: shIdx?.name || '上证指数',
+      value: fmtPct(shIdx?.pct),
+      tone: (shIdx?.pct ?? 0) > 0 ? 'up' : (shIdx?.pct ?? 0) < 0 ? 'down' : 'neutral',
+    },
+    {
+      label: '两市成交',
+      value: data.total_turnover_yi ? `${data.total_turnover_yi.toLocaleString()}亿` : '--',
+      tone: (diffYi ?? 0) > 0 ? 'up' : (diffYi ?? 0) < 0 ? 'down' : 'neutral',
+    },
+    {
+      label: '涨跌家数',
+      value: `${breadth.up ?? 0} / ${breadth.down ?? 0}`,
+      tone: (breadth.up ?? 0) >= (breadth.down ?? 0) ? 'up' : 'down',
+    },
+  ];
+  const templateHeadline =
+    backendHero?.template_headline ||
+    backendHero?.headline ||
+    `两市成交${data.total_turnover_yi ? `${data.total_turnover_yi.toLocaleString()}亿` : '--'}，${shIdx?.name || '沪指'}${fmtPct(shIdx?.pct)}`;
+  const effectiveHeadline = (customHeadline.trim() || backendHero?.headline || templateHeadline).trim();
+  const heroStats: CardHeroStat[] =
+    backendHero?.hero_stats && backendHero.hero_stats.length > 0 ? backendHero.hero_stats : fallbackHeroStats;
+  const headlineCompliance = checkHeadlineCompliance(effectiveHeadline);
+
+  const renderReviewCardBody = () => {
+    const eyebrowText = template === 'blackgold' ? `PRIVATE WEALTH RESEARCH · ${cardTitle}` : cardTitle;
+    const metaRight = `${data.date || ''}｜${authorTag}`;
+    const pal = getClientCardPalette(template);
+    const dk = pal.isDark;
+
+    return (
+      <ClientReportCanvas
+        elementId="clean-review-card"
+        template={template}
+        viewMode={viewMode}
+        eyebrow={eyebrowText}
+        wechatEyebrow={`${cardTitle} · 3秒速览卡`}
+        metaRight={metaRight}
+        headline={effectiveHeadline}
+        subtitle={card.subtitle || '大盘复盘 · 量价结构 · 资金动向与后市观察'}
+        heroStats={heroStats}
+        coverVerdictLabel="01 · 今日收盘核心定调"
+        stageVerdict={card.stage_verdict}
+        keyVariables={card.key_variables}
+        coverWatchTitle="02 · 次日关键观察路标"
+        watchSignals={card.watch_signals || []}
+        complianceFooter={card.compliance_footer}
+        bodyGap={template === 'wechat' ? 10 : 14}
+      >
+        {template === 'wechat' ? (
+          <>
+            {(card.stage_verdict || (card.watch_signals || []).length > 0) && (
+              <div>
+                <CardSectionHeader template={template} index="01" title="今日收盘核心定调与次日观察" />
+                <CardVerdictPanel
+                  template={template}
+                  verdictLabel="收盘核心定调"
+                  stageVerdict={card.stage_verdict}
+                  varsLabel="核心变量"
+                  keyVariables={card.key_variables}
+                  watchLabel="次日关键观察"
+                  watchSignals={card.watch_signals || []}
+                  renderText={(txt) => <HighlightedText text={txt} />}
+                />
+              </div>
+            )}
+
+            <div>
+              <CardSectionHeader template={template} index="02" title="核心指数与市场温度" />
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, marginBottom: 10 }}>
+                {(data.indices || []).slice(0, 3).map((idx: any) => {
+                  const up = (idx.pct ?? 0) >= 0;
+                  return (
+                    <div
+                      key={idx.symbol || idx.name}
+                      style={{
+                        backgroundColor: '#ffffff',
+                        borderRadius: 10,
+                        padding: '9px 10px',
+                        border: `1px solid ${pal.hairline}`,
+                        borderTop: `3px solid ${up ? A_UP_BAR : A_DOWN_BAR}`,
+                      }}
+                    >
+                      <div style={{ fontSize: 12, fontWeight: 700, color: pal.subText }}>{idx.name}</div>
+                      <div style={{ fontSize: 17, fontWeight: 800, color: up ? A_UP_COLOR : A_DOWN_COLOR, marginTop: 2, fontVariantNumeric: 'tabular-nums' }}>
+                        {fmtPct(idx.pct)}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: pal.mutedText, fontVariantNumeric: 'tabular-nums' }}>{fmtNum(idx.price, 2)}</div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div style={{ backgroundColor: '#ffffff', borderRadius: 10, padding: '11px 13px', border: `1px solid ${pal.hairline}`, fontSize: 12.2, lineHeight: 1.7 }}>
+                <div style={{ fontVariantNumeric: 'tabular-nums' }}>
+                  <b>两市成交：</b>
+                  <b style={{ color: pal.cardText }}>{data.total_turnover_yi ? `${data.total_turnover_yi.toLocaleString()} 亿` : '--'}</b>
+                  {diffYi !== null && diffYi !== undefined && (
+                    <span style={{ color: diffYi >= 0 ? A_UP_COLOR : A_DOWN_COLOR, fontWeight: 700, marginLeft: 6 }}>
+                      ({diffYi >= 0 ? `放量 +${diffYi}亿` : `缩量 ${diffYi}亿`})
+                    </span>
+                  )}
+                  {' · '}情绪 <b style={{ color: A_UP_COLOR }}>{sent.temperature ?? '--'}℃</b> · 涨 <b style={{ color: A_UP_COLOR }}>{breadth.up ?? 0}</b> / 跌{' '}
+                  <b style={{ color: A_DOWN_COLOR }}>{breadth.down ?? 0}</b>（涨停 <b style={{ color: A_UP_COLOR }}>{breadth.limit_up ?? 0}</b> 家）
+                </div>
+                <div style={{ marginTop: 4 }}>
+                  <b style={{ color: A_UP_COLOR }}>领涨：</b>
+                  {topInds.slice(0, 3).map((it: any) => `${it.name}(${fmtPct(it.pct)})`).join('、') || '--'}
+                </div>
+                <div style={{ marginTop: 2 }}>
+                  <b style={{ color: A_DOWN_COLOR }}>回调：</b>
+                  {botInds.slice(0, 3).map((it: any) => `${it.name}(${fmtPct(it.pct)})`).join('、') || '--'}
+                </div>
+              </div>
+            </div>
+
+            {catalysts.length > 0 && (
+              <div style={{ backgroundColor: '#ffffff', borderRadius: 10, padding: '12px 14px', border: `1px solid ${pal.hairline}` }}>
+                <CardSectionHeader template={template} index="03" title="核心催化归因" rightMeta="全时段核实" />
+                {catalysts.slice(0, 3).map((n: any, i: number, arr: any[]) => {
+                  const tagTxt = n.tag || '驱动';
+                  const tone = ['海外冲击', '利空'].includes(tagTxt)
+                    ? 'cold'
+                    : tagTxt === '板块催化'
+                      ? 'warm'
+                      : 'key';
+                  return (
+                    <CardNewsRow
+                      key={i}
+                      template={template}
+                      tag={tagTxt}
+                      tone={tone}
+                      title={<HighlightedText text={n.title} />}
+                      hint={n.reason_hint ? <>↳ 传导逻辑：{n.reason_hint}</> : undefined}
+                      isLast={i === arr.length - 1}
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+          {(card.key_points || []).length > 0 && (
+            <div style={{ backgroundColor: pal.highlightBoxBg, border: pal.highlightBoxBorder, borderRadius: 10, padding: '12px 14px' }}>
+              <CardSectionHeader template={template} title="今日 30 秒核心看点速读" rightMeta="重点标注" />
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {card.key_points.map((kp: any, idx: number) => (
+                  <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: 9, fontSize: 12.5, lineHeight: 1.55 }}>
+                    <span
+                      style={{
+                        display: 'inline-block',
+                        backgroundColor: dk ? '#E5C77A' : '#B45309',
+                        color: dk ? '#090C12' : '#ffffff',
+                        fontWeight: 800,
+                        fontSize: 11,
+                        padding: '2px 7px',
+                        borderRadius: 5,
+                        flexShrink: 0,
+                        marginTop: 1,
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      看点{idx + 1}·{kp.tag}
+                    </span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <b style={{ color: pal.cardText }}>
+                        <HighlightedText text={kp.title} dark={dk} />
+                      </b>
+                      {kp.hint && (
+                        <div style={{ fontSize: 11.5, color: pal.highlightHint, marginTop: 2 }}>↳ {kp.hint}</div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {priorVerif?.available && (
+            <div style={{ backgroundColor: pal.verifBg, border: pal.verifBorder, borderRadius: 9, padding: '10px 13px', fontSize: 12, lineHeight: 1.55 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 3 }}>
+                <b style={{ color: pal.verifTitle, minWidth: 0 }}>{priorVerif.source_label || '前序盘面定调与观察回溯'}</b>
+                <span style={{ fontWeight: 700, color: dk ? '#FDE68A' : priorVerif.hit_color || '#0284c7', fontSize: 11.5, flexShrink: 0, whiteSpace: 'nowrap' }}>
+                  收盘状态：{priorVerif.hit_label}
+                </span>
+              </div>
+              {priorVerif.prior_signpost && (
+                <div style={{ color: pal.mutedText, fontSize: 11.5 }}>原阶段定调：{priorVerif.prior_signpost}</div>
+              )}
+              <div style={{ color: pal.cardText, marginTop: 2 }}>{priorVerif.actual_summary}</div>
+            </div>
+          )}
+
+          <div>
+            <CardSectionHeader template={template} index="01" title="大盘六大核心指数与两市量能定格" />
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+              {(data.indices || []).slice(0, 6).map((idx: any) => {
+                const up = (idx.pct ?? 0) >= 0;
+                return (
+                  <div
+                    key={idx.symbol || idx.name}
+                    style={{
+                      backgroundColor: pal.panelBg,
+                      border: pal.panelBorder,
+                      borderTop: `2.5px solid ${up ? pal.upBarFill : pal.downBarFill}`,
+                      borderRadius: 9,
+                      padding: '8px 11px',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
+                      <b style={{ color: pal.cardText }}>{idx.name}</b>
+                      <span
+                        style={{
+                          fontWeight: 800,
+                          fontSize: 11.5,
+                          color: up ? pal.upText : pal.downText,
+                          backgroundColor: up ? pal.upPillBg : pal.downPillBg,
+                          padding: '1px 6px',
+                          borderRadius: 4,
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {fmtPct(idx.pct)}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 15.5, fontWeight: 800, color: up ? pal.upText : pal.downText, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
+                      {fmtNum(idx.price, 2)}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div
+              style={{
+                marginTop: 8,
+                backgroundColor: pal.panelBg,
+                border: pal.panelBorder,
+                borderRadius: 9,
+                padding: '9px 13px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                fontSize: 12.5,
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              <span>
+                <b style={{ color: pal.subText }}>沪深两市成交额：</b>
+                <b style={{ color: pal.cardText, fontSize: 14.5 }}>
+                  {data.total_turnover_yi ? `${data.total_turnover_yi.toLocaleString()} 亿` : '--'}
+                </b>
+              </span>
+              <span style={{ color: (diffYi ?? 0) >= 0 ? pal.upText : pal.downText, fontWeight: 700 }}>
+                {diffYi !== null && diffYi !== undefined
+                  ? `较昨 ${diffYi >= 0 ? '放量 +' : '缩量 '}${diffYi}亿 (${(diffPct ?? 0) >= 0 ? '+' : ''}${diffPct}%)`
+                  : ''}
+              </span>
+            </div>
+          </div>
+
+          <div>
+            <CardSectionHeader
+              template={template}
+              index="02"
+              title="市场情绪与板块冷暖"
+              rightMeta={`涨 ${breadth.up ?? 0} / 跌 ${breadth.down ?? 0} · 涨停 ${breadth.limit_up ?? 0} · 封板率 ${breadth.seal_rate_pct ?? '--'}%`}
+            />
+            <CardSectorRankGrid template={template} topItems={topInds} bottomItems={botInds} />
+          </div>
+
+          <div>
+            <CardSectionHeader template={template} index="03" title="赚钱效应与涨停连板阶梯" />
+            <div style={{ backgroundColor: pal.panelBg, padding: '11px 14px', borderRadius: 10, border: pal.panelBorder, fontSize: 12, lineHeight: 1.65, color: pal.subText }}>
+              <div style={{ marginBottom: 7, fontVariantNumeric: 'tabular-nums' }}>
+                情绪温度：<b style={{ color: pal.upText }}>{sent.temperature ?? '--'}℃</b> ｜ 昨涨停今溢价：
+                <b style={{ color: (breadth.prev_zt_premium_pct ?? 0) >= 0 ? pal.upText : pal.downText }}>
+                  {breadth.prev_zt_premium_pct !== null && breadth.prev_zt_premium_pct !== undefined
+                    ? `${breadth.prev_zt_premium_pct > 0 ? '+' : ''}${breadth.prev_zt_premium_pct}%`
+                    : '--'}
+                </b>{' '}
+                ｜ 炸板 <b style={{ color: pal.cardText }}>{breadth.broken ?? 0}</b> 家 ｜ 最高 <b style={{ color: pal.cardText }}>{breadth.max_board ?? 1}</b> 板
+              </div>
+              {(card.ladder_summary || []).length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  {card.ladder_summary.map((tier: any, idx: number) => {
+                    const streak = Number(tier.streak ?? 0);
+                    const tBg =
+                      streak >= 3
+                        ? pal.tagWarmBg
+                        : streak === 2
+                          ? pal.tagKeyBg
+                          : pal.pillNeutralBg;
+                    const tCol =
+                      streak >= 3
+                        ? pal.tagWarmText
+                        : streak === 2
+                          ? pal.tagKeyText
+                          : pal.pillNeutralText;
+                    return (
+                      <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            backgroundColor: tBg,
+                            color: tCol,
+                            fontWeight: 700,
+                            fontSize: 11,
+                            padding: '1px 7px',
+                            borderRadius: 5,
+                            flexShrink: 0,
+                            whiteSpace: 'nowrap',
+                            marginTop: 1,
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        >
+                          {tier.label}({tier.total_count}家)
+                        </span>
+                        <span style={{ color: pal.subText, flex: 1, minWidth: 0 }}>{(tier.stocks || []).join('、')}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <CardSectionHeader template={template} index="04" title="今日盘面核心驱动与催化" rightMeta="全时段核实归因" />
+            <div style={{ backgroundColor: pal.panelBg, padding: '12px 14px', borderRadius: 10, border: pal.panelBorder }}>
+              {catalysts.length > 0 ? (
+                catalysts.slice(0, 4).map((n: any, i: number, arr: any[]) => {
+                  const tagTxt = n.tag || '市场驱动';
+                  const tone = ['海外冲击', '利空'].includes(tagTxt)
+                    ? 'cold'
+                    : tagTxt === '板块催化'
+                      ? 'warm'
+                      : 'key';
+                  return (
+                    <CardNewsRow
+                      key={i}
+                      template={template}
+                      tag={tagTxt}
+                      tone={tone}
+                      title={<HighlightedText text={n.title} dark={dk} />}
+                      hint={n.reason_hint ? <>↳ 传导逻辑：{n.reason_hint}</> : undefined}
+                      metaLeft={<span>影响方向：<b>{n.sector}</b></span>}
+                      metaRight={`出处：${n.source} · ${n.pub_time}`}
+                      isLast={i === arr.length - 1}
+                    />
+                  );
+                })
+              ) : (
+                <div style={{ fontSize: 12, color: pal.mutedText }}>
+                  {getSafeClientCatalystNote(data.catalyst_note)}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <CardSectionHeader template={template} index="05" title="收盘阶段定调与次日关键观察路标" />
+            <CardVerdictPanel
+              template={template}
+              verdictLabel="当前盘面定调"
+              stageVerdict={card.stage_verdict}
+              varsLabel="核心变量与矛盾"
+              keyVariables={card.key_variables}
+              watchLabel="次日关键观察与应对路标"
+              watchSignals={card.watch_signals || []}
+              renderText={(txt) => <HighlightedText text={txt} dark={dk} />}
+            />
+          </div>
+
+          </>
+        )}
+      </ClientReportCanvas>
+    );
+  };
 
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
@@ -51,22 +491,40 @@ export const ReviewClientCard: React.FC<ReviewClientCardProps> = ({
                 { label: '早报', value: '早报' },
               ]}
             />
-            <Input
-              size="small"
-              value={authorTag}
-              onChange={(e) => setAuthorTag(e.target.value)}
-              style={{ width: 95 }}
-              placeholder="署名"
-            />
+            <Space.Compact size="small">
+              <Input
+                size="small"
+                value={authorTag}
+                onChange={(e) => setAuthorTag(e.target.value)}
+                onPressEnter={() => onSaveAuthorTag?.()}
+                style={{ width: 100 }}
+                placeholder="署名"
+              />
+              {onSaveAuthorTag && (
+                <Tooltip title="永久保存卡片抬头与署名">
+                  <Button size="small" icon={<SaveOutlined />} loading={savingCardCfg} onClick={onSaveAuthorTag} />
+                </Tooltip>
+              )}
+            </Space.Compact>
           </Space>
         </Col>
         <Col>
-          <Space wrap>
-            <Button size="small" type="primary" icon={<CopyOutlined />} loading={exportingImg} onClick={() => onExportPng(true)}>
-              复制长图发微信
+          <Space wrap size={6}>
+            <ClientCardTemplateSegmented value={template} onChange={setTemplate} />
+            <CardViewModeSegmented value={viewMode} onChange={setViewMode} />
+            {onRefreshCatalysts && (
+              <Button size="small" icon={<ReloadOutlined />} loading={refreshingCatalysts} onClick={onRefreshCatalysts}>
+                重新归因盘面催化
+              </Button>
+            )}
+            <Button size="small" icon={<EditOutlined />} onClick={() => setShowScenarioEditor(!showScenarioEditor)}>
+              {showScenarioEditor ? '收起定调面板' : '定调/修改观点'}
             </Button>
-            <Button size="small" icon={<DownloadOutlined />} loading={exportingImg} onClick={() => onExportPng(false)}>
-              下载 PNG
+            <Button size="small" type="primary" icon={<CopyOutlined />} loading={exportingImg} disabled={!headlineCompliance.passed} onClick={() => onExportPng(true)}>
+              {viewMode === 'cover' ? '复制封面卡发微信' : '复制长图发微信'}
+            </Button>
+            <Button size="small" icon={<DownloadOutlined />} loading={exportingImg} disabled={!headlineCompliance.passed} onClick={() => onExportPng(false)}>
+              {viewMode === 'cover' ? '下载封面 PNG' : '下载 PNG'}
             </Button>
             <Button size="small" icon={<CopyOutlined />} onClick={onCopyWechat}>
               复制文字版
@@ -75,303 +533,60 @@ export const ReviewClientCard: React.FC<ReviewClientCardProps> = ({
         </Col>
       </Row>
 
-      <div
-        id="clean-review-card"
-        style={{
-          maxWidth: 660,
-          margin: '0 auto',
-          borderRadius: 12,
-          overflow: 'hidden',
-          border: '1px solid #cbd5e1',
-          background: '#ffffff',
-          color: '#0f172a',
-          fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
-          boxShadow: '0 8px 24px rgba(15,23,42,0.07)',
-        }}
-      >
-        {/* 1. 深蓝渐变报头 */}
-        <div style={{ background: 'linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%)', color: '#ffffff', padding: '18px 22px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div>
-              <div style={{ fontSize: 22, fontWeight: 800, letterSpacing: 1 }}>{cardTitle}</div>
-              <div style={{ fontSize: 12.5, opacity: 0.85, marginTop: 3 }}>
-                {card.subtitle || '大盘复盘 · 量价结构 · 资金动向与后市观察'}
-              </div>
-            </div>
-            <div style={{ textAlign: 'right' }}>
-              <div style={{ fontSize: 15, fontWeight: 800, color: '#fbbf24' }}>{data.date}</div>
-              <div style={{ fontSize: 12, opacity: 0.85, marginTop: 2 }}>{authorTag}</div>
-            </div>
-          </div>
-        </div>
+      <CardHeadlineEditorBar
+        value={customHeadline || effectiveHeadline}
+        templateHeadline={templateHeadline}
+        onChange={setCustomHeadline}
+        compliance={headlineCompliance}
+      />
 
-        <div style={{ padding: '16px 22px', display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {/* 2. 黄色 30 秒核心看点速读 */}
-          {(card.key_points || []).length > 0 && (
-            <div style={{ background: '#fffbeb', border: '1.5px solid #fcd34d', borderRadius: 10, padding: '12px 14px' }}>
-              <div style={{ fontSize: 13.5, fontWeight: 800, color: '#b45309', marginBottom: 8 }}>
-                🎯 今日 30 秒核心看点速读（重点标注）
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {card.key_points.map((kp: any, idx: number) => (
-                  <div key={idx} style={{ fontSize: 12.5, lineHeight: 1.55 }}>
-                    <span
-                      style={{
-                        display: 'inline-block',
-                        background: '#d97706',
-                        color: '#fff',
-                        fontWeight: 700,
-                        fontSize: 11,
-                        padding: '1px 6px',
-                        borderRadius: 4,
-                        marginRight: 6,
-                      }}
-                    >
-                      看点{idx + 1}·{kp.tag}
-                    </span>
-                    <b style={{ color: '#0f172a' }}>
-                      <HighlightedText text={kp.title} />
-                    </b>
-                    <div style={{ fontSize: 11.5, color: '#78350f', marginLeft: 56, marginTop: 1 }}>↳ {kp.hint}</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
+      {showScenarioEditor && (
+        <Card
+          size="small"
+          type="inner"
+          title="✍️ 收盘阶段定调与次日关键观察（实时同步长卡、文字版与次日早报回溯）"
+          extra={
+            onGenerateScenariosAi && (
+              <Button size="small" type="primary" ghost icon={<RobotOutlined />} loading={polishingScenarios} onClick={onGenerateScenariosAi}>
+                AI 定调生成/润色
+              </Button>
+            )
+          }
+          bodyStyle={{ padding: '10px 12px' }}
+        >
+          <Space direction="vertical" size={7} style={{ width: '100%' }}>
+            <Input
+              size="small"
+              placeholder="一句话定调（选填，如：今日普跌但未出恐慌盘也未极致缩量，明日继续观望等靴子落地）"
+              value={scenarioFocus}
+              onChange={(e) => onChangeScenarioFocus?.(e.target.value)}
+              onPressEnter={() => onGenerateScenariosAi?.()}
+            />
+            <Input.TextArea
+              rows={2}
+              placeholder="🎯 当前盘面定调..."
+              value={card.stage_verdict || ''}
+              onChange={(e) => onChangeVerdict?.('stage_verdict', e.target.value)}
+              style={{ fontSize: 12 }}
+            />
+            <Input
+              size="small"
+              addonBefore="⚡ 核心变量"
+              value={card.key_variables || ''}
+              onChange={(e) => onChangeVerdict?.('key_variables', e.target.value)}
+            />
+            <Input.TextArea
+              rows={2}
+              placeholder="👀 次日关键观察与应对路标（每行一条，1~3条即可）..."
+              value={(card.watch_signals || []).join('\n')}
+              onChange={(e) => onChangeVerdict?.('watch_signals', e.target.value)}
+              style={{ fontSize: 12 }}
+            />
+          </Space>
+        </Card>
+      )}
 
-          {/* 3. 六大核心指数与两市量能 */}
-          <div>
-            <div style={{ fontSize: 13.5, fontWeight: 800, color: '#1e3a8a', marginBottom: 8 }}>
-              📈 大盘六大核心指数与两市量能定格
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
-              {(data.indices || []).slice(0, 6).map((idx: any) => {
-                const up = (idx.pct ?? 0) >= 0;
-                return (
-                  <div
-                    key={idx.symbol || idx.name}
-                    style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
-                      <b style={{ color: '#1e293b' }}>{idx.name}</b>
-                      <span
-                        style={{
-                          fontWeight: 800,
-                          fontSize: 11.5,
-                          color: up ? '#cf1322' : '#15803d',
-                          background: up ? '#fff1f0' : '#f0fdf4',
-                          padding: '0 5px',
-                          borderRadius: 4,
-                        }}
-                      >
-                        {fmtPct(idx.pct)}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: 15, fontWeight: 800, color: up ? '#cf1322' : '#15803d', marginTop: 3 }}>
-                      {fmtNum(idx.price, 2)}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-            <div
-              style={{
-                marginTop: 8,
-                background: '#f8fafc',
-                border: '1px solid #e2e8f0',
-                borderRadius: 8,
-                padding: '8px 12px',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                fontSize: 12.5,
-              }}
-            >
-              <span>
-                <b style={{ color: '#1e293b' }}>沪深两市成交额：</b>
-                <b style={{ color: '#0f172a', fontSize: 14 }}>
-                  {data.total_turnover_yi ? `${data.total_turnover_yi.toLocaleString()} 亿` : '--'}
-                </b>
-              </span>
-              <span style={{ color: (diffYi ?? 0) >= 0 ? '#cf1322' : '#15803d', fontWeight: 700 }}>
-                {diffYi !== null && diffYi !== undefined
-                  ? `较昨 ${diffYi >= 0 ? '放量 +' : '缩量 '}${diffYi}亿 (${(diffPct ?? 0) >= 0 ? '+' : ''}${diffPct}%)`
-                  : ''}
-              </span>
-            </div>
-          </div>
-
-          {/* 4. 板块冷暖 */}
-          <div>
-            <div style={{ fontSize: 13.5, fontWeight: 800, color: '#1e3a8a', marginBottom: 8 }}>
-              📊 市场情绪与板块冷暖（涨 {breadth.up ?? 0} / 跌 {breadth.down ?? 0} · 涨停 {breadth.limit_up ?? 0} · 封板率 {breadth.seal_rate_pct ?? '--'}%）
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, background: '#f8fafc', padding: '10px 12px', borderRadius: 8, border: '1px solid #e2e8f0' }}>
-              <div>
-                <div style={{ fontSize: 11.5, fontWeight: 700, color: '#cf1322', marginBottom: 5 }}>🔥 领涨前四行业板块</div>
-                {topInds.slice(0, 4).map((it: any, i: number) => {
-                  const barW = Math.min(100, Math.max(12, Math.abs(it.pct || 0) * 18));
-                  return (
-                    <div key={i} style={{ marginBottom: 4, fontSize: 12 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                        <span>{it.name}</span>
-                        <b style={{ color: '#cf1322' }}>{fmtPct(it.pct)}</b>
-                      </div>
-                      <div style={{ height: 5, background: '#fee2e2', borderRadius: 3, overflow: 'hidden', marginTop: 1 }}>
-                        <div style={{ width: `${barW}%`, height: '100%', background: '#ef4444' }} />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-              <div>
-                <div style={{ fontSize: 11.5, fontWeight: 700, color: '#15803d', marginBottom: 5 }}>💧 回调前四行业板块</div>
-                {botInds.slice(0, 4).map((it: any, i: number) => {
-                  const barW = Math.min(100, Math.max(12, Math.abs(it.pct || 0) * 18));
-                  return (
-                    <div key={i} style={{ marginBottom: 4, fontSize: 12 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                        <span>{it.name}</span>
-                        <b style={{ color: '#15803d' }}>{fmtPct(it.pct)}</b>
-                      </div>
-                      <div style={{ height: 5, background: '#dcfce7', borderRadius: 3, overflow: 'hidden', marginTop: 1 }}>
-                        <div style={{ width: `${barW}%`, height: '100%', background: '#22c55e' }} />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          {/* 4.5 涨停阶梯与赚钱效应 */}
-          <div>
-            <div style={{ fontSize: 13.5, fontWeight: 800, color: '#1e3a8a', marginBottom: 6 }}>
-              🔥 赚钱效应与涨停连板阶梯
-            </div>
-            <div style={{ background: '#f8fafc', padding: '10px 12px', borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 12, lineHeight: 1.65 }}>
-              <div style={{ marginBottom: 6 }}>
-                情绪温度：<b style={{ color: '#cf1322' }}>{sent.temperature ?? '--'}℃</b> ｜ 昨涨停今溢价：
-                <b style={{ color: (breadth.prev_zt_premium_pct ?? 0) >= 0 ? '#cf1322' : '#15803d' }}>
-                  {breadth.prev_zt_premium_pct !== null && breadth.prev_zt_premium_pct !== undefined
-                    ? `${breadth.prev_zt_premium_pct > 0 ? '+' : ''}${breadth.prev_zt_premium_pct}%`
-                    : '--'}
-                </b>{' '}
-                ｜ 炸板 <b>{breadth.broken ?? 0}</b> 家 ｜ 最高 <b>{breadth.max_board ?? 1}</b> 板
-              </div>
-              {(card.ladder_summary || []).length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  {card.ladder_summary.map((tier: any, idx: number) => (
-                    <div key={idx}>
-                      <span
-                        style={{
-                          display: 'inline-block',
-                          background: tier.streak >= 3 ? '#fee2e2' : '#e0f2fe',
-                          color: tier.streak >= 3 ? '#b91c1c' : '#0369a1',
-                          fontWeight: 700,
-                          fontSize: 11,
-                          padding: '0 6px',
-                          borderRadius: 4,
-                          marginRight: 6,
-                        }}
-                      >
-                        {tier.label}({tier.total_count}家)
-                      </span>
-                      <span style={{ color: '#334155' }}>{(tier.stocks || []).join('、')}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* 5. 今日核心驱动与因果归因 */}
-          <div>
-            <div style={{ fontSize: 13.5, fontWeight: 800, color: '#1e3a8a', marginBottom: 6 }}>
-              📰 今日盘面核心驱动与催化（全时段核实归因）
-            </div>
-            <div style={{ background: '#f8fafc', padding: '10px 12px', borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 12.5, lineHeight: 1.6 }}>
-              {catalysts.length > 0 ? (
-                catalysts.slice(0, 4).map((n: any, i: number) => {
-                  const tagTxt = n.tag || '市场驱动';
-                  const isShock = ['海外冲击', '利空'].includes(tagTxt);
-                  const isSector = tagTxt === '板块催化';
-                  const badgeBg = isShock ? '#dcfce7' : isSector ? '#fee2e2' : '#fef3c7';
-                  const badgeColor = isShock ? '#15803d' : isSector ? '#b91c1c' : '#b45309';
-                  return (
-                    <div key={i} style={{ marginBottom: i < catalysts.length - 1 ? 8 : 0 }}>
-                      <div>
-                        <span
-                          style={{
-                            display: 'inline-block',
-                            background: badgeBg,
-                            color: badgeColor,
-                            fontWeight: 700,
-                            fontSize: 11,
-                            padding: '0 5px',
-                            borderRadius: 4,
-                            marginRight: 6,
-                          }}
-                        >
-                          {tagTxt}
-                        </span>
-                        <b style={{ color: '#0f172a' }}>
-                          <HighlightedText text={n.title} />
-                        </b>
-                      </div>
-                      {n.reason_hint && (
-                        <div style={{ fontSize: 11.5, color: '#1d4ed8', marginLeft: 52, marginTop: 2, fontWeight: 600 }}>
-                          ↳ 传导逻辑：{n.reason_hint}
-                        </div>
-                      )}
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11, marginLeft: 52, marginTop: 2, color: '#64748b' }}>
-                        <span>影响方向：<b>{n.sector}</b></span>
-                        <span>出处：{n.source} · {n.pub_time}</span>
-                      </div>
-                    </div>
-                  );
-                })
-              ) : (
-                <div style={{ fontSize: 12, color: '#475569' }}>
-                  {data.catalyst_note || '今日交易时段公开快讯中未见单一重磅事件驱动，盘面波动主要受场内资金轮动与量价结构影响。'}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* 6. 大盘传导总结与三态观察路标 */}
-          <div>
-            <div style={{ fontSize: 13.5, fontWeight: 800, color: '#1e3a8a', marginBottom: 6 }}>
-              🧭 大盘复盘总结与后市三态观察路标
-            </div>
-            <div style={{ fontSize: 12.5, color: '#334155', marginBottom: 8, lineHeight: 1.6 }}>
-              <HighlightedText text={card.interpretation || ''} />
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {(card.scenarios || []).map((sc: any, i: number) => (
-                <div
-                  key={i}
-                  style={{
-                    padding: '7px 10px',
-                    borderRadius: 6,
-                    borderLeft: `4px solid ${i === 0 ? '#16a34a' : i === 2 ? '#d97706' : '#2563eb'}`,
-                    background: i === 0 ? '#f0fdf4' : i === 2 ? '#fffbeb' : '#eff6ff',
-                    fontSize: 12.5,
-                  }}
-                >
-                  <b>{sc.tag}：</b>
-                  <HighlightedText text={sc.desc} />
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* 7. 合规免责声明 */}
-          <div style={{ borderTop: '1px dashed #cbd5e1', paddingTop: 10, fontSize: 11.5, color: '#64748b', lineHeight: 1.5 }}>
-            {card.compliance_footer}
-          </div>
-        </div>
-      </div>
+      {renderReviewCardBody()}
     </Space>
   );
 };

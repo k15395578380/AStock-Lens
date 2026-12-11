@@ -180,6 +180,33 @@ def _pick_following_ths_industries(
     return rows[:3], "snapshot"
 
 
+_RING_BUFFERS: dict[str, list[dict[str, Any]]] = {}
+_LAST_DB_FLUSH: dict[str, float] = {}
+_MAX_SNAPSHOTS = 48
+_DB_FLUSH_INTERVAL_SEC = 900.0
+
+
+def _prune_old_ind_series_settings(keep_days: int = 3) -> None:
+    """清理超过 3 天的历史行业分时序列，防止 settings 表膨胀。"""
+    try:
+        from sqlalchemy import select
+        from ..db import SessionLocal, Setting
+
+        with SessionLocal() as s:
+            rows = s.execute(
+                select(Setting.key).where(Setting.key.like(f"{THS_IND_SERIES_PREFIX}%"))
+            ).scalars().all()
+            keys = sorted(str(k) for k in rows)
+            if len(keys) > keep_days:
+                for old_k in keys[:-keep_days]:
+                    row = s.get(Setting, old_k)
+                    if row is not None:
+                        s.delete(row)
+                s.commit()
+    except Exception:
+        pass
+
+
 def collect_and_get_intraday_markers(
     curve_date: str,
     latest_hhmm: str,
@@ -191,23 +218,36 @@ def collect_and_get_intraday_markers(
     con_df: pd.DataFrame | None = None,
     intraday_series: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """采集同花顺行业分时序列，并仅在大盘同步拉升/杀跌时用同花顺行业进行标注。"""
+    """采集同花顺行业分时序列（内存 Ring Buffer + 15 分钟节流落盘），仅在大盘同步拉升/杀跌时用同花顺行业进行标注。"""
     storage_key = f"{THS_IND_SERIES_PREFIX}{curve_date}"
-    stored: list[dict[str, Any]] = get_setting(storage_key, []) or []
-    if not isinstance(stored, list):
-        stored = []
+    stored = _RING_BUFFERS.get(curve_date)
+    if stored is None:
+        raw = get_setting(storage_key, []) or []
+        stored = list(raw) if isinstance(raw, list) else []
+        if len(_RING_BUFFERS) >= 3:
+            for old_d in sorted(_RING_BUFFERS.keys())[:-2]:
+                _RING_BUFFERS.pop(old_d, None)
+        _RING_BUFFERS[curve_date] = stored
 
     snap_time = latest_hhmm if (_hhmm_to_min(latest_hhmm) or 0) >= 9 * 60 + 30 else "15:00"
     snap_min = _hhmm_to_min(snap_time) or 900
 
     ind_map = _extract_ths_industry_map(ind_df)
     if ind_map and (is_market_open or not stored):
-        dup = any(abs((_hhmm_to_min(str(s.get("time") or "")) or 0) - snap_min) < 3 for s in stored)
+        dup = any(abs((_hhmm_to_min(str(s.get("time") or "")) or 0) - snap_min) < 5 for s in stored)
         if not dup:
             stored.append({"time": snap_time, "industries": ind_map})
             stored.sort(key=lambda x: str(x.get("time") or ""))
-            stored = stored[-120:]
-            set_setting(storage_key, stored)
+            if len(stored) > _MAX_SNAPSHOTS:
+                stored = stored[-_MAX_SNAPSHOTS:]
+            _RING_BUFFERS[curve_date] = stored
+
+            now_ts = time.time()
+            last_flush = _LAST_DB_FLUSH.get(curve_date, 0.0)
+            if (not is_market_open) or (now_ts - last_flush >= _DB_FLUSH_INTERVAL_SEC) or len(stored) <= 2:
+                set_setting(storage_key, stored)
+                _LAST_DB_FLUSH[curve_date] = now_ts
+                _prune_old_ind_series_settings(keep_days=3)
 
     events = _detect_sync_surge_drop_events(
         base_times=base_times,

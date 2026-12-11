@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Popover, Spin, Typography } from 'antd';
-import { apiFetch, fmtPct, pctColor } from '../api';
+import { A_DOWN_COLOR, A_UP_COLOR, apiFetch, fmtPct, pctColor } from '../api';
 
 const { Text } = Typography;
 
@@ -35,8 +35,8 @@ const MiniCurveSvg: React.FC<{
   const areaD = `${lineD} L${width},${height} L0,${height} Z`;
   const baseY = preClose ? toY(preClose) : toY(vals[0]);
   const isUp = (pct ?? 0) >= 0;
-  const stroke = isUp ? '#cf1322' : '#16a34a';
-  const fill = isUp ? 'rgba(207,19,34,0.10)' : 'rgba(22,163,74,0.10)';
+  const stroke = isUp ? A_UP_COLOR : A_DOWN_COLOR;
+  const fill = isUp ? 'rgba(201,42,42,0.10)' : 'rgba(24,121,78,0.10)';
 
   return (
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ display: 'block' }}>
@@ -86,7 +86,7 @@ export const StockHoverMiniChart: React.FC<StockHoverMiniChartProps> = ({
   };
 
   const content = (
-    <div style={{ width: 252 }}>
+    <div className="stock-hover-mini" style={{ width: 252 }}>
       {loading && !curve ? (
         <div style={{ height: 96, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
           <Spin size="small" tip="加载分时..." />

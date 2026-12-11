@@ -1,6 +1,7 @@
 import React from 'react';
 import { Card, Col, Row, Tag, Typography } from 'antd';
-import ReactECharts from 'echarts-for-react';
+import ReactEChart from '../../components/ReactEChart';
+import { A_DOWN_BAR, A_DOWN_COLOR, A_FLAT_COLOR, A_UP_BAR, A_UP_COLOR } from '../../api';
 
 const { Text } = Typography;
 
@@ -12,7 +13,7 @@ interface IntradayChartsPanelProps {
 const SERIES_COLORS: Record<string, string> = {
   sh000001: '#0f172a',
   sz399001: '#7c3aed',
-  sz399006: '#cf1322',
+  sz399006: A_UP_COLOR,
   sh000300: '#2563eb',
   sh000688: '#d97706',
 };
@@ -33,7 +34,7 @@ export const IntradayChartsPanel: React.FC<IntradayChartsPanelProps> = ({
         if (!Array.isArray(params)) {
           if (params?.componentType === 'markPoint' && params?.data?.markerMeta) {
             const mk = params.data.markerMeta;
-            const color = mk.direction === 'up' ? '#cf1322' : '#15803d';
+            const color = mk.direction === 'up' ? A_UP_COLOR : A_DOWN_COLOR;
             return `<div style="max-width:300px;white-space:normal;line-height:1.5;">
               <div style="font-weight:700;color:${color};">${mk.time} · ${mk.tag} (${mk.value_text})</div>
               <div style="font-size:12px;color:#334155;margin-top:3px;">${mk.detail}</div>
@@ -49,10 +50,10 @@ export const IntradayChartsPanel: React.FC<IntradayChartsPanelProps> = ({
         });
         const hitMk = chartMarkers.find((m) => m.time === t);
         if (hitMk) {
-          const color = hitMk.direction === 'up' ? '#cf1322' : '#15803d';
+          const color = hitMk.direction === 'up' ? A_UP_COLOR : A_DOWN_COLOR;
           lines.push(
             `<div style="margin-top:5px;padding-top:5px;border-top:1px dashed #cbd5e1;max-width:280px;white-space:normal;font-size:11.5px;">
-              <b style="color:${color};">📍 ${hitMk.tag}：</b>${hitMk.detail}
+              <b style="color:${color};">${hitMk.tag}：</b>${hitMk.detail}
             </div>`
           );
         }
@@ -78,7 +79,7 @@ export const IntradayChartsPanel: React.FC<IntradayChartsPanelProps> = ({
               tooltip: { trigger: 'item' },
               data: chartMarkers.map((mk) => {
                 const isUp = mk.direction === 'up';
-                const color = isUp ? '#cf1322' : '#15803d';
+                const color = isUp ? A_UP_COLOR : A_DOWN_COLOR;
                 const borderColor = isUp ? '#fca5a5' : '#86efac';
                 // 波峰/下跌置曲线上方，波谷/急拉置曲线下方，避免遮挡走势
                 const isTop = !isUp;
@@ -138,10 +139,10 @@ export const IntradayChartsPanel: React.FC<IntradayChartsPanelProps> = ({
           itemStyle: {
             color:
               b.label.includes('跌') || b.label.includes('-')
-                ? '#16a34a'
+                ? A_DOWN_BAR
                 : b.label === '平盘'
-                  ? '#94a3b8'
-                  : '#ef4444',
+                  ? A_FLAT_COLOR
+                  : A_UP_BAR,
             borderRadius: [4, 4, 0, 0],
           },
         })),
@@ -158,7 +159,7 @@ export const IntradayChartsPanel: React.FC<IntradayChartsPanelProps> = ({
           title="📈 大盘指数分时走势（同步拉升 · 快速杀跌 · 同花顺行业联动）"
           extra={<Text type="secondary" style={{ fontSize: 11.5 }}>红=同步拉升 · 绿=同步杀跌</Text>}
         >
-          <ReactECharts option={overlayOption} notMerge={true} style={{ height: 320 }} />
+          <ReactEChart option={overlayOption} notMerge={true} style={{ height: 320 }} />
           {chartTimeline.length > 0 && (
             <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed #e2e8f0' }}>
               <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 4 }}>
@@ -182,7 +183,7 @@ export const IntradayChartsPanel: React.FC<IntradayChartsPanelProps> = ({
       <Col xs={24} lg={11}>
         <Card size="small" title="🌡️ 全市场涨跌分布直方图（含创业板/科创板 20cm 分档）">
           {breadthBuckets.length > 0 ? (
-            <ReactECharts option={breadthOption} notMerge={true} style={{ height: 320 }} />
+            <ReactEChart option={breadthOption} notMerge={true} style={{ height: 320 }} />
           ) : (
             <div style={{ height: 320, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#94a3b8' }}>
               暂无全市场分布快照（可能受数据源限流影响）

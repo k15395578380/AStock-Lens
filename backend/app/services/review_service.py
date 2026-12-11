@@ -1,34 +1,76 @@
-"""每日盘后复盘引擎：
+"""每日盘后复盘引擎（核心数据聚合与归档）：
 聚合大盘指数、两市成交额、涨跌分布、涨跌停/炸板/昨日涨停溢价、0-100℃ 情绪温度计、
-行业/概念热力图、当日主线题材自动识别、短线连板梯队、北向与主力资金流向、自选股表现汇总及 AI 复盘长文。
+行业/概念热力图、当日主线题材自动识别、短线连板梯队、北向与主力资金流向；
+扩展卡片组装与 AI 报告生成分别委托给 review_extras_service 与 review_ai_service。
 """
 from __future__ import annotations
 
 import concurrent.futures
 import logging
-import re
 from collections import Counter
 from datetime import datetime
 from typing import Any
 
-import akshare as ak
 import pandas as pd
 from sqlalchemy import desc, select
 
 from ..datasource.akshare_source import parse_cn_num, source
-from ..db import NewsItem, Report, SessionLocal
+from ..db import Report, SessionLocal, get_setting, set_setting
 from ..market_store import classify_board
-from . import cache, llm
-from .etf_flow_service import get_etf_flow_overview
+from . import cache
+from .data_watchdog import audit_market_review
 from .intraday_snapshot_service import get_prev_day_turnover_fallback
 from .market_calendar import is_trade_date, latest_trade_date, market_phase_label, recent_trade_dates
-from .review_catalyst_service import extract_market_catalysts_async
-from .ths_industry_service import get_stock_industry_map, get_ths_industry_stocks
+from .review_ai_service import (  # noqa: F401
+    _build_review_ai_messages,
+    _persist_review_ai_report,
+    generate_review_ai_report,
+    polish_or_generate_review_scenarios,
+    stream_review_ai_report,
+)
+from .review_extras_service import (  # noqa: F401
+    _build_dynamic_rule_review_verdict,
+    _build_watchlist_digest,
+    build_review_extras,
+)
+from .scenario_tracker_service import build_review_verification
+from .ths_industry_service import (
+    enrich_industries_with_5d_persistence,
+    get_stock_industry_map,
+    get_ths_industry_stocks,
+)
 from .utils import clean_json, safe_round
 
+_build_review_extras = build_review_extras
+
 REVIEW_TARGET_INDICES = ("sh000001", "sz399106", "sh000680", "sz399006", "sh000300", "sh000688")
+REVIEW_CARD_CFG_KEY = "review_card_config"
+DEFAULT_REVIEW_CARD_CONFIG: dict[str, str] = {
+    "card_title": "盘后大盘复盘",
+    "author_tag": "@dakang",
+}
 
 log = logging.getLogger(__name__)
+
+
+def get_review_card_config() -> dict[str, str]:
+    saved = get_setting(REVIEW_CARD_CFG_KEY, {}) or {}
+    if not isinstance(saved, dict):
+        saved = {}
+    return {
+        "card_title": str(saved.get("card_title") or DEFAULT_REVIEW_CARD_CONFIG["card_title"]).strip() or "盘后大盘复盘",
+        "author_tag": str(saved.get("author_tag") or DEFAULT_REVIEW_CARD_CONFIG["author_tag"]).strip() or "@dakang",
+    }
+
+
+def save_review_card_config(payload: dict[str, Any]) -> dict[str, str]:
+    cur = get_review_card_config()
+    if "card_title" in payload and payload["card_title"] is not None:
+        cur["card_title"] = str(payload["card_title"]).strip() or "盘后大盘复盘"
+    if "author_tag" in payload and payload["author_tag"] is not None:
+        cur["author_tag"] = str(payload["author_tag"]).strip() or "@dakang"
+    set_setting(REVIEW_CARD_CFG_KEY, cur)
+    return cur
 
 
 def _fmt_seal_time(val: Any) -> str:
@@ -50,9 +92,8 @@ def _compute_sentiment_temp(
     max_board: int,
 ) -> dict[str, Any]:
     total = max(1, up_cnt + down_cnt)
-    up_ratio = up_cnt / total  # 0 ~ 1
+    up_ratio = up_cnt / total
 
-    # 分项加权（满分 100）
     s_breadth = min(30.0, max(0.0, up_ratio * 34.0))
     s_zt = min(25.0, zt_non_st / 3.5)
     s_dt_penalty = min(18.0, dt_non_st * 0.9)
@@ -96,13 +137,11 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
     date_str = target_date or latest_td
     phase = market_phase_label()
 
-    # 若请求历史日期且数据库已存快照，且未强制刷新，直接读取快照
     if not force:
         with SessionLocal() as s:
             saved = s.execute(
                 select(Report).where(Report.kind == "market_review", Report.ref == "daily", Report.date == date_str)
             ).scalar_one_or_none()
-            # 对于非今日历史复盘，或今日收盘后已生成的有效快照（indices非空），可直接复用
             if saved and saved.data and saved.data.get("indices") and (date_str < latest_td or not phase["is_market_open"]):
                 out = dict(saved.data)
                 has_6_idx = any(str(x.get("symbol") or "") == "sh000680" for x in (out.get("indices") or []))
@@ -127,13 +166,18 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                                 st["industry"] = full_ind
                                 if old_ind and old_ind in str(st.get("zt_reason") or ""):
                                     st["zt_reason"] = str(st["zt_reason"]).replace(old_ind, full_ind, 1)
-                    out.update(_build_review_extras(out, force=force))
+                    if out.get("industry_top") and not (out["industry_top"][0] or {}).get("days_5d"):
+                        out["industry_top"] = enrich_industries_with_5d_persistence(out["industry_top"], date_str, max_boards=8)
+                    out.update(build_review_extras(out, force=force))
+                    out["prior_verification"] = build_review_verification(out)
+                    out["card_config"] = get_review_card_config()
+                    out["watchdog"] = audit_market_review(out)
                     return clean_json(out)
 
     ttl_sec = 90 if (date_str == latest_td and phase["is_market_open"]) else 1800
 
-    # 并发采集复盘所需数据源
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+    try:
         f_idx = pool.submit(lambda: cache.cached("review:index_spot", ttl=ttl_sec, fn=source.index_spot))
         f_ind = pool.submit(lambda: cache.cached("review:industry_boards", ttl=ttl_sec, fn=source.industry_boards))
         f_con = pool.submit(lambda: cache.cached("review:concept_boards", ttl=ttl_sec, fn=source.concept_boards))
@@ -143,11 +187,11 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         f_pzt = pool.submit(lambda: cache.cached(f"review:pzt:{date_str}", ttl=ttl_sec, fn=lambda: source.prev_limit_up_pool(date_str)))
         f_act = pool.submit(lambda: cache.cached("review:activity", ttl=ttl_sec, fn=source.market_activity))
         f_hsgt = pool.submit(lambda: cache.cached("review:hsgt", ttl=600, fn=source.hsgt_summary))
-        f_ff = pool.submit(lambda: cache.cached("review:ff_ind", ttl=ttl_sec, fn=source.fund_flow_all))
+        f_ff = pool.submit(lambda: cache.cached("review:ff_top", ttl=ttl_sec, fn=lambda: source.fund_flow_top(20)))
 
         def _res(fut: concurrent.futures.Future, name: str) -> pd.DataFrame:
             try:
-                r = fut.result(timeout=18)
+                r = fut.result(timeout=12)
                 return r if isinstance(r, pd.DataFrame) else pd.DataFrame()
             except Exception as e:
                 log.warning("复盘子项 [%s] 获取异常: %s", name, e)
@@ -163,8 +207,9 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         act_df = _res(f_act, "赚钱效应")
         hsgt_df = _res(f_hsgt, "沪深港通")
         ff_df = _res(f_ff, "个股资金流")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
-    # 1. 固定 6 大核心指数（上证综指、深证综指、科创综指、创业板指、沪深300、科创50）与两市成交额
     raw_idx_map: dict[str, dict[str, Any]] = {}
     sh_amt = sz_amt = 0.0
     for _, r in idx_df.iterrows():
@@ -191,7 +236,6 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         indices = list(raw_idx_map.values())[:6]
     total_turnover_yi = safe_round((sh_amt + sz_amt) / 1e8, 1) if (sh_amt + sz_amt) > 0 else None
 
-    # 2. 涨跌家数统计（优先乐咕，次选同花顺行业汇总）
     up_cnt = down_cnt = flat_cnt = 0
     if not act_df.empty and "item" in act_df.columns and "value" in act_df.columns:
         act_map = {str(k).strip(): parse_cn_num(v) for k, v in zip(act_df["item"], act_df["value"])}
@@ -202,7 +246,6 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         up_cnt = int(ind_df["up"].sum())
         down_cnt = int(ind_df["down"].sum())
 
-    # 3. 涨跌停与连板梯队解析
     ladder_map: dict[int, list[dict[str, Any]]] = {}
     zt_industry_counter: Counter[str] = Counter()
     zt_non_st = 0
@@ -287,7 +330,6 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         max_board=max_board,
     )
 
-    # 组装连板梯队（从高板到首板，首板展示封单前 12 名）
     ladder: list[dict[str, Any]] = []
     for st in sorted(ladder_map.keys(), reverse=True):
         stocks = sorted(
@@ -301,7 +343,6 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
             "stocks": stocks if st >= 2 else stocks[:15],
         })
 
-    # 4. 行业与概念板块榜单 + 热力图 + 当日主线题材识别
     ind_top: list[dict[str, Any]] = []
     ind_bottom: list[dict[str, Any]] = []
     treemap_data: list[dict[str, Any]] = []
@@ -323,6 +364,7 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
             }
 
         ind_top = [_fmt_board(r) for _, r in ind_sorted.head(12).iterrows()]
+        ind_top = enrich_industries_with_5d_persistence(ind_top, date_str, max_boards=8)
         ind_bottom = [_fmt_board(r) for _, r in ind_sorted.tail(8).sort_values("pct").iterrows()]
         for _, r in ind_sorted.head(36).iterrows():
             amt_yi = safe_round((r.get("amount") or 1e9) / 1e8, 1) or 10.0
@@ -352,7 +394,6 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         con_top = [_fmt_con(r) for _, r in con_sorted.head(12).iterrows()]
         con_bottom = [_fmt_con(r) for _, r in con_sorted.tail(8).sort_values("pct").iterrows()]
 
-    # 当日主线题材识别（结合行业涨停集中度 + 涨幅 + 资金净流入综合打分）
     main_themes: list[dict[str, Any]] = []
     seen_names: set[str] = set()
     candidates: list[dict[str, Any]] = []
@@ -387,7 +428,6 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         if len(main_themes) >= 4:
             break
 
-    # 5. 北向与主力资金流向
     hsgt_items: list[dict[str, Any]] = []
     if not hsgt_df.empty:
         for _, r in hsgt_df.iterrows():
@@ -477,9 +517,8 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         },
         "watchlist_digest": watchlist_digest,
     })
-    review_payload.update(_build_review_extras(review_payload, force=force))
+    review_payload.update(build_review_extras(review_payload, force=force))
 
-    # 仅在确实获取到有效行情数据（indices 非空）时才持久化写入数据库，防止断网空数据污染历史归档
     ai_rep = None
     if indices:
         with SessionLocal() as s:
@@ -499,252 +538,17 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                     }
             s.commit()
 
+        try:
+            from .periodic_data_ledger import record_daily_facts_to_duckdb
+            record_daily_facts_to_duckdb(date_str, review_payload, ind_df=ind_df)
+        except Exception as e:
+            log.debug("盘后事实写入 DuckDB 台账跳过: %s", e)
+
     review_payload["ai_report"] = ai_rep
+    review_payload["prior_verification"] = build_review_verification(review_payload)
+    review_payload["card_config"] = get_review_card_config()
+    review_payload["watchdog"] = audit_market_review(review_payload)
     return review_payload
-
-
-def _build_watchlist_digest() -> dict[str, Any]:
-    return {
-        "groups": [],
-        "top_gainers": [],
-        "top_losers": [],
-        "all_items": [],
-    }
-
-
-def _build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[str, Any]:
-    """组装宽基 ETF 摘要、核心消息催化与对客汇报长卡结构化数据。"""
-    date_str = str(payload.get("date") or "")
-    indices: list[dict[str, Any]] = payload.get("indices") or []
-    tot_yi = payload.get("total_turnover_yi")
-    diff_yi = payload.get("turnover_diff_yi")
-    diff_pct = payload.get("turnover_diff_pct")
-    breadth: dict[str, Any] = payload.get("breadth") or {}
-    sentiment: dict[str, Any] = payload.get("sentiment") or {}
-    ind_top: list[dict[str, Any]] = payload.get("industry_top") or []
-    ind_bottom: list[dict[str, Any]] = payload.get("industry_bottom") or []
-    ladder: list[dict[str, Any]] = payload.get("ladder") or []
-
-    etf_summary: dict[str, Any] = {"available": False}
-    try:
-        etf_res = get_etf_flow_overview(window="3m", force=False)
-        if etf_res.get("available"):
-            stats = etf_res.get("stats") or {}
-            series = etf_res.get("series") or []
-            latest_diff = None
-            if len(series) >= 2:
-                latest_diff = round(float(series[-1]["shares_yi"]) - float(series[-2]["shares_yi"]), 2)
-            etf_summary = {
-                "available": True,
-                "latest_date": stats.get("latest_date"),
-                "latest_shares_yi": stats.get("latest_shares_yi"),
-                "latest_diff_yi": latest_diff,
-                "phase_label": etf_res.get("phase_label"),
-                "recovery_ratio_pct": stats.get("recovery_ratio_pct"),
-                "summary_text": etf_res.get("summary_text"),
-            }
-    except Exception as e:
-        log.debug("盘后汇总宽基ETF摘要跳过: %s", e)
-
-    # 2. 基于全天完整快讯上下文（08:30-15:05，无截断、无硬编码关键词锁死）做 AI 因果归因
-    catalysts, catalyst_note, ai_pending = extract_market_catalysts_async(
-        date_str=date_str,
-        indices=indices,
-        ind_top=ind_top,
-        ind_bottom=ind_bottom,
-        force=force,
-        allow_sync_ai=force,
-    )
-
-    sh = next((x for x in indices if "上证" in str(x.get("name"))), {})
-    sz = next((x for x in indices if "深证" in str(x.get("name"))), {})
-    cy = next((x for x in indices if "创业板" in str(x.get("name"))), {})
-    kc = next((x for x in indices if "科创50" in str(x.get("name")) or "科创" in str(x.get("name"))), {})
-
-    vol_desc = "--"
-    if tot_yi is not None:
-        if diff_yi is not None and diff_pct is not None:
-            sign = "+" if diff_yi >= 0 else ""
-            act = "放量" if diff_yi >= 0 else "缩量"
-            vol_desc = f"{tot_yi:,.1f} 亿元（较昨日{act} {sign}{diff_yi:,.1f}亿 / {sign}{diff_pct:.1f}%）"
-        else:
-            vol_desc = f"{tot_yi:,.1f} 亿元"
-
-    top_ind_str = "、".join(f"{x['name']}({x.get('pct', 0):+.2f}%)" for x in ind_top[:3]) or "--"
-    bot_ind_str = "、".join(f"{x['name']}({x.get('pct', 0):+.2f}%)" for x in ind_bottom[:2]) or "--"
-    up_cnt = breadth.get("up", 0)
-    down_cnt = breadth.get("down", 0)
-    zt_cnt = breadth.get("limit_up", 0)
-    dt_cnt = breadth.get("limit_down", 0)
-    zb_cnt = breadth.get("broken", 0)
-    seal_rate = breadth.get("seal_rate_pct", "--")
-    max_board = breadth.get("max_board", 1)
-    prev_zt_prem = breadth.get("prev_zt_premium_pct")
-    prem_str = f"{prev_zt_prem:+.2f}%" if prev_zt_prem is not None else "--"
-
-    ladder_summary = [
-        {
-            "streak": x.get("streak"),
-            "label": x.get("label"),
-            "total_count": x.get("total_count"),
-            "stocks": [
-                f"{s.get('name')}({s.get('industry') or '综合'})"
-                + (f"[{s.get('board_tag')}]" if s.get("board_tag") != "10cm" else "")
-                for s in (x.get("stocks") or [])[:6]
-            ],
-        }
-        for x in ladder[:4]
-    ]
-    ladder_line = "；".join(
-        f"{x['label']}({x['total_count']}家): {'、'.join(x['stocks'][:4])}"
-        for x in ladder_summary
-        if x.get("stocks")
-    ) or "暂无连板数据"
-
-    etf_line = (
-        f"沪市8只核心宽基ETF合计份额 {etf_summary['latest_shares_yi']} 亿份（较前日 {etf_summary['latest_diff_yi']:+.2f} 亿份，{etf_summary['phase_label']}）"
-        if etf_summary.get("available") and etf_summary.get("latest_diff_yi") is not None
-        else (etf_summary.get("summary_text") or "宽基 ETF 日频份额将在上交所收盘披露后自动更新")
-    )
-
-    key_points = [
-        {
-            "tag": "大盘量能",
-            "title": f"上证 {sh.get('pct', 0):+.2f}% / 创业板 {cy.get('pct', 0):+.2f}%，两市成交 {vol_desc}" if sh.get("pct") is not None else f"两市成交 {vol_desc}",
-            "hint": f"情绪温度 {sentiment.get('temperature', '--')}℃，{sentiment.get('stage', '常规震荡')}",
-        },
-        {
-            "tag": "赚钱效应",
-            "title": f"涨 {up_cnt} / 跌 {down_cnt}，涨停 {zt_cnt} / 炸板 {zb_cnt}（封板率 {seal_rate}%），昨涨停今溢价 {prem_str}",
-            "hint": f"最高 {max_board} 板 · 领涨主线：{top_ind_str}",
-        },
-        {
-            "tag": "资金与催化",
-            "title": etf_line,
-            "hint": f"关注催化：{catalysts[0]['title'][:42]}" if catalysts else f"回调方向：{bot_ind_str}",
-        },
-    ]
-
-    interpretation = (
-        f"{date_str} A 股收盘：上证指数 {sh.get('pct', 0):+.2f}%（{sh.get('price', '--')} 点）、"
-        f"深证成指 {sz.get('pct', 0):+.2f}%、创业板指 {cy.get('pct', 0):+.2f}%、科创50 {kc.get('pct', 0):+.2f}%。"
-        f"沪深两市全天成交 {vol_desc}，全市场 {up_cnt} 只个股上涨、{down_cnt} 只下跌，"
-        f"昨涨停今溢价 {prem_str}、封板率 {seal_rate}%，资金主要围绕 {top_ind_str} 等方向活跃，{bot_ind_str} 相对承压。"
-    )
-
-    scenarios = [
-        {
-            "tag": "🟢 偏强延续",
-            "desc": f"若明日早盘量能维持放量且 {ind_top[0]['name'] if ind_top else '领涨主线'} 前排承接有力，大盘有望延续震荡上行节奏。",
-        },
-        {
-            "tag": "🔵 结构轮动",
-            "desc": "若两市成交维持当前水平，指数大概率区间整理，板块间保持高低切换与结构分化，关注低位滞涨与业绩支撑方向。",
-        },
-        {
-            "tag": "🟠 审慎防守",
-            "desc": "若量能明显萎缩或高位题材炸板增多，需留意短线情绪回落风险，控制节奏并关注红利及核心宽基配置价值。",
-        },
-    ]
-
-    wechat_lines = [
-        f"【盘后大盘复盘｜{date_str}】",
-        f"1. 指数与量能：上证 {sh.get('pct', 0):+.2f}%（{sh.get('price', '--')}），深成 {sz.get('pct', 0):+.2f}%，创业板 {cy.get('pct', 0):+.2f}%，科创50 {kc.get('pct', 0):+.2f}%；两市成交 {vol_desc}。",
-        f"2. 情绪与赚钱效应：涨 {up_cnt} / 跌 {down_cnt}，涨停 {zt_cnt} / 跌停 {dt_cnt} / 炸板 {zb_cnt}（封板率 {seal_rate}%），昨涨停今溢价 {prem_str}，情绪温度 {sentiment.get('temperature', '--')}℃。",
-        f"3. 涨停连板阶梯：{ladder_line}。",
-        f"4. 领涨主线：{top_ind_str}；回调方向：{bot_ind_str}。",
-        f"5. 宽基ETF资金：{etf_line}。",
-    ]
-    if catalysts:
-        wechat_lines.append("6. 市场消息催化：" + "；".join(f"[{c['source']}] {c['title']}" for c in catalysts[:3]))
-    wechat_lines.append("（以上基于公开市场数据整理，仅供交流参考，不构成投资建议。）")
-
-    return {
-        "etf_flow_summary": etf_summary,
-        "news_catalysts": catalysts,
-        "catalyst_note": catalyst_note,
-        "ai_pending": ai_pending,
-        "client_card": {
-            "subtitle": "大盘复盘 · 赚钱效应 · 连板阶梯与资金动向",
-            "key_points": key_points,
-            "ladder_summary": ladder_summary,
-            "money_effect": {
-                "up": up_cnt,
-                "down": down_cnt,
-                "limit_up": zt_cnt,
-                "limit_down": dt_cnt,
-                "broken": zb_cnt,
-                "seal_rate_pct": seal_rate,
-                "max_board": max_board,
-                "prev_zt_premium_pct": prev_zt_prem,
-                "temperature": sentiment.get("temperature"),
-                "stage": sentiment.get("stage"),
-            },
-            "interpretation": interpretation,
-            "scenarios": scenarios,
-            "wechat_text": "\n".join(wechat_lines),
-            "compliance_footer": "风险提示：以上内容基于公开市场数据与客观资讯整理，仅作日常市场交流参考，不构成任何具体证券的投资建议或收益承诺。",
-        },
-    }
-
-
-def generate_review_ai_report(
-    target_date: str | None = None,
-    provider: str | None = None,
-    force: bool = False,
-) -> dict[str, Any]:
-    date_str = target_date or latest_trade_date()
-    data = build_market_review_data(date_str, force=False)
-
-    if not force and data.get("ai_report") and data["ai_report"].get("content"):
-        return data["ai_report"]
-
-    facts = {
-        "复盘日期": date_str,
-        "核心指数": data["indices"],
-        "两市总成交额(亿元)": data["total_turnover_yi"],
-        "昨日成交额(亿元)": data.get("prev_turnover_yi"),
-        "较昨日量能变化": f"{data.get('turnover_diff_yi')}亿 ({data.get('turnover_diff_pct')}%)",
-        "涨跌家数与情绪": {**data["breadth"], **data["sentiment"]},
-        "当日识别主线题材": data["main_themes"],
-        "领涨行业TOP6": data["industry_top"][:6],
-        "领跌行业TOP4": data["industry_bottom"][:4],
-        "宽基ETF资金动向": data.get("etf_flow_summary"),
-        "核心消息催化": [c["title"] for c in (data.get("news_catalysts") or [])[:5]],
-    }
-
-    system_prompt = (
-        "你是一位专业、克制的证券投顾与客户服务内容编辑，负责撰写面向客户的《每日盘后大盘复盘》报告。\n"
-        "请严格依据提供的当日真实收盘数据撰写（Markdown格式），严禁捏造未出现的数字、指数或个股，语言清晰平实、适合直接对客交流：\n"
-        "1. **大盘与量能总览**：汇报上证、深证、创业板、科创50收盘点位与涨跌幅，以及两市全天成交额与较昨日放缩量变化；\n"
-        "2. **盘面结构与主线板块**：简明说明涨跌家数、涨停/炸板/连板情绪、领涨与回调板块及背后消息催化；\n"
-        "3. **宽基 ETF 资金动向**：结合沪市核心宽基 ETF 份额变化说明中长期资金节奏；\n"
-        "4. **后市观察要点（🟢偏强 / 🔵震荡 / 🟠谨慎 三态路标）**：给出客观观察信号，不做绝对化预测。\n"
-        "文末附一行合规提示：以上内容基于公开市场数据整理，仅供市场交流参考，不构成任何投资建议。"
-    )
-    user_prompt = f"以下是 {date_str} 的结构化收盘统计数据：\n```json\n{facts}\n```\n请生成今日盘后深度复盘报告。"
-
-    ai_text, model_name = llm.chat(
-        [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-        scene="market_review",
-        provider=provider,
-        temperature=0.35,
-    )
-
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with SessionLocal() as s:
-        row = s.execute(
-            select(Report).where(Report.kind == "market_review", Report.ref == "daily", Report.date == date_str)
-        ).scalar_one_or_none()
-        if row is None:
-            row = Report(kind="market_review", ref="daily", date=date_str, data=data)
-            s.add(row)
-        row.ai_text = ai_text
-        row.ai_model = model_name
-        row.updated_at = datetime.now()
-        s.commit()
-
-    return {"content": ai_text, "model": model_name, "updated_at": now_str}
 
 
 def get_review_industry_stocks(industry_name: str, limit: int = 30) -> dict[str, Any]:

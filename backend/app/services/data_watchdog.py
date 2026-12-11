@@ -34,7 +34,7 @@ def audit_morning_brief(ws: dict[str, Any]) -> dict[str, Any]:
         "外盘与港股分时轨迹完整性",
         "上一交易日行业领涨/领跌非零校验",
         "昨夜今晨资讯数量与时间/来源溯源",
-        "微信话术三态观察锚点完整性",
+        "微信话术定调与观察信号完整性",
     ]
     warnings: list[dict[str, str]] = []
     today_str = str(ws.get("today_date") or "")
@@ -113,14 +113,16 @@ def audit_morning_brief(ws: dict[str, Any]) -> dict[str, Any]:
                 "auto_action": "请在发送前核对对应条目出处。",
             })
 
-    # 4. 微信话术三态锚点结构检查
+    # 4. 微信话术黄金三段式（阶段定调 / 核心变量 / 观察信号）结构检查
     wechat_txt = (ws.get("drafts") or {}).get("wechat_short") or ""
-    if "今日三态观察锚点" not in wechat_txt or not all(k in wechat_txt for k in ("🟢", "🟡", "🔴")):
+    has_new_structure = ("盘面阶段定调" in wechat_txt or "当前盘面定调" in wechat_txt) and ("关键观察" in wechat_txt)
+    has_legacy_structure = "今日三态观察锚点" in wechat_txt
+    if not (has_new_structure or has_legacy_structure):
         warnings.append({
             "code": "wechat_anchor_missing",
             "level": "warn",
-            "title": "微信直接复制话术缺少三态观察锚点",
-            "detail": "当前文本中未检测到完整的「🎯 今日三态观察锚点」及 🟢/🟡/🔴 段落。",
+            "title": "微信直接复制话术缺少盘面定调与观察路标段落",
+            "detail": "当前文本中未检测到完整的「🎯 当前盘面定调」与「👀 关键观察路标」段落。",
             "auto_action": "建议刷新工作台或重新点击 AI 定制生成。",
         })
 
@@ -307,3 +309,107 @@ def audit_macro_panel(overview: dict[str, Any]) -> dict[str, Any]:
         })
 
     return _finalize_report("macro_panel", checked_items, warnings)
+
+
+def audit_market_review(data: dict[str, Any]) -> dict[str, Any]:
+    """盘后复盘与对客写作数据质量体检。"""
+    checked_items = [
+        "六大核心指数收盘与两市成交额合理性",
+        "全市场涨跌家数与涨跌停池非空校验",
+        "同花顺领涨/领跌行业板块非零核验",
+        "宽基 ETF 份额数据鲜度与对客定调结构校验",
+    ]
+    warnings: list[dict[str, str]] = []
+    date_str = str(data.get("date") or "")
+    is_open = bool((data.get("market_status") or {}).get("is_market_open"))
+
+    # 1. 核心指数与两市成交额校验
+    indices = data.get("indices") or []
+    if len(indices) < 6:
+        warnings.append({
+            "code": "review_indices_incomplete",
+            "level": "error" if not indices else "warn",
+            "title": f"核心指数数量不足（当前 {len(indices)}/6 个）",
+            "detail": "部分宽基指数快照未返回，对客复盘长卡指数栏可能显示不全。",
+            "auto_action": "请点击右上角「刷新大盘数据」重新拉取。",
+        })
+
+    tot_yi = data.get("total_turnover_yi")
+    if tot_yi is None or float(tot_yi) <= 0:
+        warnings.append({
+            "code": "review_turnover_missing",
+            "level": "error",
+            "title": "沪深两市总成交额缺失",
+            "detail": "未能从指数快照合成有效两市成交额。",
+            "auto_action": "请点击「刷新大盘数据」重算。",
+        })
+    elif not is_open and float(tot_yi) < 3500:
+        warnings.append({
+            "code": "review_turnover_abnormal_low",
+            "level": "warn",
+            "title": f"收盘两市成交额偏低（{tot_yi} 亿）",
+            "detail": "当前并非盘中早段，但总成交额显著低于常规全天水平，可能是盘中残留快照。",
+            "auto_action": "建议点击「刷新大盘数据」同步收盘定格数据。",
+        })
+
+    # 2. 涨跌家数与涨跌停池检查
+    breadth = data.get("breadth") or {}
+    up_dn_sum = int(breadth.get("up") or 0) + int(breadth.get("down") or 0)
+    if up_dn_sum < 1000:
+        warnings.append({
+            "code": "review_breadth_missing",
+            "level": "error",
+            "title": "全市场涨跌家数统计异常",
+            "detail": f"当前涨跌合计仅 {up_dn_sum} 家，赚钱效应接口可能未正常返回。",
+            "auto_action": "请点击「刷新大盘数据」重新采集。",
+        })
+
+    zt_cnt = int(breadth.get("limit_up") or 0)
+    if zt_cnt == 0 and not is_open:
+        warnings.append({
+            "code": "review_zt_pool_empty",
+            "level": "warn",
+            "title": "涨停股池与连板阶梯为空（0 家）",
+            "detail": "涨停股池接口可能处于限流或指定历史日期暂未归档涨停池。",
+            "auto_action": "发送对客长图前请留意连板阶梯栏，或稍后点击刷新重试。",
+        })
+
+    # 3. 领涨/领跌行业非零核验
+    ind_top = data.get("industry_top") or []
+    if not ind_top or not any(abs(float(x.get("pct") or 0)) > 0.01 for x in ind_top):
+        warnings.append({
+            "code": "review_industry_zero",
+            "level": "error",
+            "title": "行业板块涨跌幅为空或全为 0.00%",
+            "detail": "同花顺行业汇总未返回有效涨跌幅，主线识别可能失真。",
+            "auto_action": "请避开 09:15-09:25 竞价重置窗口后点击「刷新大盘数据」。",
+        })
+
+    # 4. 宽基 ETF 份额鲜度提示（T-1 披露属正常，滞后过多时提示）
+    etf_sum = data.get("etf_flow_summary") or {}
+    if not etf_sum.get("available"):
+        warnings.append({
+            "code": "review_etf_unavailable",
+            "level": "warn",
+            "title": "宽基 ETF 份额资金摘要暂不可用",
+            "detail": "上交所 ETF 规模接口暂未返回，复盘卡已自动切换为文字兜底说明。",
+            "auto_action": "不影响大盘复盘主干内容，可稍后在 ETF 标签页刷新。",
+        })
+    else:
+        etf_dt = str(etf_sum.get("latest_date") or "")
+        if etf_dt and date_str and etf_dt < date_str:
+            # 上交所当日份额通常晚间或次日更新，差距超过 5 天才告警
+            try:
+                d_gap = (datetime.strptime(date_str, "%Y-%m-%d") - datetime.strptime(etf_dt, "%Y-%m-%d")).days
+                if d_gap > 5:
+                    warnings.append({
+                        "code": "review_etf_stale",
+                        "level": "warn",
+                        "title": f"宽基 ETF 份额数据停留在 {etf_dt}",
+                        "detail": f"距离复盘基准日 {date_str} 已间隔 {d_gap} 天（长假除外）。",
+                        "auto_action": "可切换至「宽基 ETF 资金观察」标签页点击刷新补齐。",
+                    })
+            except Exception:
+                pass
+
+    return _finalize_report("market_review", checked_items, warnings)

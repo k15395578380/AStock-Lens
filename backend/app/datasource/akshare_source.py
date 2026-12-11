@@ -16,6 +16,7 @@ import akshare as ak
 import httpx
 import pandas as pd
 
+from ..services.http_pool import get_http_client
 from .base import DataSource
 
 log = logging.getLogger(__name__)
@@ -113,6 +114,10 @@ def _infer_domain(name: str) -> str:
         return "ths"
     if "百度" in name:
         return "baidu"
+    if "雪球" in name:
+        return "xueqiu"
+    if "上交所" in name:
+        return "sse"
     return "other"
 
 
@@ -155,6 +160,11 @@ def _call(name: str, fn: Callable[[], Any], push2: bool = False, retries: int = 
             if i < retries:
                 time.sleep(0.25 * (i + 1))
     raise SourceUnavailable(f"{name} 获取失败：{last_err}")
+
+
+def tracked_call(name: str, fn: Callable[[], Any], push2: bool = False, retries: int = 0) -> Any:
+    """对外暴露的统一节流与健康度追踪调用包装器。"""
+    return _call(name=name, fn=fn, push2=push2, retries=retries)
 
 
 def parse_cn_num(s: Any) -> float | None:
@@ -229,10 +239,9 @@ class AkShareSource(DataSource):
                 batch = norm_codes[idx: idx + 60]
                 symbols = ",".join(f"{market_prefix(c)}{c}" for c in batch)
                 url = f"https://qt.gtimg.cn/q={symbols}"
-                with httpx.Client(timeout=10.0) as client:
-                    resp = client.get(url, headers={"User-Agent": "Mozilla/5.0"})
-                    resp.raise_for_status()
-                    text = resp.content.decode("gbk", errors="ignore")
+                resp = get_http_client().get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10.0)
+                resp.raise_for_status()
+                text = resp.content.decode("gbk", errors="ignore")
                 for line in text.strip().split(";"):
                     if "~" not in line:
                         continue
@@ -241,11 +250,16 @@ class AkShareSource(DataSource):
                         continue
                     code = str(parts[2]).zfill(6)
                     # 腾讯字段：3现价, 4昨收, 5今开, 6成交量(手), 31涨跌额, 32涨跌幅%, 33最高, 34最低,
-                    # 37成交额(万), 38换手率%, 39市盈率TTM, 44流通市值(亿), 45总市值(亿), 46市净率, 49量比
+                    # 37成交额(万), 38换手率%, 39市盈率(动态/综合), 44流通市值(亿), 45总市值(亿), 46市净率,
+                    # 49量比, 52市盈率TTM, 53市盈率(静)
                     vol_hand = parse_cn_num(parts[6])
                     amt_wan = parse_cn_num(parts[37])
                     float_yi = parse_cn_num(parts[44])
                     mkt_yi = parse_cn_num(parts[45])
+                    pe_dyn = parse_cn_num(parts[39])
+                    pe_ttm = parse_cn_num(parts[52]) if len(parts) > 52 else None
+                    pe_static = parse_cn_num(parts[53]) if len(parts) > 53 else None
+                    pe_best = pe_ttm if (pe_ttm is not None and pe_ttm > 0) else pe_dyn
                     rows.append({
                         "code": code,
                         "name": parts[1].replace(" ", ""),
@@ -259,7 +273,9 @@ class AkShareSource(DataSource):
                         "volume": (vol_hand * 100) if vol_hand is not None else None,
                         "amount": (amt_wan * 1e4) if amt_wan is not None else None,
                         "turnover": parse_cn_num(parts[38]),
-                        "pe": parse_cn_num(parts[39]),
+                        "pe": pe_best,
+                        "pe_ttm": pe_ttm,
+                        "pe_static": pe_static,
                         "pb": parse_cn_num(parts[46]),
                         "float_cap": (float_yi * 1e8) if float_yi is not None else None,
                         "mkt_cap": (mkt_yi * 1e8) if mkt_yi is not None else None,
@@ -275,28 +291,103 @@ class AkShareSource(DataSource):
             "code", "name", "price", "pct", "chg", "open", "high", "low",
             "pre_close", "volume", "amount", "turnover", "vol_ratio", "pe", "pb", "mkt_cap", "float_cap",
         ]
+
+        def _fetch_tx_all() -> pd.DataFrame:
+            import concurrent.futures
+            from ..market_store import market_store
+
+            all_codes = [c for c in market_store.list_all_stock_codes() if not is_etf_code(c)]
+            if len(all_codes) < 4000:
+                s_df = self.stock_list()
+                if s_df is not None and not s_df.empty:
+                    market_store.upsert_stocks(s_df)
+                    all_codes = [str(c).zfill(6) for c in s_df["code"].tolist() if not is_etf_code(str(c).zfill(6))]
+
+            batches = [all_codes[i: i + 550] for i in range(0, len(all_codes), 550)]
+            rows: list[dict[str, Any]] = []
+
+            def _pull_batch(client: httpx.Client, batch: list[str]) -> list[dict[str, Any]]:
+                symbols = ",".join(f"{market_prefix(c)}{c}" for c in batch)
+                resp = client.get(f"https://qt.gtimg.cn/q={symbols}", headers={"User-Agent": "Mozilla/5.0"}, timeout=10.0)
+                resp.raise_for_status()
+                text = resp.content.decode("gbk", errors="ignore")
+                part_rows: list[dict[str, Any]] = []
+                for line in text.strip().split(";"):
+                    if "~" not in line:
+                        continue
+                    parts = line.split("~")
+                    if len(parts) < 46:
+                        continue
+                    px = parse_cn_num(parts[3])
+                    if px is None or px <= 0:
+                        continue
+                    code = str(parts[2]).zfill(6)
+                    vol_hand = parse_cn_num(parts[6])
+                    amt_wan = parse_cn_num(parts[37])
+                    float_yi = parse_cn_num(parts[44])
+                    mkt_yi = parse_cn_num(parts[45])
+                    part_rows.append({
+                        "code": code,
+                        "name": parts[1].replace(" ", ""),
+                        "price": px,
+                        "pre_close": parse_cn_num(parts[4]),
+                        "open": parse_cn_num(parts[5]),
+                        "high": parse_cn_num(parts[33]),
+                        "low": parse_cn_num(parts[34]),
+                        "chg": parse_cn_num(parts[31]),
+                        "pct": parse_cn_num(parts[32]),
+                        "volume": (vol_hand * 100) if vol_hand is not None else None,
+                        "amount": (amt_wan * 1e4) if amt_wan is not None else None,
+                        "turnover": parse_cn_num(parts[38]),
+                        "pe": parse_cn_num(parts[39]),
+                        "pb": parse_cn_num(parts[46]),
+                        "float_cap": (float_yi * 1e8) if float_yi is not None else None,
+                        "mkt_cap": (mkt_yi * 1e8) if mkt_yi is not None else None,
+                        "vol_ratio": parse_cn_num(parts[49]) if len(parts) > 49 else None,
+                    })
+                return part_rows
+
+            client = get_http_client()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                for b_rows in pool.map(lambda b: _pull_batch(client, b), batches):
+                    rows.extend(b_rows)
+
+            if len(rows) < 3500:
+                raise ValueError(f"腾讯批量全市场快照返回数量不足({len(rows)})")
+
+            # 若盘中已有大面积成交，剔除当日停牌股（今开=0 且 成交量=0），防止停牌股虚增平盘家数
+            active_cnt = sum(1 for r in rows if (r.get("volume") or 0) > 0)
+            if active_cnt > 500:
+                for r in rows:
+                    if (r.get("volume") or 0) <= 0 and (r.get("open") is None or r.get("open") <= 0):
+                        r["pct"] = None
+            return pd.DataFrame(rows)
+
         try:
-            df = _call("全市场行情(东财)", ak.stock_zh_a_spot_em, push2=True, retries=0)
-            df = df.rename(columns={
-                "代码": "code", "名称": "name", "最新价": "price", "涨跌幅": "pct",
-                "涨跌额": "chg", "今开": "open", "最高": "high", "最低": "low",
-                "昨收": "pre_close", "成交量": "volume", "成交额": "amount",
-                "换手率": "turnover", "量比": "vol_ratio", "市盈率-动态": "pe",
-                "市净率": "pb", "总市值": "mkt_cap", "流通市值": "float_cap",
-            })
-            df["code"] = df["code"].astype(str).str.zfill(6)
-            df["name"] = df["name"].astype(str).str.replace(" ", "")
-            if "volume" in df.columns:
-                df["volume"] = pd.to_numeric(df["volume"], errors="coerce") * 100
+            df = _call("全市场行情(腾讯)", _fetch_tx_all, retries=1)
         except SourceUnavailable:
-            df = _call("全市场行情(新浪)", ak.stock_zh_a_spot, retries=1)
-            df = df.rename(columns={
-                "代码": "symbol", "名称": "name", "最新价": "price", "涨跌额": "chg",
-                "涨跌幅": "pct", "昨收": "pre_close", "今开": "open", "最高": "high",
-                "最低": "low", "成交量": "volume", "成交额": "amount",
-            })
-            df["code"] = df["symbol"].astype(str).str[-6:]
-            df["name"] = df["name"].astype(str).str.replace(" ", "")
+            try:
+                df = _call("全市场行情(新浪)", ak.stock_zh_a_spot, retries=0)
+                df = df.rename(columns={
+                    "代码": "symbol", "名称": "name", "最新价": "price", "涨跌额": "chg",
+                    "涨跌幅": "pct", "昨收": "pre_close", "今开": "open", "最高": "high",
+                    "最低": "low", "成交量": "volume", "成交额": "amount",
+                })
+                df["code"] = df["symbol"].astype(str).str[-6:]
+                df["name"] = df["name"].astype(str).str.replace(" ", "")
+            except SourceUnavailable:
+                df = _call("全市场行情(东财)", ak.stock_zh_a_spot_em, push2=True, retries=0)
+                df = df.rename(columns={
+                    "代码": "code", "名称": "name", "最新价": "price", "涨跌幅": "pct",
+                    "涨跌额": "chg", "今开": "open", "最高": "high", "最低": "low",
+                    "昨收": "pre_close", "成交量": "volume", "成交额": "amount",
+                    "换手率": "turnover", "量比": "vol_ratio", "市盈率-动态": "pe",
+                    "市净率": "pb", "总市值": "mkt_cap", "流通市值": "float_cap",
+                })
+                df["code"] = df["code"].astype(str).str.zfill(6)
+                df["name"] = df["name"].astype(str).str.replace(" ", "")
+                if "volume" in df.columns:
+                    df["volume"] = pd.to_numeric(df["volume"], errors="coerce") * 100
         for c in cols:
             if c not in df.columns:
                 df[c] = None
@@ -318,10 +409,13 @@ class AkShareSource(DataSource):
 
         def _fetch_tx_idx() -> pd.DataFrame:
             q_str = ",".join(item[0] for item in core_indices)
-            with httpx.Client(timeout=8.0) as client:
-                resp = client.get(f"https://qt.gtimg.cn/q={q_str}", headers={"User-Agent": "Mozilla/5.0"})
-                resp.raise_for_status()
-                text = resp.content.decode("gbk", errors="ignore")
+            resp = get_http_client().get(
+                f"https://qt.gtimg.cn/q={q_str}",
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=8.0,
+            )
+            resp.raise_for_status()
+            text = resp.content.decode("gbk", errors="ignore")
             rows = []
             for (sym, code, label), line in zip(core_indices, text.strip().split(";")):
                 if "~" not in line:
@@ -481,6 +575,44 @@ class AkShareSource(DataSource):
                 df[c] = df[c].map(parse_cn_num)
         return df[[c for c in ["code", "name", "inflow", "outflow", "net", "amount", "turnover"] if c in df.columns]]
 
+    def fund_flow_top(self, limit: int = 20) -> pd.DataFrame:
+        """极速获取主力净流入前 N 只个股（单次请求 0.2s，避免翻页拉取全市场 178 页阻塞 40 秒）。"""
+        n = max(10, min(int(limit), 50))
+
+        def _fetch_em_top() -> pd.DataFrame:
+            url = "https://push2.eastmoney.com/api/qt/clist/get"
+            params = {
+                "pn": "1",
+                "pz": str(n),
+                "po": "1",
+                "np": "1",
+                "fltt": "2",
+                "invt": "2",
+                "fid": "f62",
+                "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
+                "fields": "f12,f14,f8,f6,f62",
+            }
+            r = get_http_client().get(url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=6.0)
+            r.raise_for_status()
+            diff = ((r.json() or {}).get("data") or {}).get("diff") or []
+            rows = []
+            for it in diff:
+                code = str(it.get("f12") or "").zfill(6)
+                if not code.isdigit():
+                    continue
+                rows.append({
+                    "code": code,
+                    "name": str(it.get("f14") or "").strip(),
+                    "net": parse_cn_num(it.get("f62")),
+                    "amount": parse_cn_num(it.get("f6")),
+                    "turnover": parse_cn_num(it.get("f8")),
+                })
+            if not rows:
+                raise ValueError("东财主力净流入榜返回为空")
+            return pd.DataFrame(rows)
+
+        return _call("主力资金TOP(东财)", _fetch_em_top, push2=True, retries=0)
+
     def stock_extra(self) -> pd.DataFrame:
         df = _call("千股千评(东财)", ak.stock_comment_em)
         df = df.rename(columns={
@@ -493,11 +625,46 @@ class AkShareSource(DataSource):
         return df[[c for c in cols if c in df.columns]]
 
     def hot_rank(self) -> pd.DataFrame:
-        df = _call("人气榜(东财)", ak.stock_hot_rank_em)
-        df["code"] = df["代码"].astype(str).str[-6:]
-        return df.rename(columns={
-            "当前排名": "rank", "股票名称": "name", "最新价": "price", "涨跌幅": "pct",
-        })[["rank", "code", "name", "price", "pct"]]
+        def _fetch_em_rank() -> list[dict[str, Any]]:
+            url = "https://emappdata.eastmoney.com/stockrank/getAllCurrentList"
+            payload = {
+                "appId": "appId01",
+                "globalId": "786e4c21-70dc-435a-93bb-38",
+                "marketType": "",
+                "pageNo": 1,
+                "pageSize": 25,
+            }
+            headers = {
+                "User-Agent": "Mozilla/5.0",
+                "Content-Type": "application/json",
+                "Referer": "https://guba.eastmoney.com/rank/",
+            }
+            r = get_http_client().post(url, json=payload, headers=headers, timeout=8.0)
+            r.raise_for_status()
+            return r.json().get("data") or []
+
+        raw = _call("人气榜(东财)", _fetch_em_rank, push2=False, retries=1)
+        if not raw:
+            return pd.DataFrame(columns=["rank", "code", "name", "price", "pct"])
+        rows = []
+        codes = []
+        for idx, it in enumerate(raw[:25], start=1):
+            sc = str(it.get("sc") or "")
+            code = sc[-6:].zfill(6) if len(sc) >= 6 else ""
+            if not code.isdigit():
+                continue
+            codes.append(code)
+            rows.append({"rank": int(it.get("rk") or idx), "code": code, "name": code, "price": None, "pct": None})
+        qdf = self.spot_quotes(codes)
+        if qdf is not None and not qdf.empty:
+            qmap = {str(r["code"]).zfill(6): r for _, r in qdf.iterrows()}
+            for r in rows:
+                qr = qmap.get(r["code"])
+                if qr is not None:
+                    r["name"] = qr.get("name") or r["code"]
+                    r["price"] = qr.get("price")
+                    r["pct"] = qr.get("pct")
+        return pd.DataFrame(rows, columns=["rank", "code", "name", "price", "pct"])
 
     # ---------- 个股深度维度 ----------
     def individual_info_em(self, code: str) -> dict[str, Any]:
@@ -640,10 +807,9 @@ class AkShareSource(DataSource):
         """通过腾讯分时接口获取核心指数最新交易日 1 分钟级分时曲线（含涨跌幅%序列，休市时保留最近交易日完整曲线）。"""
         def _fetch() -> dict[str, Any]:
             url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={symbol}"
-            with httpx.Client(timeout=8.0) as client:
-                r = client.get(url, headers={"User-Agent": "Mozilla/5.0"})
-                r.raise_for_status()
-                payload = r.json()
+            r = get_http_client().get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8.0)
+            r.raise_for_status()
+            payload = r.json()
             node = (payload.get("data") or {}).get(symbol) or {}
             m_data = (node.get("data") or {}).get("data") or []
             trade_date_raw = str((node.get("data") or {}).get("date") or "")

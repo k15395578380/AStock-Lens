@@ -20,7 +20,7 @@ from email.mime.text import MIMEText
 from email.utils import formataddr
 from typing import Any
 
-import httpx
+from .http_pool import get_http_client
 from sqlalchemy import desc, select
 
 from ..db import NotificationLog, SessionLocal, get_setting, set_setting
@@ -177,12 +177,11 @@ def send_feishu(title: str, markdown_body: str, level: str = "P2", cfg: dict[str
         card_payload["timestamp"] = str(ts)
         card_payload["sign"] = _feishu_sign(ts, secret)
 
-    with httpx.Client(timeout=12.0) as client:
-        resp = client.post(webhook, json=card_payload)
-        resp.raise_for_status()
-        data = resp.json()
-        if data.get("code", 0) != 0:
-            raise ValueError(f"飞书返回错误({data.get('code')}): {data.get('msg')}")
+    resp = get_http_client().post(webhook, json=card_payload, timeout=12.0)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("code", 0) != 0:
+        raise ValueError(f"飞书返回错误({data.get('code')}): {data.get('msg')}")
 
 
 def send_email(title: str, markdown_body: str, level: str = "P2", cfg: dict[str, Any] | None = None) -> None:

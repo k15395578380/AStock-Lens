@@ -14,6 +14,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ..datasource.akshare_source import source
@@ -21,6 +22,7 @@ from . import cache
 from .data_watchdog import audit_intraday_cockpit
 from .hot_aggregator_service import get_hot_aggregation
 from .intraday_markers_service import collect_and_get_intraday_markers
+from .intraday_p2_enhancements import build_broad_etf_pulse_radar, build_opening_auction_digest
 from .intraday_snapshot_service import (
     build_intraday_instant_brief,
     fetch_external_asia_us_env,
@@ -100,48 +102,40 @@ def _build_breadth_distribution(ttl_sec: int, force: bool = False) -> dict[str, 
                 _refresh_spot_all_async(ttl_spot)
                 df = None
         if df is not None and not df.empty and "pct" in df.columns:
-            sub = df.copy()
-            sub["pct_num"] = pd.to_numeric(sub["pct"], errors="coerce")
-            sub = sub.dropna(subset=["pct_num"])
-            has_code = "code" in sub.columns
-            for _, r in sub.iterrows():
-                v = float(r["pct_num"])
-                code = str(r["code"]).zfill(6) if has_code else ""
-                is_20cm = code.startswith(("30", "68"))
-                is_30cm = code.startswith(("8", "4", "92"))
-                if is_30cm:
-                    up_lim, dn_lim = 29.5, -29.5
-                elif is_20cm:
-                    up_lim, dn_lim = 19.6, -19.6
+            v_all = pd.to_numeric(df["pct"], errors="coerce").to_numpy(dtype=np.float64)
+            valid_mask = ~np.isnan(v_all)
+            v = v_all[valid_mask]
+            if len(v) > 0:
+                if "code" in df.columns:
+                    codes_s = df["code"].iloc[np.flatnonzero(valid_mask)].astype(str).str.zfill(6)
+                    is_30 = codes_s.str.startswith(("8", "4", "92")).to_numpy()
+                    is_20 = (~is_30) & codes_s.str.startswith(("30", "68")).to_numpy()
+                    up_lim = np.where(is_30, 29.5, np.where(is_20, 19.6, 9.7))
+                    dn_lim = -up_lim
                 else:
-                    up_lim, dn_lim = 9.7, -9.7
-
-                if v <= dn_lim:
-                    counts["跌停"] += 1
-                elif v < -10.0:
-                    counts["-20%~-10%"] += 1
-                elif v < -5.0:
-                    counts["-10%~-5%"] += 1
-                elif v < -2.0:
-                    counts["-5%~-2%"] += 1
-                elif v < -0.01:
-                    counts["-2%~0%"] += 1
-                elif v <= 0.01:
-                    counts["平盘"] += 1
-                elif v <= 2.0:
-                    counts["0%~+2%"] += 1
-                elif v <= 5.0:
-                    counts["+2%~+5%"] += 1
-                elif v < up_lim and v <= 10.0:
-                    counts["+5%~+10%"] += 1
-                elif v < up_lim:
-                    counts["+10%~+20%"] += 1
-                else:
-                    counts["涨停"] += 1
+                    up_lim = 9.7
+                    dn_lim = -9.7
+                conds = [
+                    v <= dn_lim,
+                    v < -10.0,
+                    v < -5.0,
+                    v < -2.0,
+                    v < -0.01,
+                    v <= 0.01,
+                    v <= 2.0,
+                    v <= 5.0,
+                    (v < up_lim) & (v <= 10.0),
+                    v < up_lim,
+                ]
+                bucket_idx = np.select(conds, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], default=10)
+                binc = np.bincount(bucket_idx, minlength=11)
+                counts = {k: int(binc[i]) for i, k in enumerate(buckets_order)}
+                median_pct = safe_round(float(np.median(v)), 2)
+            else:
+                median_pct = 0.0
 
             up_total = sum(counts[k] for k in ("0%~+2%", "+2%~+5%", "+5%~+10%", "+10%~+20%", "涨停"))
             down_total = sum(counts[k] for k in ("跌停", "-20%~-10%", "-10%~-5%", "-5%~-2%", "-2%~0%"))
-            median_pct = safe_round(float(sub["pct_num"].median()), 2) if len(sub) else 0.0
             return {
                 "available": True,
                 "up_total": up_total,
@@ -247,7 +241,6 @@ def get_intraday_cockpit(
         f_ind = pool.submit(lambda: cache.cached("cockpit:ind_boards", ttl=60, fn=source.industry_boards))
         f_con = pool.submit(lambda: cache.cached("cockpit:con_boards", ttl=60, fn=source.concept_boards))
         f_quotes = pool.submit(lambda: cache.cached("cockpit:all_quotes", ttl=ttl_sec, fn=lambda: source.spot_quotes(all_basket_codes)))
-        f_hot = pool.submit(lambda: cache.cached("market:hot_rank", ttl=180, fn=source.hot_rank))
         f_hot_agg = pool.submit(lambda: get_hot_aggregation(limit=10, force=force))
         f_breadth = pool.submit(_build_breadth_distribution, ttl_sec, force)
         f_overseas = pool.submit(_fetch_overseas_intraday)
@@ -258,6 +251,7 @@ def get_intraday_cockpit(
         f_dt = pool.submit(lambda: cache.cached(f"cockpit:dt:{bench_d}", ttl=max(45, ttl_sec), fn=lambda: source.limit_down_pool(bench_d)))
         f_zb = pool.submit(lambda: cache.cached(f"cockpit:zb:{bench_d}", ttl=max(45, ttl_sec), fn=lambda: source.broken_pool(bench_d)))
         f_prev_zt = pool.submit(lambda: cache.cached(f"cockpit:prev_zt:{bench_d}", ttl=max(90, ttl_sec), fn=lambda: source.prev_limit_up_pool(bench_d)))
+        f_etf_radar = pool.submit(build_broad_etf_pulse_radar, max(45, ttl_sec))
 
         curves_map: dict[str, dict[str, Any]] = {}
         for s, fut in f_curves.items():
@@ -289,23 +283,8 @@ def get_intraday_cockpit(
         try:
             quotes_df = f_quotes.result(timeout=10)
             if quotes_df is not None and not quotes_df.empty:
-                for _, r in quotes_df.iterrows():
-                    q_map[str(r["code"]).zfill(6)] = r.to_dict()
-        except Exception:
-            pass
-
-        hot_list: list[dict[str, Any]] = []
-        try:
-            h_df = f_hot.result(timeout=10)
-            if h_df is not None and not h_df.empty:
-                for _, r in h_df.head(12).iterrows():
-                    hot_list.append({
-                        "rank": int(r["rank"]),
-                        "code": str(r["code"]).zfill(6),
-                        "name": str(r["name"]),
-                        "price": safe_round(r.get("price"), 2),
-                        "pct": safe_round(r.get("pct"), 2),
-                    })
+                for c_str, rec in zip(quotes_df["code"].astype(str).str.zfill(6), quotes_df.to_dict("records")):
+                    q_map[c_str] = rec
         except Exception:
             pass
 
@@ -358,6 +337,12 @@ def get_intraday_cockpit(
             except Exception:
                 pass
 
+        etf_pulse_radar: dict[str, Any] = {"etfs": [], "pulses": [], "has_pulse": False}
+        try:
+            etf_pulse_radar = f_etf_radar.result(timeout=10) or etf_pulse_radar
+        except Exception:
+            pass
+
     target_curve = curves_map.get(target_sym) or {}
     points = target_curve.get("points") or []
     curve_date = target_curve.get("date") or phase["benchmark_date"]
@@ -385,7 +370,7 @@ def get_intraday_cockpit(
     sh_amt = sz_amt = 0.0
     indices_bar: list[dict[str, Any]] = []
     if idx_df is not None and not idx_df.empty:
-        for _, r in idx_df.iterrows():
+        for r in idx_df.to_dict("records"):
             nm = str(r.get("name") or "")
             amt = float(r.get("amount") or 0.0)
             if "上证" in nm:
@@ -443,7 +428,7 @@ def get_intraday_cockpit(
         up_stocks = int(ind_df["up"].sum()) if "up" in ind_df.columns else 0
         down_stocks = int(ind_df["down"].sum()) if "down" in ind_df.columns else 0
         tot_ind_amt = float(ind_df["amount"].sum()) if "amount" in ind_df.columns else 0.0
-        for _, r in ind_df.iterrows():
+        for r in ind_df.to_dict("records"):
             pct_v = safe_round(r.get("pct"), 2) or 0.0
             amt_yi = safe_round((float(r.get("amount") or 0.0)) / 1e8, 1) or 0.0
             inflow_yi = safe_round((float(r.get("net_inflow") or 0.0)) / 1e8, 2) or 0.0
@@ -549,7 +534,11 @@ def get_intraday_cockpit(
                 for x in top3_mainlines
             ],
             "top3_turnover_share_pct": top3_share_sum,
-            "label": "主线吸金清晰" if (top3_mainlines and top3_mainlines[0]["net_inflow_yi"] >= 8.0) else "多板块轮动分散",
+            "label": (
+                "主线吸金清晰"
+                if (top3_mainlines and (top3_mainlines[0]["net_inflow_yi"] >= 8.0 or top3_share_sum >= 18.0))
+                else "多板块轮动分散"
+            ),
         },
         "style_scissors": {
             "scissors_pct": scissors_pct,
@@ -581,7 +570,9 @@ def get_intraday_cockpit(
         },
     }
 
-    # ==================== 3. 谁在拉/拖累指数（权重股与行业贡献拆解） ====================
+    # ==================== 3. 谁在拉/拖累指数（动态指数基准点位 + 权重股与行业贡献拆解） ====================
+    sh_bar = next((x for x in indices_bar if "上证" in str(x.get("name") or "") or x.get("symbol") == "sh000001"), None)
+    sh_base_pts = float(sh_bar["price"]) if (sh_bar and sh_bar.get("price")) else 3300.0
     heavy_contributors: list[dict[str, Any]] = []
     tag_lookup = {c: (nm, tg) for c, nm, tg in INDEX_HEAVYWEIGHTS}
     heavy_rows = [q_map[c] for c in heavy_codes if c in q_map]
@@ -592,7 +583,7 @@ def get_intraday_cockpit(
             def_nm, role_tg = tag_lookup.get(c, (c, "权重股"))
             pct_v = safe_round(r.get("pct"), 2) or 0.0
             mcap = float(r.get("mkt_cap") or 0.0)
-            est_pts = round((mcap / tot_mcap) * (pct_v / 100.0) * 3300.0 * 0.42, 2)
+            est_pts = round((mcap / tot_mcap) * (pct_v / 100.0) * sh_base_pts * 0.42, 2)
             heavy_contributors.append({
                 "code": c,
                 "name": str(r.get("name") or def_nm),
@@ -740,7 +731,8 @@ def get_intraday_cockpit(
         quadrants.append({"title": title, "subtitle": subtitle, "avg_pct": avg_p, "stocks": stocks})
 
     agg_top = hot_agg.get("top10") or []
-    short_stocks = agg_top[:10] if agg_top else hot_list[:10]
+    fallback_hot = next((p.get("items") for p in (hot_agg.get("platforms") or []) if p.get("items")), None) or []
+    short_stocks = agg_top[:10] if agg_top else fallback_hot[:10]
     quadrants.append({
         "title": "短线题材",
         "subtitle": "跨平台高人气交集 · 高换手短线风向标",
@@ -786,6 +778,14 @@ def get_intraday_cockpit(
         "curve_date": curve_date,
         "symbol": target_sym,
         "symbol_name": COCKPIT_INDICES[target_sym],
+        "opening_auction": build_opening_auction_digest(
+            curve_date=curve_date,
+            idx_df=idx_df,
+            prev_zt_df=prev_zt_df,
+            ind_df=ind_df,
+            latest_hhmm=latest_hhmm,
+        ),
+        "etf_pulse_radar": etf_pulse_radar,
         "indices_bar": indices_bar,
         "five_gauges": five_gauges,
         "cockpit_panels": cockpit_panels,

@@ -1,12 +1,247 @@
+:root {
+  --a-up: #C92A2A;
+  --a-up-bg: #FFF5F5;
+  --a-up-bar: #D9383A;
+  --a-down: #18794E;
+  --a-down-bg: #F2FBF7;
+  --a-down-bar: #1E9E63;
+  --a-flat: #64748B;
+  --a-up-dark: #F26363;
+  --a-down-dark: #3DD68C;
+  --a-gold-dark: #D4B46A;
+
+  --surface-canvas: #F4F6FA;
+  --surface-card: #FFFFFF;
+  --surface-subtle: #F8FAFC;
+  --border-hairline: rgba(15, 23, 42, 0.07);
+  --border-strong: rgba(15, 23, 42, 0.12);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.025);
+  --shadow-card-hover: 0 2px 6px rgba(15, 23, 42, 0.06), 0 8px 20px rgba(15, 23, 42, 0.04);
+  --navy-obsidian: #0B1221;
+  --navy-elevated: #131D33;
+  --accent-gold: #D4B46A;
+}
+
 * {
   box-sizing: border-box;
 }
 
+html,
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif;
-  background-color: #f3f5f9;
-  color: #1e293b;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif;
+  background-color: var(--surface-canvas);
+  color: #0F172A;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+/* 精致细滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.25);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.45);
+}
+
+/* 金融数字等宽对齐（防止盘中刷新抖动，确保表格与卡片小数点严格对齐） */
+.financial-num,
+.ant-table-cell,
+.ant-statistic-content,
+.ant-statistic-content-value,
+.ant-statistic-content-suffix,
+.ant-tag,
+.stock-hover-mini,
+#clean-morning-card,
+#clean-review-card,
+#intraday-flash-card,
+#sector-lens-client-card {
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+}
+
+/* 机构级侧边导航（黑曜深蓝 + 香槟金选中态） */
+.astock-sider.ant-layout-sider {
+  background: linear-gradient(180deg, #0B1221 0%, #0F1A2E 100%) !important;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow: 2px 0 12px rgba(11, 18, 33, 0.12);
+}
+
+.astock-sider .ant-layout-sider-trigger {
+  background: #09101D !important;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  color: #94A3B8;
+  transition: color 0.18s ease, background 0.18s ease;
+}
+
+.astock-sider .ant-layout-sider-trigger:hover {
+  color: #F8FAFC;
+  background: #131D33 !important;
+}
+
+.astock-sider .ant-menu-dark {
+  background: transparent !important;
+  padding: 6px 8px;
+}
+
+.astock-sider .ant-menu-dark .ant-menu-item {
+  border-radius: 8px;
+  margin-block: 4px;
+  height: 42px;
+  line-height: 42px;
+  color: rgba(226, 232, 240, 0.78);
+  font-weight: 500;
+  transition: all 0.18s ease;
+}
+
+.astock-sider .ant-menu-dark .ant-menu-item:hover {
+  background: rgba(255, 255, 255, 0.06) !important;
+  color: #FFFFFF;
+}
+
+.astock-sider .ant-menu-dark .ant-menu-item-selected {
+  background: linear-gradient(90deg, rgba(212, 180, 106, 0.2) 0%, rgba(29, 78, 216, 0.24) 100%) !important;
+  color: #FFFFFF !important;
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 var(--accent-gold);
+}
+
+.astock-sider .ant-menu-dark .ant-menu-item-selected .anticon {
+  color: var(--accent-gold);
+}
+
+/* 顶部磨砂玻璃状态栏 */
+.astock-header.ant-layout-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: rgba(255, 255, 255, 0.88) !important;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--border-hairline);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+}
+
+/* 交易时段实时脉冲灯 */
+@keyframes astockPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+.astock-live-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10B981;
+  margin-right: 6px;
+  vertical-align: middle;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+  animation: astockPulse 1.8s ease-in-out infinite;
+}
+
+/* 页面轻量渐入 */
+@keyframes astockFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.astock-page-stage {
+  animation: astockFadeIn 0.16s ease-out;
+}
+
+/* 卡片克制高级质感（细描边 + 柔影，绝不干扰对客长图导出区） */
+.ant-card {
+  border-color: var(--border-hairline) !important;
+  box-shadow: var(--shadow-card);
+  transition: box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+.ant-card:hover {
+  box-shadow: var(--shadow-card-hover);
+}
+
+.ant-card-head {
+  border-bottom-color: rgba(15, 23, 42, 0.06) !important;
+  min-height: 44px !important;
+}
+
+.ant-card-head-title {
+  font-weight: 600 !important;
+  color: #0F172A;
+  letter-spacing: 0.15px;
+}
+
+/* 表格信息密度与表头质感 */
+.ant-table-wrapper .ant-table-thead > tr > th {
+  background: #F8FAFC !important;
+  color: #475569 !important;
+  font-weight: 600 !important;
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--border-strong) !important;
+}
+
+.ant-table-wrapper .ant-table-tbody > tr:hover > td {
+  background: #F8FAFF !important;
+}
+
+/* 标签页与分段器细节 */
+.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab {
+  border-radius: 8px 8px 0 0 !important;
+  border-color: var(--border-hairline) !important;
+  background: rgba(255, 255, 255, 0.65) !important;
+  font-weight: 500;
+}
+
+.ant-tabs-card > .ant-tabs-nav .ant-tabs-tab-active {
+  background: #FFFFFF !important;
+  border-bottom-color: #FFFFFF !important;
+  font-weight: 600;
+}
+
+.ant-segmented {
+  background: #EEF2F7 !important;
+  padding: 2px;
+  border-radius: 8px !important;
+}
+
+.ant-segmented-item-selected {
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1) !important;
+  font-weight: 600;
+}
+
+.ant-statistic-title {
+  font-size: 12px !important;
+  color: #64748B !important;
+  margin-bottom: 2px !important;
+}
+
+.ant-statistic-content {
+  font-weight: 600;
 }
 
 .markdown-body {
@@ -46,6 +281,8 @@ body {
   border-collapse: collapse;
   font-size: 13.5px;
   background: #fff;
+  border-radius: 6px;
+  overflow: hidden;
 }
 
 .md-report-table th,
@@ -67,13 +304,13 @@ body {
 
 .stock-link {
   cursor: pointer;
-  color: #1677ff;
+  color: #1D4ED8;
   font-weight: 500;
   transition: color 0.15s;
 }
 
 .stock-link:hover {
-  color: #0958d9;
+  color: #1E40AF;
   text-decoration: underline;
 }
 

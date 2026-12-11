@@ -13,11 +13,20 @@ echo "  访问地址: ${URL}"
 echo "  关闭方式: 直接关闭本窗口或按 Ctrl + C 即可安全退出"
 echo "======================================================"
 
-# 若已有旧版后台进程占用端口，自动平滑重启以加载最新后端代码
-if curl -s "${URL}/api/health" >/dev/null 2>&1; then
+# 若已有旧版后台进程占用端口，自动平滑重启并等待旧端口彻底释放后再拉起新服务
+if curl --noproxy '*' -fsS --max-time 2 "${URL}/api/health" >/dev/null 2>&1 || pgrep -f "uvicorn app.main:app" >/dev/null 2>&1; then
   echo "🔄 检测到旧服务正在运行，正在自动重启以加载最新功能..."
   pkill -f "uvicorn app.main:app" 2>/dev/null || true
-  sleep 1
+  for _ in {1..12}; do
+    if ! pgrep -f "uvicorn app.main:app" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.5
+  done
+  if pgrep -f "uvicorn app.main:app" >/dev/null 2>&1; then
+    pkill -9 -f "uvicorn app.main:app" 2>/dev/null || true
+    sleep 0.5
+  fi
 fi
 
 if [ ! -x ".venv/bin/python" ]; then
@@ -31,10 +40,11 @@ if [ ! -f "frontend/dist/index.html" ]; then
   npm --prefix frontend run build
 fi
 
-# 后台延迟检测端口就绪后自动打开默认浏览器
+# 后台延迟检测端口真正就绪后再自动打开默认浏览器（绕过系统代理，最多等 30 秒）
 (
-  for _ in {1..25}; do
-    if curl -s "${URL}/api/health" >/dev/null 2>&1; then
+  sleep 1
+  for _ in {1..60}; do
+    if curl --noproxy '*' -fsS --max-time 2 "${URL}/api/health" >/dev/null 2>&1; then
       open "${URL}"
       break
     fi
@@ -43,5 +53,5 @@ fi
 ) &
 
 export PYTHONPATH="$(pwd)/backend"
-# 使用 macOS 原生 caffeinate -i 防止屏幕熄灭/锁屏后系统挂起后台定时任务
-exec caffeinate -i .venv/bin/uvicorn app.main:app --app-dir backend --host "${HOST}" --port "${PORT}" --reload --reload-dir backend
+# 日常稳态运行默认关闭 --reload（避免热重载瞬间触发 DuckDB 文件锁或 APScheduler 双实例竞争；开发调试请用 ./dev.command）
+exec caffeinate -i .venv/bin/uvicorn app.main:app --app-dir backend --host "${HOST}" --port "${PORT}"

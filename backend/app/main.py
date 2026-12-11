@@ -8,9 +8,10 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -20,14 +21,28 @@ from .datasource.akshare_source import health as source_health
 from .db import Report, SessionLocal, get_setting, init_db, set_setting
 from .market_store import market_store
 from .services import cache, llm, notifier
+from .services.cockpit_snapshot_service import (
+    get_cockpit_ai_brief_state,
+    get_cockpit_snapshot,
+    start_cockpit_refresher,
+    stop_cockpit_refresher,
+    sync_ai_brief_to_memory,
+    sync_saved_snapshots_to_memory,
+    sync_scenarios_to_memory,
+)
 from .services.etf_flow_service import get_etf_flow_overview
 from .services.intraday_cockpit_service import get_intraday_cockpit
 from .services.intraday_mini_chart_service import get_mini_intraday_curve
-from .services.intraday_snapshot_service import generate_intraday_ai_brief, save_intraday_snapshot
+from .services.intraday_snapshot_service import (
+    generate_intraday_ai_brief,
+    save_intraday_scenarios_override,
+    save_intraday_snapshot,
+)
 from .services.market_calendar import market_phase_label
 from .services.morning_brief_service import (
     add_custom_morning_news,
     clear_custom_morning_news,
+    distill_long_memo_to_morning_news,
     generate_morning_brief_ai,
     get_morning_brief_workspace,
     polish_morning_viewpoint,
@@ -41,13 +56,43 @@ from .services.news_service import (
     poll_telegraph_news,
     query_news_feed,
 )
-from .services.client_writer_service import generate_client_write_draft
+from .services.client_writer_service import generate_client_write_draft, stream_client_write_draft
+from .services.review_catalyst_service import (
+    purge_poisoned_catalyst_records,
+    refresh_market_catalysts_sync,
+)
 from .services.review_service import (
     build_market_review_data,
     generate_review_ai_report,
+    get_review_card_config,
     get_review_industry_stocks,
     list_review_history,
+    polish_or_generate_review_scenarios,
+    save_review_card_config,
+    stream_review_ai_report,
 )
+from .services.scenario_tracker_service import record_morning_scenarios, record_review_scenarios
+from .services.sector_lens_data import (
+    get_basket_groups,
+    get_sector_lens_config,
+    list_ths_industries_catalog,
+    reset_basket_groups,
+    save_basket_groups,
+    save_sector_lens_config,
+)
+from .services.sector_lens_service import (
+    compare_sector_baskets,
+    generate_sector_lens_ai_insight,
+    get_single_industry_lens,
+    save_sector_lens_custom_insight,
+)
+from .services.style_memory_service import (
+    add_style_sample,
+    delete_style_sample,
+    get_style_dna,
+    list_style_samples,
+)
+from .services.weekly_review_service import get_weekly_review_and_calendar
 from .services.scheduler import (
     get_scheduler_status,
     start_scheduler,
@@ -59,9 +104,15 @@ from .services.scheduler import (
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    purge_poisoned_catalyst_records()
     start_scheduler()
+    start_cockpit_refresher()
     yield
+    stop_cockpit_refresher()
     stop_scheduler()
+    from .services.http_pool import close_all_clients
+    close_all_clients()
+    market_store.close()
 
 
 app = FastAPI(
@@ -77,6 +128,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+class _ImmutableStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+        return response
 
 
 class AIRequestPayload(BaseModel):
@@ -104,6 +164,14 @@ def api_health() -> dict[str, Any]:
         "notify_configured": bool(ncfg["feishu"].get("enabled") or ncfg["email"].get("enabled")),
         "in_dnd": notifier.is_in_dnd(),
     }
+
+
+@app.post("/api/compliance/check-headline")
+def api_check_compliance_headline(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.compliance_guard import check_advisor_compliance
+
+    text = str((payload or {}).get("text") or "")
+    return check_advisor_compliance(text)
 
 
 # ---------- 盘前速递（对客） ----------
@@ -165,6 +233,31 @@ def api_clear_custom_morning_news() -> dict[str, Any]:
     return {"ok": True, "items": clear_custom_morning_news()}
 
 
+@app.post("/api/morning-brief/distill-memo")
+def api_distill_morning_memo(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return distill_long_memo_to_morning_news(payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"长文/纪要 AI 脱水失败：{e}") from e
+
+
+@app.put("/api/morning-brief/scenarios")
+def api_save_morning_scenarios(payload: dict[str, Any]) -> dict[str, Any]:
+    today_str = str(payload.get("date") or datetime.now().strftime("%Y-%m-%d"))
+    record_morning_scenarios(
+        trade_date=today_str,
+        stage_verdict=str(payload.get("stage_verdict") or payload.get("interpretation") or ""),
+        key_variables=str(payload.get("key_variables") or ""),
+        watch_signals=payload.get("watch_signals"),
+        source_mode="custom",
+    )
+    return {"ok": True}
+
+
 @app.post("/api/morning-brief/search-news")
 def api_search_morning_news(payload: dict[str, Any]) -> dict[str, Any]:
     try:
@@ -185,29 +278,53 @@ def api_get_intraday_cockpit(
     force: bool = Query(default=False),
 ) -> dict[str, Any]:
     try:
-        return get_intraday_cockpit(symbol=symbol, threshold_pct=threshold_pct, force=force)
+        return get_cockpit_snapshot(symbol=symbol, threshold_pct=threshold_pct, force=force)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"加载盘中看盘驾驶舱失败：{e}") from e
+
+
+@app.get("/api/intraday/cockpit/ai-brief")
+def api_get_intraday_ai_brief_state(
+    symbol: str = Query(default="sh000001"),
+    threshold_pct: float = Query(default=0.25, ge=0.1, le=1.5),
+) -> dict[str, Any]:
+    try:
+        return get_cockpit_ai_brief_state(symbol=symbol, threshold_pct=threshold_pct)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"获取盘中 AI 简评状态失败：{e}") from e
 
 
 @app.post("/api/intraday/cockpit/snapshot")
 def api_save_intraday_snapshot() -> dict[str, Any]:
     try:
-        data = get_intraday_cockpit(force=False)
-        return save_intraday_snapshot(data)
+        data = get_cockpit_snapshot(force=False)
+        res = save_intraday_snapshot(data)
+        sync_saved_snapshots_to_memory(str(data.get("curve_date") or ""))
+        return res
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"保存盘中快照失败：{e}") from e
 
 
 @app.post("/api/intraday/cockpit/ai-brief")
-def api_generate_intraday_ai_brief() -> dict[str, Any]:
+def api_generate_intraday_ai_brief(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
-        data = get_intraday_cockpit(force=False)
-        return generate_intraday_ai_brief(data)
+        data = get_cockpit_snapshot(force=False)
+        focus = str((payload or {}).get("custom_focus") or "").strip()
+        res = generate_intraday_ai_brief(data, custom_focus=focus)
+        sync_ai_brief_to_memory(res)
+        return res
     except llm.LLMError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"生成盘中 AI 简评失败：{e}") from e
+
+
+@app.put("/api/intraday/cockpit/scenarios")
+def api_save_intraday_scenarios(payload: dict[str, Any]) -> dict[str, Any]:
+    curve_date = str(payload.get("date") or datetime.now().strftime("%Y-%m-%d"))
+    saved = save_intraday_scenarios_override(curve_date, payload)
+    sync_scenarios_to_memory(curve_date, saved)
+    return {"ok": True, "scenarios": saved}
 
 
 @app.get("/api/intraday/mini-curve")
@@ -243,6 +360,183 @@ def api_get_review_history() -> dict[str, Any]:
     return list_review_history()
 
 
+@app.get("/api/review/weekly")
+def api_get_weekly_review(force: bool = Query(default=False)) -> dict[str, Any]:
+    try:
+        return get_weekly_review_and_calendar(force=force)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"加载周度复盘与下周日历失败：{e}") from e
+
+
+# ---------- 周期战略研报（周报 / 月报 / 年报 + 客户五维穿透框架） ----------
+@app.get("/api/periodic-reports")
+def api_get_periodic_report(
+    granularity: str = Query(default="weekly", description="weekly / monthly / annual"),
+    end_date: str | None = Query(default=None, description="截止日期 YYYY-MM-DD"),
+    force: bool = Query(default=False, description="是否强制刷新宏观台账与基线"),
+) -> dict[str, Any]:
+    from .services.periodic_report_service import get_periodic_report_workspace
+
+    try:
+        return get_periodic_report_workspace(granularity=granularity, end_date=end_date, force=force)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"加载周期战略研报工作台失败：{e}") from e
+
+
+@app.post("/api/periodic-reports/ai")
+def api_generate_periodic_ai_report(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.periodic_report_service import generate_periodic_ai_report
+
+    p = payload or {}
+    try:
+        return generate_periodic_ai_report(
+            granularity=str(p.get("granularity") or "weekly"),
+            end_date=p.get("end_date"),
+            custom_focus=str(p.get("custom_focus") or ""),
+        )
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"AI 深度周期五维研报生成失败：{e}") from e
+
+
+@app.put("/api/periodic-reports/five-lenses")
+def api_save_periodic_five_lenses(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.periodic_report_service import save_periodic_five_lenses
+
+    try:
+        return save_periodic_five_lenses(payload or {})
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"保存五维研报修订失败：{e}") from e
+
+
+@app.put("/api/periodic-reports/config")
+def api_save_periodic_config(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.periodic_report_service import save_periodic_config
+
+    return {"ok": True, "config": save_periodic_config(payload or {})}
+
+
+@app.post("/api/periodic-reports/sync-macro")
+def api_sync_periodic_macro(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.periodic_data_ledger import compute_macro_regime_snapshot, sync_macro_and_erp_ledger
+
+    force = bool((payload or {}).get("force", True))
+    try:
+        sync_res = sync_macro_and_erp_ledger(force=force)
+        snap = compute_macro_regime_snapshot()
+        return {"ok": True, "sync": sync_res, "macro": snap}
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"同步宏观与 ERP 台账失败：{e}") from e
+
+
+@app.post("/api/periodic-reports/pdf")
+def api_export_periodic_pdf(payload: dict[str, Any]) -> Response:
+    from urllib.parse import quote
+    from .services.pdf_export_service import PdfRenderUnavailableError, render_html_to_pdf_bytes
+
+    html = str((payload or {}).get("html") or "")
+    filename = str((payload or {}).get("filename") or "周期战略研报.pdf").strip()
+    if not filename.endswith(".pdf"):
+        filename += ".pdf"
+    try:
+        pdf_bytes, engine = render_html_to_pdf_bytes(html)
+        encoded_name = quote(filename)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"report.pdf\"; filename*=UTF-8''{encoded_name}",
+                "X-Pdf-Engine": engine,
+            },
+        )
+    except PdfRenderUnavailableError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"PDF 静默编译失败：{e}") from e
+
+
+@app.get("/api/review/config")
+def api_get_review_config() -> dict[str, Any]:
+    return {"ok": True, "config": get_review_card_config()}
+
+
+@app.put("/api/review/config")
+def api_save_review_config(payload: dict[str, Any]) -> dict[str, Any]:
+    return {"ok": True, "config": save_review_card_config(payload)}
+
+
+@app.put("/api/review/scenarios")
+def api_save_review_scenarios(payload: dict[str, Any]) -> dict[str, Any]:
+    date_str = str(payload.get("date") or datetime.now().strftime("%Y-%m-%d")).strip()
+    record_review_scenarios(
+        trade_date=date_str,
+        stage_verdict=str(payload.get("stage_verdict") or payload.get("interpretation") or ""),
+        key_variables=str(payload.get("key_variables") or ""),
+        watch_signals=payload.get("watch_signals"),
+        source_mode="custom",
+    )
+    return {"ok": True}
+
+
+@app.post("/api/review/scenarios/ai")
+def api_generate_review_scenarios_ai(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return polish_or_generate_review_scenarios(payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"AI 生成盘后三态路标失败：{e}") from e
+
+
+@app.post("/api/review/catalysts/refresh")
+def api_refresh_review_catalysts(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    try:
+        date_arg = str((payload or {}).get("date") or "").strip() or None
+        rev = build_market_review_data(target_date=date_arg, force=False)
+        date_str = str(rev.get("date") or date_arg or datetime.now().strftime("%Y-%m-%d"))
+        breadth = rev.get("breadth") or {}
+        sentiment = rev.get("sentiment") or {}
+        etf_sum = rev.get("etf_flow_summary") or {}
+        market_stats_ctx = {
+            "total_turnover_yi": rev.get("total_turnover_yi"),
+            "turnover_diff_yi": rev.get("turnover_diff_yi"),
+            "turnover_diff_pct": rev.get("turnover_diff_pct"),
+            "up_count": breadth.get("up"),
+            "down_count": breadth.get("down"),
+            "limit_up": breadth.get("limit_up"),
+            "limit_down": breadth.get("limit_down"),
+            "broken": breadth.get("broken"),
+            "seal_rate_pct": breadth.get("seal_rate_pct"),
+            "prev_zt_premium_pct": breadth.get("prev_zt_premium_pct"),
+            "sentiment_temp": sentiment.get("temperature"),
+            "sentiment_stage": sentiment.get("stage"),
+            "etf_latest_diff_yi": etf_sum.get("latest_diff_yi") if etf_sum.get("available") else None,
+        }
+        res = refresh_market_catalysts_sync(
+            date_str=date_str,
+            indices=rev.get("indices") or [],
+            ind_top=rev.get("industry_top") or [],
+            ind_bottom=rev.get("industry_bottom") or [],
+            market_stats=market_stats_ctx,
+        )
+        return {
+            "ok": True,
+            "date": date_str,
+            "news_catalysts": res.get("catalysts") or [],
+            "catalyst_note": str(res.get("note") or ""),
+            "model": str(res.get("model") or ""),
+        }
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"盘面催化重新归因失败：{e}") from e
+
+
 @app.post("/api/review/ai")
 def api_generate_review_ai(payload: AIRequestPayload) -> dict[str, Any]:
     try:
@@ -255,6 +549,69 @@ def api_generate_review_ai(payload: AIRequestPayload) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"AI 复盘报告生成失败：{e}") from e
+
+
+@app.post("/api/review/ai/stream")
+def api_stream_review_ai(payload: AIRequestPayload):
+    try:
+        gen = stream_review_ai_report(target_date=payload.date, provider=payload.provider)
+        return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"AI 复盘流式启动失败：{e}") from e
+
+
+@app.post("/api/review/client-write/stream")
+def api_stream_client_write(payload: dict[str, Any]):
+    try:
+        gen = stream_client_write_draft(
+            target_date=payload.get("date"),
+            scene_type=str(payload.get("scene_type") or "盘后大盘复盘"),
+            custom_focus=str(payload.get("custom_focus") or ""),
+            provider=payload.get("provider"),
+        )
+        return StreamingResponse(gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"对客文稿流式启动失败：{e}") from e
+
+
+# ---------- 个人满意对客范文库（Few-Shot 去 AI 腔） ----------
+@app.get("/api/style-samples")
+def api_list_style_samples(scene_type: str = Query(default="")) -> dict[str, Any]:
+    items = list_style_samples(scene_type=scene_type)
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.post("/api/style-samples")
+def api_add_style_sample(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        items = add_style_sample(
+            scene_type=str(payload.get("scene_type") or "盘后大盘复盘"),
+            content=str(payload.get("content") or ""),
+            note=str(payload.get("note") or ""),
+        )
+        return {"ok": True, "count": len(items), "items": items}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@app.delete("/api/style-samples/{sample_id}")
+def api_delete_style_sample(sample_id: int) -> dict[str, Any]:
+    items = delete_style_sample(sample_id)
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.get("/api/style-dna")
+def api_get_style_dna() -> dict[str, Any]:
+    return {"ok": True, "dna": get_style_dna(force_refresh=False)}
+
+
+@app.post("/api/style-dna/refresh")
+def api_refresh_style_dna() -> dict[str, Any]:
+    return {"ok": True, "dna": get_style_dna(force_refresh=True)}
 
 
 @app.post("/api/review/client-write")
@@ -454,9 +811,338 @@ def api_clear_cache() -> dict[str, Any]:
     }
 
 
+# ---------- 行业与主题透视镜（多篮子 PK + 单行业深潜） ----------
+@app.get("/api/sector-lens/catalog")
+def api_sector_lens_catalog() -> dict[str, Any]:
+    return {
+        "config": get_sector_lens_config(),
+        "preset_groups": get_basket_groups(),
+        "industries": list_ths_industries_catalog(),
+    }
+
+
+@app.get("/api/sector-lens/compare")
+def api_sector_lens_compare_get(
+    group_id: str = Query(default="tech_chains"),
+    period: str = Query(default="60d"),
+    force: bool = Query(default=False),
+) -> dict[str, Any]:
+    try:
+        return compare_sector_baskets(group_id=group_id, period=period, force=force)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"主题篮子横向对比加载失败：{e}") from e
+
+
+@app.post("/api/sector-lens/compare")
+def api_sector_lens_compare_post(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return compare_sector_baskets(
+            group_id=str(payload.get("group_id") or "tech_chains"),
+            baskets_override=payload.get("baskets"),
+            period=str(payload.get("period") or "60d"),
+            force=bool(payload.get("force", False)),
+        )
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"自定义篮子对比失败：{e}") from e
+
+
+@app.get("/api/sector-lens/industry")
+def api_sector_lens_industry(
+    industry: str = Query(default="食品饮料"),
+    period: str = Query(default="60d"),
+    force: bool = Query(default=False),
+) -> dict[str, Any]:
+    try:
+        return get_single_industry_lens(industry_name=industry, period=period, force=force)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"单行业深度透视加载失败：{e}") from e
+
+
+@app.put("/api/sector-lens/config")
+def api_save_sector_lens_config(payload: dict[str, Any]) -> dict[str, Any]:
+    return {"ok": True, "config": save_sector_lens_config(payload)}
+
+
+@app.put("/api/sector-lens/presets")
+def api_save_sector_lens_presets(payload: dict[str, Any]) -> dict[str, Any]:
+    groups = payload.get("groups") or []
+    return {"ok": True, "preset_groups": save_basket_groups(groups)}
+
+
+@app.post("/api/sector-lens/presets/reset")
+def api_reset_sector_lens_presets() -> dict[str, Any]:
+    return {"ok": True, "preset_groups": reset_basket_groups()}
+
+
+@app.get("/api/sector-lens/search-stocks")
+def api_sector_lens_search_stocks(q: str = Query(default=""), limit: int = Query(default=15, ge=1, le=50)) -> dict[str, Any]:
+    return {"items": market_store.search_stocks(q, limit=limit)}
+
+
+@app.post("/api/sector-lens/ai-summary")
+def api_sector_lens_ai_summary(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return generate_sector_lens_ai_insight(payload)
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"AI 对比提炼失败：{e}") from e
+
+
+@app.put("/api/sector-lens/scenarios")
+def api_save_sector_lens_scenarios(payload: dict[str, Any]) -> dict[str, Any]:
+    return save_sector_lens_custom_insight(payload)
+
+
+# ---------- 跨市场个股基本面与分行业估值透视 ----------
+@app.get("/api/stock-research/paradigms")
+def api_get_valuation_paradigms() -> dict[str, Any]:
+    from .services.valuation_paradigms import get_stock_paradigm_overrides, list_paradigms
+
+    return {
+        "ok": True,
+        "paradigms": list_paradigms(),
+        "overrides": get_stock_paradigm_overrides(),
+    }
+
+
+@app.put("/api/stock-research/paradigms")
+def api_save_valuation_paradigms(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.valuation_paradigms import save_paradigms
+
+    items = payload.get("paradigms") or []
+    return {"ok": True, "paradigms": save_paradigms(items)}
+
+
+@app.post("/api/stock-research/paradigms/reset")
+def api_reset_valuation_paradigms() -> dict[str, Any]:
+    from .services.valuation_paradigms import reset_paradigms
+
+    return {"ok": True, "paradigms": reset_paradigms()}
+
+
+@app.put("/api/stock-research/override-paradigm")
+def api_override_stock_paradigm(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.valuation_paradigms import set_stock_paradigm_override
+
+    canonical = str(payload.get("canonical") or "").strip()
+    paradigm_id = payload.get("paradigm_id")
+    if not canonical:
+        raise HTTPException(status_code=400, detail="缺少 canonical 标的代码")
+    return {"ok": True, "overrides": set_stock_paradigm_override(canonical, paradigm_id)}
+
+
+@app.post("/api/stock-research/analyze")
+def api_analyze_client_stocks(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.stock_research_service import analyze_client_stock_list
+
+    try:
+        raw_text = str(payload.get("raw_text") or "")
+        force = bool(payload.get("force", False))
+        overrides = payload.get("overrides") if isinstance(payload.get("overrides"), dict) else None
+        return analyze_client_stock_list(raw_text=raw_text, force=force, overrides=overrides)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"跨市场个股基本面分析失败：{e}") from e
+
+
+@app.post("/api/stock-research/ai-digest")
+def api_stock_research_ai_digest(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.stock_research_service import generate_stock_deep_ai_digest
+
+    try:
+        items = payload.get("items") or []
+        custom_focus = str(payload.get("custom_focus") or "")
+        return generate_stock_deep_ai_digest(items=items, custom_focus=custom_focus)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"AI 护城河与对客底稿生成失败：{e}") from e
+
+
+@app.get("/api/stock-research/assumptions")
+def api_get_stock_assumptions() -> dict[str, Any]:
+    from .services.stock_research_analytics import get_stock_assumptions
+
+    return {"ok": True, "assumptions": get_stock_assumptions()}
+
+
+@app.put("/api/stock-research/assumptions")
+def api_save_stock_assumption(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.stock_research_analytics import save_stock_assumption
+
+    try:
+        canonical = str(payload.get("canonical") or "").strip()
+        return {"ok": True, "assumptions": save_stock_assumption(canonical, payload)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@app.delete("/api/stock-research/assumptions/{canonical}")
+def api_delete_stock_assumption(canonical: str) -> dict[str, Any]:
+    from .services.stock_research_analytics import delete_stock_assumption
+
+    return {"ok": True, "assumptions": delete_stock_assumption(canonical)}
+
+
+@app.get("/api/stock-research/watchlists")
+def api_list_stock_watchlists() -> dict[str, Any]:
+    from .services.stock_research_analytics import list_client_watchlists
+
+    return {"ok": True, "items": list_client_watchlists()}
+
+
+@app.post("/api/stock-research/watchlists")
+def api_save_stock_watchlist(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.stock_research_analytics import save_client_watchlist
+
+    try:
+        items = save_client_watchlist(
+            name=str(payload.get("name") or ""),
+            raw_text=str(payload.get("raw_text") or ""),
+            note=str(payload.get("note") or ""),
+        )
+        return {"ok": True, "items": items}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@app.delete("/api/stock-research/watchlists/{watchlist_id}")
+def api_delete_stock_watchlist(watchlist_id: str) -> dict[str, Any]:
+    from .services.stock_research_analytics import delete_client_watchlist
+
+    return {"ok": True, "items": delete_client_watchlist(watchlist_id)}
+
+
+# ---------- 投研逻辑假设与硬性证伪账本 ----------
+@app.get("/api/theses")
+def api_list_theses(with_quotes: bool = Query(default=True)) -> dict[str, Any]:
+    from .services.thesis_service import list_theses
+
+    items = list_theses(with_quotes=with_quotes)
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.put("/api/theses")
+def api_upsert_thesis(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.thesis_service import upsert_thesis
+
+    try:
+        item = upsert_thesis(payload or {})
+        return {"ok": True, "item": item}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@app.delete("/api/theses/{code}")
+def api_delete_thesis(code: str) -> dict[str, Any]:
+    from .services.thesis_service import delete_thesis
+
+    return {"ok": delete_thesis(code)}
+
+
+# ---------- 跨市场每周打新监控雷达（A股新股 + 可转债 + 港股） ----------
+@app.get("/api/ipo-radar")
+def api_get_ipo_radar(
+    week_offset: int | None = Query(default=None, description="0=本周，1=下周，默认周末自动预览下周"),
+    force: bool = Query(default=False, description="是否跳过缓存强制刷新实盘数据"),
+) -> dict[str, Any]:
+    from .services.ipo_radar_service import get_ipo_radar_workspace
+
+    try:
+        return get_ipo_radar_workspace(week_offset=week_offset, force=force)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"加载打新雷达失败：{e}") from e
+
+
+@app.put("/api/ipo-radar/config")
+def api_save_ipo_radar_config(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.ipo_radar_service import save_ipo_radar_config
+
+    return {"ok": True, "config": save_ipo_radar_config(payload or {})}
+
+
+@app.post("/api/ipo-radar/ai-digest")
+def api_ipo_radar_ai_digest(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.ipo_radar_service import generate_ipo_weekly_ai_digest
+
+    try:
+        p = payload or {}
+        week_offset = p.get("week_offset")
+        custom_focus = str(p.get("custom_focus") or "")
+        return generate_ipo_weekly_ai_digest(week_offset=week_offset, custom_focus=custom_focus)
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"AI 打新白话与微信提醒生成失败：{e}") from e
+
+
+@app.post("/api/ipo-radar/send-push")
+def api_ipo_radar_send_push(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.ipo_radar_service import send_weekly_ipo_push
+
+    p = payload or {}
+    week_offset = p.get("week_offset")
+    res = send_weekly_ipo_push(manual=True, week_offset=week_offset)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=f"打新周报推送未成功：{res.get('dispatch')}")
+    return res
+
+
+# ---------- 知行合一 · 公开模拟盘 ----------
+@app.get("/api/sim-portfolio")
+def api_get_sim_portfolio() -> dict[str, Any]:
+    from .services.sim_portfolio_service import get_portfolio_dashboard
+
+    try:
+        return get_portfolio_dashboard()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"加载模拟盘看板失败：{e}") from e
+
+
+@app.get("/api/sim-portfolio/quote")
+def api_sim_portfolio_quote(code: str = Query(..., description="6位股票或ETF代码")) -> dict[str, Any]:
+    from .services.sim_portfolio_service import lookup_security_quote
+
+    try:
+        return {"ok": True, "quote": lookup_security_quote(code)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@app.post("/api/sim-portfolio/trade")
+def api_sim_portfolio_trade(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.sim_portfolio_service import execute_sim_trade
+
+    try:
+        return execute_sim_trade(payload or {})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"模拟盘下单失败：{e}") from e
+
+
+@app.put("/api/sim-portfolio/account")
+def api_sim_portfolio_update_account(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.sim_portfolio_service import update_sim_account
+
+    return update_sim_account(payload or {})
+
+
+@app.post("/api/sim-portfolio/reset")
+def api_sim_portfolio_reset(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.sim_portfolio_service import reset_sim_account
+
+    try:
+        return reset_sim_account(payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 # ---------- 前端静态产物托管（SPA 路由回退） ----------
 if (FRONTEND_DIST / "assets").exists():
-    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
+    app.mount("/assets", _ImmutableStaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
 
 
 @app.get("/{full_path:path}")

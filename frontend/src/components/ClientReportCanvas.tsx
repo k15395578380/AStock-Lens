@@ -1,0 +1,184 @@
+import React from 'react';
+import { CardHeroStat } from '../utils/complianceGuard';
+import { CardCoverSummary, CardHeroHeader, CardViewMode } from './ClientCardHero';
+import { ClientCardTemplateKey, getClientCardPalette } from './ClientCardTheme';
+
+export interface ClientReportCanvasProps {
+  elementId: string;
+  template: ClientCardTemplateKey;
+  viewMode: CardViewMode;
+  eyebrow: string;
+  wechatEyebrow?: string;
+  metaRight: string;
+  headline: string;
+  subtitle?: string;
+  heroStats: CardHeroStat[];
+  coverVerdictLabel?: string;
+  stageVerdict?: string;
+  keyVariables?: string;
+  coverWatchTitle?: string;
+  watchSignals?: string[];
+  complianceFooter?: string;
+  bodyGap?: number;
+  children: React.ReactNode;
+}
+
+const DEFAULT_FOOTER =
+  '风险提示：以上客观市场数据与信息整理仅供交流参考，不构成任何证券投资建议。';
+
+export const ClientReportCanvas: React.FC<ClientReportCanvasProps> = ({
+  elementId,
+  template,
+  viewMode,
+  eyebrow,
+  wechatEyebrow,
+  metaRight,
+  headline,
+  subtitle,
+  heroStats,
+  coverVerdictLabel = '01 · 核心阶段定调',
+  stageVerdict,
+  keyVariables,
+  coverWatchTitle = '02 · 关键观察路标',
+  watchSignals = [],
+  complianceFooter,
+  bodyGap = 15,
+  children,
+}) => {
+  const footerText = complianceFooter || DEFAULT_FOOTER;
+
+  if (viewMode === 'cover') {
+    return (
+      <CardCoverSummary
+        elementId={elementId}
+        template={template}
+        eyebrow={eyebrow}
+        metaRight={metaRight}
+        headline={headline}
+        heroStats={heroStats}
+        verdictLabel={coverVerdictLabel}
+        stageVerdict={stageVerdict}
+        keyVariables={keyVariables}
+        watchTitle={coverWatchTitle}
+        watchSignals={watchSignals}
+        complianceFooter={footerText}
+      />
+    );
+  }
+
+  const pal = getClientCardPalette(template);
+  const isWechat = template === 'wechat';
+
+  const renderFooter = () => (
+    <div
+      style={{
+        marginTop: 2,
+        paddingTop: 11,
+        borderTop: pal.footerBorder,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 4,
+      }}
+    >
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          fontSize: 10.5,
+          color: pal.isDark ? '#E5C77A' : pal.sectionTitle,
+          fontWeight: 700,
+          letterSpacing: 0.3,
+        }}
+      >
+        <span>{eyebrow}</span>
+        <span style={{ color: pal.mutedText, fontWeight: 500 }}>{metaRight}</span>
+      </div>
+      <div
+        style={{
+          fontSize: 10.8,
+          color: pal.mutedText,
+          lineHeight: 1.5,
+        }}
+      >
+        {footerText}
+      </div>
+    </div>
+  );
+
+  if (isWechat) {
+    return (
+      <div
+        id={elementId}
+        style={{
+          width: '100%',
+          maxWidth: 750,
+          margin: '0 auto',
+          borderRadius: 14,
+          padding: '20px 24px',
+          border: pal.cardBorder,
+          backgroundColor: pal.cardBg,
+          color: pal.cardText,
+          fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
+          fontVariantNumeric: 'tabular-nums',
+          boxShadow: '0 10px 28px rgba(15,23,42,0.06)',
+          boxSizing: 'border-box',
+        }}
+      >
+        <CardHeroHeader
+          template="wechat"
+          eyebrow={wechatEyebrow || `${eyebrow} · 3秒速览卡`}
+          metaRight={metaRight}
+          headline={headline}
+          heroStats={heroStats}
+        />
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: bodyGap }}>
+          {children}
+          {renderFooter()}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      id={elementId}
+      style={{
+        width: '100%',
+        maxWidth: 750,
+        margin: '0 auto',
+        borderRadius: 12,
+        overflow: 'hidden',
+        border: pal.cardBorder,
+        backgroundColor: pal.cardBg,
+        color: pal.cardText,
+        fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
+        fontVariantNumeric: 'tabular-nums',
+        boxShadow: '0 10px 30px rgba(15,23,42,0.08)',
+        boxSizing: 'border-box',
+      }}
+    >
+      <CardHeroHeader
+        template={template}
+        eyebrow={eyebrow}
+        metaRight={metaRight}
+        headline={headline}
+        subtitle={subtitle}
+        heroStats={heroStats}
+      />
+
+      <div
+        style={{
+          padding: '18px 24px 20px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: bodyGap,
+        }}
+      >
+        {children}
+        {renderFooter()}
+      </div>
+    </div>
+  );
+};

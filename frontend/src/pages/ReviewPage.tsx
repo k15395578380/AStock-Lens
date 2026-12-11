@@ -18,6 +18,7 @@ import {
   message,
 } from 'antd';
 import {
+  CalendarOutlined,
   CopyOutlined,
   FileImageOutlined,
   GlobalOutlined,
@@ -25,15 +26,19 @@ import {
   ReloadOutlined,
   RobotOutlined,
 } from '@ant-design/icons';
-import ReactECharts from 'echarts-for-react';
-import { A_DOWN_COLOR, A_UP_COLOR, apiFetch, pctColor } from '../api';
+import ReactEChart from '../components/ReactEChart';
+import { A_DOWN_COLOR, A_UP_COLOR, apiFetch, apiStreamPost, getCachedApi, pctColor } from '../api';
 import { EtfFlowPanel } from '../components/EtfFlowPanel';
+import { StyleSampleActions } from '../components/StyleSampleActions';
+import { WatchdogBanner, WatchdogTag } from '../components/WatchdogBanner';
+import { copyTextWithComplianceCheck, exportCardElementToPng } from '../utils/cardExport';
 import { ReviewIndexPanel } from './review/ReviewIndexPanel';
 import { ReviewIndustryPanel } from './review/ReviewIndustryPanel';
 import { ReviewLadderPanel } from './review/ReviewLadderPanel';
 import { ReviewClientCard } from './review/ReviewClientCard';
 import { ReviewAiWriter } from './review/ReviewAiWriter';
 import { ReviewNewsPool } from './review/ReviewNewsPool';
+import { ReviewWeeklyPanel } from './review/ReviewWeeklyPanel';
 
 const { Title, Text } = Typography;
 
@@ -46,11 +51,59 @@ export const ReviewPage: React.FC = () => {
   const [archivedMap, setArchivedMap] = useState<Record<string, boolean>>({});
   const [data, setData] = useState<any>(null);
   const [activeTab, setActiveTab] = useState<string>('main');
+  const [rightSubTab, setRightSubTab] = useState<string>('card');
 
   const [cardTitle, setCardTitle] = useState<string>('盘后大盘复盘');
   const [authorTag, setAuthorTag] = useState<string>('@dakang');
+  const [savingCardCfg, setSavingCardCfg] = useState<boolean>(false);
   const [wechatDraft, setWechatDraft] = useState<string>('');
+  const [scenarioFocus, setScenarioFocus] = useState<string>('');
+  const [polishingScenarios, setPolishingScenarios] = useState<boolean>(false);
+  const [refreshingCatalysts, setRefreshingCatalysts] = useState<boolean>(false);
+  const cfgLoadedRef = React.useRef<boolean>(false);
   const pollTimerRef = React.useRef<number | null>(null);
+  const scenarioSaveTimerRef = React.useRef<number | null>(null);
+
+  const parseSignals = (val: string | string[]): string[] => {
+    if (Array.isArray(val)) return val.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 3);
+    return String(val || '')
+      .split('\n')
+      .map((s) => s.replace(/^[\d①②③④•·.\s、]+/, '').trim())
+      .filter(Boolean)
+      .slice(0, 3);
+  };
+
+  const applyReviewVerdictLocal = (verdict: string, vars: string, signalsInput: string | string[]) => {
+    const nextSigs = parseSignals(signalsInput);
+    setData((prev: any) => {
+      if (!prev?.client_card) return prev;
+      const cc = prev.client_card;
+      return {
+        ...prev,
+        client_card: {
+          ...cc,
+          stage_verdict: verdict !== undefined ? verdict : (cc.stage_verdict || ''),
+          key_variables: vars !== undefined ? vars : (cc.key_variables || ''),
+          watch_signals: nextSigs.length > 0 ? nextSigs : (cc.watch_signals || []),
+        },
+      };
+    });
+    setWechatDraft((prev) => {
+      if (!prev) return prev;
+      let next = prev;
+      if (verdict && /当前盘面定调：[^\n]*/.test(next)) {
+        next = next.replace(/当前盘面定调：[^\n]*/, `当前盘面定调：${verdict}`);
+      }
+      if (vars && /核心变量：[^\n]*/.test(next)) {
+        next = next.replace(/核心变量：[^\n]*/, `核心变量：${vars}`);
+      }
+      if (nextSigs.length > 0 && /次日关键观察与应对路标：\n[\s\S]*?(?=\n（以上基于)/.test(next)) {
+        const formatted = nextSigs.map((s) => `   • ${s}`).join('\n');
+        next = next.replace(/(次日关键观察与应对路标：\n)[\s\S]*?(?=\n（以上基于)/, `$1${formatted}`);
+      }
+      return next;
+    });
+  };
 
   const loadHistory = async () => {
     try {
@@ -66,29 +119,55 @@ export const ReviewPage: React.FC = () => {
     }
   };
 
+  const applyReviewData = (res: any, dateStr?: string) => {
+    setData(res);
+    if (!cfgLoadedRef.current && res?.card_config) {
+      setCardTitle(res.card_config.card_title || '盘后大盘复盘');
+      setAuthorTag(res.card_config.author_tag || '@dakang');
+      cfgLoadedRef.current = true;
+    }
+    const savedTitle = (!cfgLoadedRef.current && res?.card_config?.card_title) ? res.card_config.card_title : cardTitle;
+    const rawWechat = res?.client_card?.wechat_text || '';
+    setWechatDraft(savedTitle ? rawWechat.replace(/^【[^｜]+｜/, `【${savedTitle}｜`) : rawWechat);
+    if (!dateStr && res?.date) {
+      setSelectedDate(res.date);
+    }
+  };
+
   const loadReview = async (dateStr?: string, force = false, silent = false, pollAttempt = 0) => {
     if (pollTimerRef.current) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
-    if (!silent) setLoading(true);
-    try {
-      const qs = new URLSearchParams();
-      if (dateStr) qs.set('date', dateStr);
-      if (force) qs.set('force', 'true');
-      const res = await apiFetch(`/api/review?${qs.toString()}`);
-      setData(res);
-      setWechatDraft(res?.client_card?.wechat_text || '');
-      if (!dateStr && res?.date) {
-        setSelectedDate(res.date);
+    const qs = new URLSearchParams();
+    if (dateStr) qs.set('date', dateStr);
+    if (force) qs.set('force', 'true');
+    const url = `/api/review?${qs.toString()}`;
+    let hasSwrCache = false;
+    if (!force && !silent) {
+      const cached = getCachedApi(url);
+      if (cached) {
+        hasSwrCache = true;
+        applyReviewData(cached.data, dateStr);
+        setLoading(false);
+        if (cached.ageMs < 60_000 && !cached.data?.ai_pending) {
+          return;
+        }
       }
-      if (res?.ai_pending && pollAttempt < 2) {
+    }
+    if (!silent && !hasSwrCache) setLoading(true);
+    try {
+      const res = await apiFetch(url);
+      applyReviewData(res, dateStr);
+      if (res?.ai_pending && pollAttempt < 1) {
         pollTimerRef.current = window.setTimeout(() => {
-          loadReview(dateStr || res?.date, false, true, pollAttempt + 1);
-        }, 4500);
+          if (document.visibilityState === 'visible') {
+            loadReview(dateStr || res?.date, false, true, pollAttempt + 1);
+          }
+        }, 8000);
       }
     } catch (e: any) {
-      if (!silent) message.error(e.message || '加载复盘数据失败');
+      if (!silent && !hasSwrCache) message.error(e.message || '加载复盘数据失败');
     } finally {
       if (!silent) setLoading(false);
     }
@@ -102,16 +181,45 @@ export const ReviewPage: React.FC = () => {
     };
   }, []);
 
-  const handleGenerateAI = async (force = true) => {
+  const handleGenerateAI = async (_force = true) => {
     if (!data?.date) return;
     setAiLoading(true);
+    setActiveTab('main');
+    setRightSubTab('ai');
+    setData((prev: any) => ({
+      ...prev,
+      ai_report: { content: '', model: '连接模型中...', updated_at: '正在实时生成...' },
+    }));
     try {
-      const rep = await apiFetch('/api/review/ai', {
-        method: 'POST',
-        body: JSON.stringify({ date: data.date, force }),
-      });
-      setData((prev: any) => ({ ...prev, ai_report: rep }));
-      message.success('AI 盘后对客复盘已生成');
+      await apiStreamPost(
+        '/api/review/ai/stream',
+        { date: data.date, force: true },
+        {
+          onMeta: (mdl) => {
+            setData((prev: any) => ({
+              ...prev,
+              ai_report: { ...(prev?.ai_report || {}), model: mdl },
+            }));
+          },
+          onDelta: (_chunk, accumulated) => {
+            setData((prev: any) => ({
+              ...prev,
+              ai_report: { ...(prev?.ai_report || {}), content: accumulated },
+            }));
+          },
+          onDone: (meta) => {
+            setData((prev: any) => ({
+              ...prev,
+              ai_report: {
+                ...(prev?.ai_report || {}),
+                model: meta.model || prev?.ai_report?.model,
+                updated_at: meta.updated_at || new Date().toTimeString().slice(0, 8),
+              },
+            }));
+          },
+        },
+      );
+      message.success('AI 盘后对客复盘已流式生成并归档');
       loadHistory();
     } catch (e: any) {
       message.warning(e.message || 'AI 报告生成失败');
@@ -120,65 +228,123 @@ export const ReviewPage: React.FC = () => {
     }
   };
 
-  const copyText = async (txt: string, label: string) => {
-    if (!txt) return;
+  const persistCardConfig = async (nextTitle: string, nextAuthor: string, showToast = false) => {
+    setSavingCardCfg(true);
     try {
-      await navigator.clipboard.writeText(txt);
-      message.success(`已复制「${label}」`);
-    } catch {
-      message.warning('复制受限，请手动选中复制');
+      const res = await apiFetch('/api/review/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          card_title: nextTitle.trim() || '盘后大盘复盘',
+          author_tag: nextAuthor.trim() || '@dakang',
+        }),
+      });
+      if (res?.config) {
+        setCardTitle(res.config.card_title);
+        setAuthorTag(res.config.author_tag);
+        setWechatDraft((prev) => prev.replace(/^【[^｜]+｜/, `【${res.config.card_title}｜`));
+      }
+      if (showToast) {
+        message.success(`已保存复盘卡片抬头与署名（${res?.config?.card_title} · ${res?.config?.author_tag}）`);
+      }
+    } catch (e: any) {
+      if (showToast) message.error(e.message || '保存卡片配置失败');
+    } finally {
+      setSavingCardCfg(false);
     }
   };
 
+  const handleChangeCardTitle = (nextTitle: string) => {
+    setCardTitle(nextTitle);
+    setWechatDraft((prev) => prev.replace(/^【[^｜]+｜/, `【${nextTitle}｜`));
+    persistCardConfig(nextTitle, authorTag, false);
+  };
+
+  const handleChangeReviewVerdict = (field: 'stage_verdict' | 'key_variables' | 'watch_signals', val: string) => {
+    const cc = data?.client_card || {};
+    const nextVerdict = field === 'stage_verdict' ? val : (cc.stage_verdict || '');
+    const nextVars = field === 'key_variables' ? val : (cc.key_variables || '');
+    const nextSigs = field === 'watch_signals' ? parseSignals(val) : (cc.watch_signals || []);
+    applyReviewVerdictLocal(nextVerdict, nextVars, nextSigs);
+    if (scenarioSaveTimerRef.current) window.clearTimeout(scenarioSaveTimerRef.current);
+    scenarioSaveTimerRef.current = window.setTimeout(() => {
+      apiFetch('/api/review/scenarios', {
+        method: 'PUT',
+        body: JSON.stringify({
+          date: data?.date,
+          stage_verdict: nextVerdict,
+          key_variables: nextVars,
+          watch_signals: nextSigs,
+        }),
+      }).catch(() => {});
+    }, 850);
+  };
+
+  const handleGenerateReviewScenariosAi = async () => {
+    if (!data?.date) return;
+    setPolishingScenarios(true);
+    try {
+      const cc = data?.client_card || {};
+      const res = await apiFetch('/api/review/scenarios/ai', {
+        method: 'POST',
+        body: JSON.stringify({
+          date: data.date,
+          custom_focus: scenarioFocus,
+          stage_verdict: cc.stage_verdict || '',
+          key_variables: cc.key_variables || '',
+          watch_signals: cc.watch_signals || [],
+        }),
+      });
+      applyReviewVerdictLocal(
+        res.stage_verdict || '',
+        res.key_variables || '',
+        res.watch_signals || [],
+      );
+      message.success(`已由 ${res.model || 'AI'} 生成阶段定调与次日观察信号并归档`);
+    } catch (e: any) {
+      message.warning(e.message || 'AI 生成盘后定调失败');
+    } finally {
+      setPolishingScenarios(false);
+    }
+  };
+
+  const handleRefreshCatalysts = async () => {
+    if (!data?.date) return;
+    setRefreshingCatalysts(true);
+    try {
+      const res = await apiFetch('/api/review/catalysts/refresh', {
+        method: 'POST',
+        body: JSON.stringify({ date: data.date }),
+      });
+      setData((prev: any) => ({
+        ...prev,
+        news_catalysts: res.news_catalysts || [],
+        catalyst_note: res.catalyst_note || '',
+        ai_pending: false,
+      }));
+      message.success(
+        `盘面催化已重新归因（${res.model || 'AI'}，识别 ${(res.news_catalysts || []).length} 条核心驱动）`,
+      );
+      loadReview(data.date, false, true, 2);
+    } catch (e: any) {
+      message.warning(e.message || '重新归因盘面催化失败');
+    } finally {
+      setRefreshingCatalysts(false);
+    }
+  };
+
+  const copyText = async (txt: string, label: string) => {
+    await copyTextWithComplianceCheck(txt, label);
+  };
+
   const handleExportPng = async (copyToClipboard = false) => {
-    const el = document.getElementById('clean-review-card');
-    if (!el) return;
     setExportingImg(true);
     try {
-      const rect = el.getBoundingClientRect();
-      const w = Math.ceil(rect.width);
-      const h = Math.ceil(rect.height);
-      const scale = 2;
-      const clone = el.cloneNode(true) as HTMLElement;
-      clone.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
-      const serialized = new XMLSerializer().serializeToString(clone);
-      const svgStr = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><foreignObject width="100%" height="100%">${serialized}</foreignObject></svg>`;
-      const dataUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgStr);
-
-      const img = new Image();
-      await new Promise<void>((resolve, reject) => {
-        img.onload = () => resolve();
-        img.onerror = (err) => reject(err);
-        img.src = dataUrl;
+      await exportCardElementToPng({
+        elementId: 'clean-review-card',
+        filename: `${cardTitle}_${data?.date || '盘后'}.png`,
+        copyToClipboard,
+        cardLabel: `《${cardTitle}》长图`,
       });
-
-      const canvas = document.createElement('canvas');
-      canvas.width = w * scale;
-      canvas.height = h * scale;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Canvas 初始化失败');
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.scale(scale, scale);
-      ctx.drawImage(img, 0, 0);
-
-      const blob: Blob | null = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
-      if (!blob) throw new Error('生成图片失败');
-
-      if (copyToClipboard && navigator.clipboard && (window as any).ClipboardItem) {
-        await navigator.clipboard.write([new (window as any).ClipboardItem({ 'image/png': blob })]);
-        message.success('高清长图已复制到剪贴板，微信按 Command+V 即可发送！');
-      } else {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${cardTitle}_${data?.date || '盘后'}.png`;
-        a.click();
-        URL.revokeObjectURL(url);
-        message.success(`已下载高清长图：${cardTitle}_${data?.date || ''}.png`);
-      }
-    } catch {
-      message.warning('导出长图受限，可尝试复制文字版');
     } finally {
       setExportingImg(false);
     }
@@ -254,6 +420,7 @@ export const ReviewPage: React.FC = () => {
               <Tag color={data.market_status?.is_market_open ? 'processing' : 'default'}>
                 {data.market_status?.status_label || '收盘快照'}
               </Tag>
+              <WatchdogTag watchdog={data.watchdog} />
               <Text type="secondary" style={{ fontSize: 12.5 }}>
                 基准日：{data.date}（更新 {data.generated_at?.slice(11, 16) || '--'}）
               </Text>
@@ -292,6 +459,8 @@ export const ReviewPage: React.FC = () => {
         </Row>
       </Card>
 
+      <WatchdogBanner watchdog={data.watchdog} />
+
       {/* 二级导航 */}
       <Tabs
         activeKey={activeTab}
@@ -316,7 +485,7 @@ export const ReviewPage: React.FC = () => {
                     <Card size="small" title="② 市场情绪与涨跌停梯队">
                       <Row align="middle" gutter={8}>
                         <Col span={10}>
-                          <ReactECharts option={gaugeOption} style={{ height: 155 }} />
+                          <ReactEChart option={gaugeOption} style={{ height: 155 }} />
                         </Col>
                         <Col span={14}>
                           <Tag color="volcano" style={{ marginBottom: 6, whiteSpace: 'normal' }}>
@@ -387,7 +556,8 @@ export const ReviewPage: React.FC = () => {
                 <Col xs={24} lg={14}>
                   <Card bodyStyle={{ padding: '10px 18px 18px' }}>
                     <Tabs
-                      defaultActiveKey="card"
+                      activeKey={rightSubTab}
+                      onChange={setRightSubTab}
                       items={[
                         {
                           key: 'card',
@@ -400,12 +570,21 @@ export const ReviewPage: React.FC = () => {
                             <ReviewClientCard
                               data={data}
                               cardTitle={cardTitle}
-                              setCardTitle={setCardTitle}
+                              setCardTitle={handleChangeCardTitle}
                               authorTag={authorTag}
                               setAuthorTag={setAuthorTag}
+                              savingCardCfg={savingCardCfg}
+                              onSaveAuthorTag={() => persistCardConfig(cardTitle, authorTag, true)}
                               exportingImg={exportingImg}
                               onExportPng={handleExportPng}
                               onCopyWechat={() => copyText(wechatDraft, '文字版复盘')}
+                              scenarioFocus={scenarioFocus}
+                              onChangeScenarioFocus={setScenarioFocus}
+                              polishingScenarios={polishingScenarios}
+                              onChangeVerdict={handleChangeReviewVerdict}
+                              onGenerateScenariosAi={handleGenerateReviewScenariosAi}
+                              refreshingCatalysts={refreshingCatalysts}
+                              onRefreshCatalysts={handleRefreshCatalysts}
                             />
                           ),
                         },
@@ -419,9 +598,12 @@ export const ReviewPage: React.FC = () => {
                                 showIcon
                                 message="已自动汇总大盘指数、较昨日放缩量、情绪涨跌停、主线板块与宽基 ETF 数据，可直接微调后复制"
                                 action={
-                                  <Button size="small" type="primary" icon={<CopyOutlined />} onClick={() => copyText(wechatDraft, '文字版复盘')}>
-                                    一键复制
-                                  </Button>
+                                  <Space size={6}>
+                                    <StyleSampleActions sceneType={cardTitle || '盘后大盘复盘'} currentContent={wechatDraft} />
+                                    <Button size="small" type="primary" icon={<CopyOutlined />} onClick={() => copyText(wechatDraft, '文字版复盘')}>
+                                      一键复制
+                                    </Button>
+                                  </Space>
                                 }
                               />
                               <Input.TextArea
@@ -451,6 +633,15 @@ export const ReviewPage: React.FC = () => {
                 </Col>
               </Row>
             ),
+          },
+          {
+            key: 'weekly',
+            label: (
+              <span>
+                <CalendarOutlined /> 周度复盘 & 下周日历
+              </span>
+            ),
+            children: <ReviewWeeklyPanel />,
           },
           {
             key: 'etf',

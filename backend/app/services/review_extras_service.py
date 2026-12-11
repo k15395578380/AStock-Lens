@@ -1,0 +1,331 @@
+"""每日盘后复盘扩展模块：宽基 ETF 摘要、核心消息催化、黄金三段式定调与对客汇报长卡结构化数据。"""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from .etf_flow_service import get_etf_flow_overview
+from .review_catalyst_service import extract_market_catalysts_async
+from .scenario_tracker_service import get_saved_review_scenarios, record_review_scenarios
+
+log = logging.getLogger(__name__)
+
+
+def _build_watchlist_digest() -> dict[str, Any]:
+    return {
+        "groups": [],
+        "top_gainers": [],
+        "top_losers": [],
+        "all_items": [],
+    }
+
+
+def _build_dynamic_rule_review_verdict(
+    sh_pct: float,
+    cy_pct: float,
+    tot_yi: float | None,
+    diff_pct: float | None,
+    vol_desc: str,
+    up_cnt: int,
+    down_cnt: int,
+    zt_cnt: int,
+    dt_cnt: int,
+    zb_cnt: int,
+    seal_rate: Any,
+    prev_zt_prem: float | None,
+    temp: int,
+    top_ind_name: str,
+    top_ind_str: str,
+    bot_ind_str: str,
+    etf_summary: dict[str, Any],
+) -> tuple[str, str, list[str]]:
+    """按当日真实收盘市况生成黄金三段式（收盘阶段定调 + 核心变量 + 次日关键观察信号），彻底告别绿黄红三态两头堵。"""
+    tot_stocks = max(1, up_cnt + down_cnt)
+    up_ratio = up_cnt / tot_stocks * 100.0
+    vd = float(diff_pct) if diff_pct is not None else 0.0
+    prem = float(prev_zt_prem) if prev_zt_prem is not None else 0.0
+    tot_ref = f"{tot_yi:.0f}亿" if tot_yi else "今日量能"
+    etf_diff = etf_summary.get("latest_diff_yi") if etf_summary.get("available") else None
+    etf_hint = f"，宽基ETF单日份额{etf_diff:+.2f}亿份" if etf_diff is not None else ""
+
+    # 分档 1：普跌调整日
+    if up_ratio <= 35.0 or sh_pct <= -0.8 or cy_pct <= -1.6:
+        vol_nature = "放量宣泄抛压" if vd >= 6.0 else "尚未出现恐慌盘换手出清与极致缩量平衡点"
+        stage_verdict = (
+            f"今日市场明显回调（上涨占比仅 {up_ratio:.0f}%，情绪温度降至 {temp}℃），当前{vol_nature}，"
+            "短期处于风险释放与寻底休整期，暂不具备左侧盲目抄底条件。"
+        )
+        key_variables = f"全天成交 {vol_desc}{etf_hint}，{bot_ind_str} 领跌释放获利盘压力，跌停 {dt_cnt} 家。"
+        watch_signals = [
+            f"企稳信号确认：次日观察早盘惯性分歧后能否缩量止跌，或由宽基 ETF 及 {top_ind_name} 放量带动上涨家数回到 2500 家以上。",
+            "仓位应对节奏：红利收息底仓稳健持有，高弹性成长方向耐心等待重要事件靴子落地或右侧止跌信号确认后再行布局。",
+        ]
+        return stage_verdict, key_variables, watch_signals
+
+    # 分档 2：短线高分歧 / 冲高兑现日
+    seal_num = float(seal_rate) if isinstance(seal_rate, (int, float)) else 70.0
+    if seal_num < 60.0 or prem < -0.5 or (vd >= 10.0 and up_ratio < 50.0):
+        stage_verdict = (
+            f"今日盘面放量分歧加剧（封板率 {seal_rate}%、昨涨停溢价 {prem:+.2f}%），"
+            "处于高位获利盘兑现与高低切换窗口，宜去弱留强、严控追高冲动。"
+        )
+        key_variables = f"两市成交 {vol_desc}，资金在 {top_ind_str} 与 {bot_ind_str} 之间剧烈轮动切换。"
+        watch_signals = [
+            f"主线承接检验：次日盯紧量能能否稳在 {tot_ref} 附近且 {top_ind_name} 前排核心品种实现弱转强修复，防今日炸板股批量低开补跌。",
+            "操作应对节奏：及时兑现后排跟风脉冲品种，仅聚焦有实质政策/订单催化的低位或核心前排承接。",
+        ]
+        return stage_verdict, key_variables, watch_signals
+
+    # 分档 3：放量普涨进攻日
+    if up_ratio >= 65.0 and temp >= 58:
+        stage_verdict = (
+            f"今日市场放量普涨共振（上涨占比 {up_ratio:.0f}%，情绪升温至 {temp}℃），"
+            "做多窗口确立，宜顺势拿稳主线核心底仓，但次日早盘一致高开时忌追后排。"
+        )
+        key_variables = f"两市成交 {vol_desc}，昨涨停溢价 {prem:+.2f}%，资金合力聚焦 {top_ind_str}。"
+        watch_signals = [
+            f"量能与分化检验：普涨次日必有淘汰赛，观察两市量能能否维持在 {tot_ref} 上方温和换手，以及 {top_ind_name} 梯队晋级成色。",
+            "仓位应对节奏：利用次日盘中正常分歧择优关注主线前排，警惕若出现缩量滞涨或巨量长上影时的日内兑现压力。",
+        ]
+        return stage_verdict, key_variables, watch_signals
+
+    # 分档 4：存量结构轮动日
+    stage_verdict = (
+        f"今日大盘呈存量震荡与结构轮动格局（涨跌比 {up_cnt}:{down_cnt}，情绪温度 {temp}℃），"
+        "指数缺乏单边趋势动能，整体宜采取『买分歧不追一致』的逆向结构策略。"
+    )
+    key_variables = f"两市成交 {vol_desc}{etf_hint}，{top_ind_str} 局部活跃而 {bot_ind_str} 相对承压。"
+    watch_signals = [
+        f"破局量能门槛：观察次日成交较 {tot_ref} 能否有效放量超 10%，以及今日领涨的 {top_ind_name} 能否打破一日游走出持续性。",
+        "操作应对节奏：底仓以红利及业绩确定性资产压舱，机动仓围绕产业大会/政策催化节点低吸埋伏，不追日内脉冲高点。",
+    ]
+    return stage_verdict, key_variables, watch_signals
+
+
+def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[str, Any]:
+    """组装宽基 ETF 摘要、核心消息催化与对客汇报长卡结构化数据。"""
+    date_str = str(payload.get("date") or "")
+    indices: list[dict[str, Any]] = payload.get("indices") or []
+    tot_yi = payload.get("total_turnover_yi")
+    diff_yi = payload.get("turnover_diff_yi")
+    diff_pct = payload.get("turnover_diff_pct")
+    breadth: dict[str, Any] = payload.get("breadth") or {}
+    sentiment: dict[str, Any] = payload.get("sentiment") or {}
+    ind_top: list[dict[str, Any]] = payload.get("industry_top") or []
+    ind_bottom: list[dict[str, Any]] = payload.get("industry_bottom") or []
+    ladder: list[dict[str, Any]] = payload.get("ladder") or []
+
+    etf_summary: dict[str, Any] = {"available": False}
+    try:
+        etf_res = get_etf_flow_overview(window="3m", force=False)
+        if etf_res.get("available"):
+            stats = etf_res.get("stats") or {}
+            series = etf_res.get("series") or []
+            latest_diff = None
+            if len(series) >= 2:
+                latest_diff = round(float(series[-1]["shares_yi"]) - float(series[-2]["shares_yi"]), 2)
+            etf_summary = {
+                "available": True,
+                "latest_date": stats.get("latest_date"),
+                "latest_shares_yi": stats.get("latest_shares_yi"),
+                "latest_diff_yi": latest_diff,
+                "phase_label": etf_res.get("phase_label"),
+                "recovery_ratio_pct": stats.get("recovery_ratio_pct"),
+                "summary_text": etf_res.get("summary_text"),
+            }
+    except Exception as e:
+        log.debug("盘后汇总宽基ETF摘要跳过: %s", e)
+
+    market_stats_ctx = {
+        "total_turnover_yi": tot_yi,
+        "turnover_diff_yi": diff_yi,
+        "turnover_diff_pct": diff_pct,
+        "up_count": breadth.get("up"),
+        "down_count": breadth.get("down"),
+        "limit_up": breadth.get("limit_up"),
+        "limit_down": breadth.get("limit_down"),
+        "broken": breadth.get("broken"),
+        "seal_rate_pct": breadth.get("seal_rate_pct"),
+        "prev_zt_premium_pct": breadth.get("prev_zt_premium_pct"),
+        "sentiment_temp": sentiment.get("temperature"),
+        "sentiment_stage": sentiment.get("stage"),
+        "etf_latest_diff_yi": etf_summary.get("latest_diff_yi") if etf_summary.get("available") else None,
+    }
+    catalysts, catalyst_note, ai_pending = extract_market_catalysts_async(
+        date_str=date_str,
+        indices=indices,
+        ind_top=ind_top,
+        ind_bottom=ind_bottom,
+        force=force,
+        allow_sync_ai=force,
+        market_stats=market_stats_ctx,
+    )
+
+    sh = next((x for x in indices if "上证" in str(x.get("name"))), {})
+    sz = next((x for x in indices if "深证" in str(x.get("name"))), {})
+    cy = next((x for x in indices if "创业板" in str(x.get("name"))), {})
+    kc = next((x for x in indices if "科创50" in str(x.get("name")) or "科创" in str(x.get("name"))), {})
+
+    vol_desc = "--"
+    if tot_yi is not None:
+        if diff_yi is not None and diff_pct is not None:
+            sign = "+" if diff_yi >= 0 else ""
+            act = "放量" if diff_yi >= 0 else "缩量"
+            vol_desc = f"{tot_yi:,.1f} 亿元（较昨日{act} {sign}{diff_yi:,.1f}亿 / {sign}{diff_pct:.1f}%）"
+        else:
+            vol_desc = f"{tot_yi:,.1f} 亿元"
+
+    top_ind_str = "、".join(f"{x['name']}({x.get('pct', 0):+.2f}%)" for x in ind_top[:3]) or "--"
+    bot_ind_str = "、".join(f"{x['name']}({x.get('pct', 0):+.2f}%)" for x in ind_bottom[:2]) or "--"
+    up_cnt = breadth.get("up", 0)
+    down_cnt = breadth.get("down", 0)
+    zt_cnt = breadth.get("limit_up", 0)
+    dt_cnt = breadth.get("limit_down", 0)
+    zb_cnt = breadth.get("broken", 0)
+    seal_rate = breadth.get("seal_rate_pct", "--")
+    max_board = breadth.get("max_board", 1)
+    prev_zt_prem = breadth.get("prev_zt_premium_pct")
+    prem_str = f"{prev_zt_prem:+.2f}%" if prev_zt_prem is not None else "--"
+
+    ladder_summary = [
+        {
+            "streak": x.get("streak"),
+            "label": x.get("label"),
+            "total_count": x.get("total_count"),
+            "stocks": [
+                f"{s.get('name')}({s.get('industry') or '综合'})"
+                + (f"[{s.get('board_tag')}]" if s.get("board_tag") != "10cm" else "")
+                for s in (x.get("stocks") or [])[:6]
+            ],
+        }
+        for x in ladder[:4]
+    ]
+    ladder_line = "；".join(
+        f"{x['label']}({x['total_count']}家): {'、'.join(x['stocks'][:4])}"
+        for x in ladder_summary
+        if x.get("stocks")
+    ) or "暂无连板数据"
+
+    etf_line = (
+        f"沪市8只核心宽基ETF合计份额 {etf_summary['latest_shares_yi']} 亿份（较前日 {etf_summary['latest_diff_yi']:+.2f} 亿份，{etf_summary['phase_label']}）"
+        if etf_summary.get("available") and etf_summary.get("latest_diff_yi") is not None
+        else (etf_summary.get("summary_text") or "宽基 ETF 日频份额将在上交所收盘披露后自动更新")
+    )
+
+    key_points = [
+        {
+            "tag": "大盘量能",
+            "title": f"上证 {sh.get('pct', 0):+.2f}% / 创业板 {cy.get('pct', 0):+.2f}%，两市成交 {vol_desc}" if sh.get("pct") is not None else f"两市成交 {vol_desc}",
+            "hint": f"情绪温度 {sentiment.get('temperature', '--')}℃，{sentiment.get('stage', '常规震荡')}",
+        },
+        {
+            "tag": "赚钱效应",
+            "title": f"涨 {up_cnt} / 跌 {down_cnt}，涨停 {zt_cnt} / 炸板 {zb_cnt}（封板率 {seal_rate}%），昨涨停今溢价 {prem_str}",
+            "hint": f"最高 {max_board} 板 · 领涨主线：{top_ind_str}",
+        },
+        {
+            "tag": "资金与催化",
+            "title": etf_line,
+            "hint": f"关注催化：{catalysts[0]['title'][:42]}" if catalysts else f"回调方向：{bot_ind_str}",
+        },
+    ]
+
+    rule_verdict, rule_vars, rule_sigs = _build_dynamic_rule_review_verdict(
+        sh_pct=float(sh.get("pct") or 0.0),
+        cy_pct=float(cy.get("pct") or 0.0),
+        tot_yi=tot_yi,
+        diff_pct=diff_pct,
+        vol_desc=vol_desc,
+        up_cnt=int(up_cnt or 0),
+        down_cnt=int(down_cnt or 0),
+        zt_cnt=int(zt_cnt or 0),
+        dt_cnt=int(dt_cnt or 0),
+        zb_cnt=int(zb_cnt or 0),
+        seal_rate=seal_rate,
+        prev_zt_prem=prev_zt_prem,
+        temp=int(sentiment.get("temperature") or 50),
+        top_ind_name=str(ind_top[0]["name"]) if ind_top else "核心主线",
+        top_ind_str=top_ind_str,
+        bot_ind_str=bot_ind_str,
+        etf_summary=etf_summary,
+    )
+
+    saved_sc = get_saved_review_scenarios(date_str) or {}
+    saved_mode = str(saved_sc.get("source_mode") or "")
+    if saved_mode in ("custom", "ai") and (saved_sc.get("stage_verdict") or saved_sc.get("watch_signals")):
+        stage_verdict = str(saved_sc.get("stage_verdict") or rule_verdict).strip()
+        key_variables = str(saved_sc.get("key_variables") or rule_vars).strip()
+        watch_signals = [str(x).strip() for x in (saved_sc.get("watch_signals") or []) if str(x).strip()][:3] or rule_sigs
+    else:
+        stage_verdict, key_variables, watch_signals = rule_verdict, rule_vars, rule_sigs
+        record_review_scenarios(
+            trade_date=date_str,
+            total_turnover_yi=tot_yi,
+            sh_pct=sh.get("pct"),
+            stage_verdict=stage_verdict,
+            key_variables=key_variables,
+            watch_signals=watch_signals,
+            source_mode="rule",
+        )
+
+    wechat_lines = [
+        f"【盘后大盘复盘｜{date_str}】",
+        f"1. 指数与量能：上证 {sh.get('pct', 0):+.2f}%（{sh.get('price', '--')}），深成 {sz.get('pct', 0):+.2f}%，创业板 {cy.get('pct', 0):+.2f}%，科创50 {kc.get('pct', 0):+.2f}%；两市成交 {vol_desc}。",
+        f"2. 情绪与赚钱效应：涨 {up_cnt} / 跌 {down_cnt}，涨停 {zt_cnt} / 跌停 {dt_cnt} / 炸板 {zb_cnt}（封板率 {seal_rate}%），昨涨停今溢价 {prem_str}，情绪温度 {sentiment.get('temperature', '--')}℃。",
+        f"3. 涨停连板阶梯：{ladder_line}。",
+        f"4. 领涨主线：{top_ind_str}；回调方向：{bot_ind_str}。",
+        f"5. 宽基ETF资金：{etf_line}。",
+    ]
+    next_idx = 6
+    if catalysts:
+        wechat_lines.append(f"{next_idx}. 市场消息催化：" + "；".join(f"[{c['source']}] {c['title']}" for c in catalysts[:3]))
+        next_idx += 1
+    wechat_lines.append(f"{next_idx}. 当前盘面定调：{stage_verdict}")
+    wechat_lines.append(f"{next_idx + 1}. 核心变量：{key_variables}")
+    wechat_lines.append(
+        f"{next_idx + 2}. 次日关键观察与应对路标：\n"
+        + "\n".join(f"   • {s}" for s in watch_signals)
+    )
+    wechat_lines.append("（以上基于公开市场数据整理，仅供交流参考，不构成投资建议。）")
+
+    from .compliance_guard import build_review_card_hero
+
+    card_hero = build_review_card_hero(
+        indices=[sh] if sh else [],
+        total_turnover_yi=tot_yi,
+        turnover_diff_yi=diff_yi,
+        up_count=int(up_cnt or 0),
+        down_count=int(down_cnt or 0),
+        limit_up_count=int(zt_cnt or 0),
+    )
+
+    return {
+        "etf_flow_summary": etf_summary,
+        "news_catalysts": catalysts,
+        "catalyst_note": catalyst_note,
+        "ai_pending": ai_pending,
+        "card_hero": card_hero,
+        "client_card": {
+            "subtitle": "大盘复盘 · 赚钱效应 · 阶段定调与次日关键观察",
+            "card_hero": card_hero,
+            "key_points": key_points,
+            "ladder_summary": ladder_summary,
+            "money_effect": {
+                "up": up_cnt,
+                "down": down_cnt,
+                "limit_up": zt_cnt,
+                "limit_down": dt_cnt,
+                "broken": zb_cnt,
+                "seal_rate_pct": seal_rate,
+                "max_board": max_board,
+                "prev_zt_premium_pct": prev_zt_prem,
+                "temperature": sentiment.get("temperature"),
+                "stage": sentiment.get("stage"),
+            },
+            "stage_verdict": stage_verdict,
+            "key_variables": key_variables,
+            "watch_signals": watch_signals,
+            "wechat_text": "\n".join(wechat_lines),
+            "compliance_footer": "风险提示：以上内容基于公开市场数据与客观资讯整理，仅作日常市场交流参考，不构成任何具体证券的投资建议或收益承诺。",
+        },
+    }

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Card, Col, Row, Space, Typography } from 'antd';
 import { GlobalOutlined } from '@ant-design/icons';
-import ReactECharts from 'echarts-for-react';
+import ReactEChart from '../../components/ReactEChart';
 import { A_DOWN_COLOR, A_UP_COLOR, fmtPct, pctColor } from '../../api';
 import { MiniIntradaySvg } from './MorningShared';
 
@@ -115,7 +115,7 @@ export const MorningOverseasPanel: React.FC<MorningOverseasPanelProps> = ({
                   收 {activeIntra.last} ({fmtPct(activeIntra.pct)})
                 </span>
               </div>
-              <ReactECharts option={intraDetailOption} notMerge={true} style={{ height: 185 }} />
+              <ReactEChart option={intraDetailOption} notMerge={true} style={{ height: 185 }} />
             </div>
           )}
         </Space>

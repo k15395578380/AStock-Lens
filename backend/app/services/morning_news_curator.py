@@ -23,6 +23,7 @@ from . import cache, llm
 from .market_calendar import is_trade_date, latest_trade_date
 from .news_service import poll_telegraph_news
 from .news_sources_adapter import fetch_extra_curated_sources
+from .utils import extract_json_safely
 
 log = logging.getLogger(__name__)
 
@@ -48,9 +49,16 @@ GROWTH_INDICATOR_KWS = (
 INFLATION_INDICATOR_KWS = (
     "CPI", "PPI", "PCE", "核心PCE", "核心CPI", "通胀", "物价指数",
 )
+INDUSTRY_EVENT_KWS = (
+    "华为", "昇腾", "鸿蒙", "英伟达", "NVIDIA", "特斯拉", "FSD", "苹果", "OpenAI", "微软", "谷歌", "Meta",
+    "光刻", "ASML", "半导体", "芯片", "算力", "液冷", "光模块", "服务器", "大模型", "人形机器人", "机器人",
+    "光伏", "硅料", "储能", "固态电池", "锂电", "新能源车", "智驾", "自动驾驶",
+    "航展", "商业航天", "低空经济", "军工", "创新药", "黄金储备", "央行购金", "融资余额", "融资保证金",
+    "发布会", "大会", "开幕", "峰会", "法案", "制裁", "断供", "涨价", "减产", "限产", "停产", "招标", "23小时",
+)
 
 ALL_CORE_EXEMPT_KWS = (
-    DOMESTIC_POLICY_KWS + FED_OVERSEAS_KWS + GROWTH_INDICATOR_KWS + INFLATION_INDICATOR_KWS
+    DOMESTIC_POLICY_KWS + FED_OVERSEAS_KWS + GROWTH_INDICATOR_KWS + INFLATION_INDICATOR_KWS + INDUSTRY_EVENT_KWS
 )
 
 FORBIDDEN_CLIENT_NEWS_PATTERNS = (
@@ -159,17 +167,20 @@ def _in_time_window(pub_time: str, window: tuple[str, str]) -> bool:
 
 
 def _classify_focus_category(text: str, hint: str = "") -> str:
-    if any(k.lower() in text.lower() for k in INFLATION_INDICATOR_KWS):
-        return "通胀指标"
-    if any(k.lower() in text.lower() for k in GROWTH_INDICATOR_KWS):
-        return "增长指标"
+    low = text.lower()
+    if any(k.lower() in low for k in INFLATION_INDICATOR_KWS):
+        return "宏观与政策"
+    if any(k.lower() in low for k in GROWTH_INDICATOR_KWS):
+        return "宏观与政策"
+    if any(k.lower() in low for k in INDUSTRY_EVENT_KWS):
+        return "产业催化与前瞻"
     if any(k in text for k in FED_OVERSEAS_KWS):
-        return "美联储/海外"
+        return "海外与大类资产"
     if any(k in text for k in DOMESTIC_POLICY_KWS) or hint == "国内政策":
-        return "国内政策"
+        return "宏观与政策"
     if hint == "宏观指标":
-        return "增长指标"
-    return "核心产业"
+        return "宏观与政策"
+    return "产业催化与前瞻"
 
 
 def _is_hard_noise(title: str, body: str) -> bool:
@@ -241,29 +252,55 @@ def _build_clean_title_and_detail(raw_title: str, raw_body: str) -> tuple[str, s
 
 
 def _score_candidate(title: str, body: str, level: str, focus_cat: str, source_name: str, in_primary: bool) -> int:
-    score = 90 if level == "P1" else 55 if level == "P2" else 20
+    score = 85 if level == "P1" else 55 if level == "P2" else 25
     if in_primary:
         score += 45
 
-    # 四维核心题材强提权
-    if focus_cat == "国内政策":
-        score += 110
-    elif focus_cat in ("通胀指标", "增长指标"):
-        score += 105
-    elif focus_cat == "美联储/海外":
-        score += 95
-
-    if "官方" in source_name:
-        score += 35
-
     txt = f"{title} {body}"
+    low = txt.lower()
+    # 四维均衡提权，不再让宏观单方面碾压重磅产业催化与前瞻事件
+    if focus_cat == "宏观与政策":
+        score += 95
+    elif focus_cat == "海外与大类资产":
+        score += 95
+    elif focus_cat == "产业催化与前瞻":
+        score += 90
+
+    # 有具体前瞻时间节点/大会/数据预期差的额外加分
+    if any(k in txt for k in ("发布会", "大会", "开幕", "表决", "法案", "落地", "前瞻", "预期", "环比", "同比")):
+        score += 20
+
+    # 官方源仅在包含实质财经/政策/产业关键词时加分，避免非财经常规播报霸榜
+    if "官方" in source_name:
+        if any(k.lower() in low for k in ALL_CORE_EXEMPT_KWS):
+            score += 20
+        else:
+            score -= 40
+
     if any(re.search(pat, txt) for pat in REHASHED_OPINION_PATTERNS):
         score -= 55
     if re.search(r"\b(?:60|00|30|68)\d{4}\b", txt):
-        score -= 30
+        score -= 25
     if len(body) >= 80:
         score += 10
     return score
+
+
+def _is_similar_event(norm_a: str, seen_tokens: list[set[str]]) -> bool:
+    """基于中文 2-gram 集合做轻量语义去重，避免同一事件被财联社/东财/同花顺/央视重复刷屏。"""
+    clean = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", norm_a)
+    if len(clean) < 8:
+        return False
+    toks = {clean[i : i + 2] for i in range(len(clean) - 1)}
+    if not toks:
+        return False
+    for prev in seen_tokens:
+        inter = len(toks & prev)
+        union = len(toks | prev)
+        if union > 0 and (inter / union) >= 0.45:
+            return True
+    seen_tokens.append(toks)
+    return False
 
 
 def _collect_candidates(max_pool: int = 50) -> list[dict[str, Any]]:
@@ -306,6 +343,7 @@ def _collect_candidates(max_pool: int = 50) -> list[dict[str, Any]]:
         })
 
     seen: set[str] = set()
+    seen_tokens: list[set[str]] = []
     primary_scored: list[tuple[int, int, dict[str, Any]]] = []
     fallback_scored: list[tuple[int, int, dict[str, Any]]] = []
 
@@ -315,6 +353,8 @@ def _collect_candidates(max_pool: int = 50) -> list[dict[str, Any]]:
         norm = _clean_prefix(raw_t or raw_b)
         key = re.sub(r"\W+", "", norm)[:16]
         if not key or key in seen:
+            continue
+        if _is_similar_event(norm[:80], seen_tokens):
             continue
         seen.add(key)
 
@@ -355,7 +395,31 @@ def _collect_candidates(max_pool: int = 50) -> list[dict[str, Any]]:
     primary_scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     fallback_scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     combined = primary_scored if len(primary_scored) >= 6 else (primary_scored + fallback_scored)
-    return [x[2] for x in combined[:max_pool]]
+
+    # 分桶均衡召回：避免单一维度（如宏观/官方）把送给 AI 的名额全部占满
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "产业催化与前瞻": [],
+        "宏观与政策": [],
+        "海外与大类资产": [],
+    }
+    for _, _, node in combined:
+        cat = node.get("focus_category") or "产业催化与前瞻"
+        buckets.setdefault(cat, []).append(node)
+
+    balanced: list[dict[str, Any]] = []
+    picked_ids: set[int] = set()
+    for quota_cat, quota_n in (("产业催化与前瞻", 16), ("宏观与政策", 14), ("海外与大类资产", 12)):
+        for n in buckets.get(quota_cat, [])[:quota_n]:
+            if n["id"] not in picked_ids:
+                balanced.append(n)
+                picked_ids.add(n["id"])
+    for _, _, node in combined:
+        if len(balanced) >= max_pool:
+            break
+        if node["id"] not in picked_ids:
+            balanced.append(node)
+            picked_ids.add(node["id"])
+    return balanced[:max_pool]
 
 
 def _ai_curate_single_pass(candidates: list[dict[str, Any]], limit: int) -> list[dict[str, Any]] | None:
@@ -376,35 +440,31 @@ def _ai_curate_single_pass(candidates: list[dict[str, Any]], limit: int) -> list
     ]
 
     sys_prompt = (
-        "你是资深宏观与 A 股盘前资讯主编，负责筛选「昨夜今晨真正影响今日开盘的核心资讯」。\n"
+        "你是资深买方宏观与产业盘前主编，负责筛选「真正影响今日 A 股开盘与板块定价的核心资讯」。\n"
         "【硬性筛选标准（宁缺毋滥，严禁凑数）】\n"
-        "1. **优先保留四大硬核维度**：① 国内重要政策（部委/央行/证监会/财政等）；② 美联储重要数据与货币政策；③ 增长指标（GDP/PMI/社融/非农等）；④ 通胀指标（CPI/PPI/PCE等）；以及影响全市场的核心产业突破；\n"
-        "2. **坚决剔除噪音**：剔除单个小公司琐事、机构口水研报解读、无实质内容的行情播报；\n"
-        "3. **排序规则**：国内政策 > 美联储与通胀/增长指标 > 核心产业催化；\n"
-        f"4. 从候选中选出最优质的 {min(limit, len(pack))} 条（不足则少选，不要硬凑），严格输出 JSON 数组：\n"
+        "1. **四维均衡保留**：① 产业催化与前瞻（重要科技/行业大会、新品发布、供需涨价/限产信号、头部科技巨头动态）；② 宏观与政策（国内重要部委政策、重要会议前瞻、增长/通胀数据预期差）；③ 海外与大类资产（美联储/美债/汇率/大宗异动、海外法案与交易机制变化）；\n"
+        "2. **坚决剔除噪音**：剔除单个小公司琐事、无实质增量的常规播报、机构口水研报；\n"
+        "3. **同事件去重**：若多条候选讲同一件事，只保留信息最全的一条；\n"
+        f"4. 从候选中选出最优质的 {min(limit, len(pack))} 条（不足则少选），严格输出 JSON 数组：\n"
         "   - `id`: 原整数 id\n"
-        "   - `focus_category`: `国内政策` / `美联储/海外` / `增长指标` / `通胀指标` / `核心产业`\n"
-        "   - `title`: 清晰客观的中文标题（14~38字，保留核心数据）\n"
+        "   - `focus_category`: `产业催化与前瞻` / `宏观与政策` / `海外与大类资产`\n"
+        "   - `title`: 清晰客观的中文标题（14~38字，保留核心主体与关键数据）\n"
         "   - `detail`: 1~2 句客观事实摘要（严禁编造原 body 以外的数字）\n"
-        "   - `sector`: 对 A 股的具体影响方向（如：宏观流动性 / 顺周期 / 科技成长 / 红利防御）\n"
+        "   - `watchpoint`: 1 句客观克制的「盘前观察点」（18~45字，点明今日盘面该看什么兑现信号或防什么误区，如『看订单/招标是否兑现，勿提前押注』；严禁推荐个股或喊单）\n"
+        "   - `sector`: 对 A 股的具体映射方向（如：AI算力与液冷 / 半导体自主可控 / 高股息红利 / 顺周期与内需）\n"
         "   - `sentiment`: `利好` / `中性` / `利空`"
     )
 
     try:
-        raw_text, _ = llm.chat(
+        parsed, _ = llm.chat_json(
             messages=[
                 {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": f"候选清单：\n```json\n{json.dumps(pack, ensure_ascii=False, indent=2)}\n```"},
+                {"role": "user", "content": f"候选清单：\n```json\n{json.dumps(pack, ensure_ascii=False, separators=(',', ':'))}\n```"},
             ],
             scene="morning_news_editor",
             temperature=0.1,
+            expected_type=list,
         )
-        cleaned = raw_text.strip()
-        if "```" in cleaned:
-            cleaned = cleaned.split("```json")[-1].split("```")[0].strip() if "```json" in cleaned else cleaned.split("```")[1].strip()
-        parsed = json.loads(cleaned)
-        if not isinstance(parsed, list):
-            return None
     except Exception as e:
         log.warning("盘前资讯 AI 精选降级至白盒规则排序: %s", e)
         return None
@@ -425,6 +485,7 @@ def _ai_curate_single_pass(candidates: list[dict[str, Any]], limit: int) -> list
             "focus_category": str(p.get("focus_category") or orig["focus_category"]).strip(),
             "headline": str(p.get("title") or orig["headline"]).strip(),
             "detail": str(p.get("detail") or orig["detail"]).strip(),
+            "watchpoint": str(p.get("watchpoint") or "").strip(),
             "sector": str(p.get("sector") or orig["sector"]).strip(),
             "sentiment": p.get("sentiment") or orig["sentiment"],
             "pub_time": orig["pub_time"],
@@ -473,7 +534,7 @@ def get_curated_morning_news_with_status(
     bucket_30m = f"{now.strftime('%Y%m%d_%H')}{'00' if now.minute < 30 else '30'}"
     primary_win, _ = _compute_overnight_windows(now)
     win_tag = primary_win[0][:13].replace(" ", "_")
-    cache_key = f"morning:curated_news:v7:{win_tag}:{bucket_30m}:{limit}"
+    cache_key = f"morning:curated_news:v8:{win_tag}:{bucket_30m}:{limit}"
 
     if not force:
         cached_items = cache.get(cache_key)
@@ -529,18 +590,15 @@ def _batch_calibrate_sentiments(items: list[dict[str, Any]]) -> None:
         "严格输出 JSON 数组：[{\"id\": 原整数id, \"sentiment\": \"利好\"|\"中性\"|\"利空\"}]，不要输出其他文字。"
     )
     try:
-        raw_txt, _ = llm.chat(
+        parsed, _ = llm.chat_json(
             messages=[
                 {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": json.dumps(pack, ensure_ascii=False)},
+                {"role": "user", "content": json.dumps(pack, ensure_ascii=False, separators=(',', ':'))},
             ],
             scene="morning_sentiment_calibrate",
             temperature=0.05,
+            expected_type=list,
         )
-        cleaned = raw_txt.strip()
-        if "```" in cleaned:
-            cleaned = cleaned.split("```json")[-1].split("```")[0].strip() if "```json" in cleaned else cleaned.split("```")[1].strip()
-        parsed = json.loads(cleaned)
         if isinstance(parsed, list):
             s_map = {int(x["id"]): str(x["sentiment"]).strip() for x in parsed if isinstance(x, dict) and x.get("id") is not None}
             for it in items:

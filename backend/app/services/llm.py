@@ -1,21 +1,85 @@
-"""统一多模型 AI 网关：
-- 默认 DeepSeek（deepseek-chat），支持一键切换 Claude / OpenAI / Gemini / 自定义中转。
-- 原生兼容 OpenAI (/chat/completions) 与 Anthropic Claude (/v1/messages) 双协议。
-- API Key 返回前端时自动脱敏（sk-****abcd），保存时若未修改脱敏串自动保留原密钥。
-- 内置人民币月度预算硬顶保护（默认 150 元/月）与逐笔 Token 计费审计。
+"""统一多模型 AI 网关（P0 极速抗震版）：
+- 默认 DeepSeek（deepseek-flash），支持一键切换 Claude / OpenAI / Gemini / 自定义中转。
+- 通道级网络代理分流（proxy_mode: direct / auto / system / custom_proxy）：
+  * DeepSeek 默认强制直连（trust_env=False），彻底根除系统代理隧道导致的 503 与 [Errno 54]；
+  * 自定义中转默认 auto（优先直连，若建连超时/拒绝自动尝试系统代理，兼顾国内外中转）；
+  * 遇半闭僵尸连接（RemoteProtocolError / Errno 54）自动切换一次性短命套接字干净重试。
+- 通道级熔断器（Circuit Breaker）：连续失败 2 次自动进入 60 秒冷却，冷却期内 0ms 瞬切备用通道。
+- 自定义网关底层默认 SSE 流式拼装（prefer_stream=True），识别 :free / monk-batch 降级自动兜底。
+- 费用审计改用 SQL GROUP BY 原生聚合，毫秒级返回月度四模块统计。
 """
 from __future__ import annotations
 
+import json
 import logging
+import re
+import threading
+import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable, Iterator
 
 import httpx
 from sqlalchemy import desc, func, select
 
 from ..db import AIUsage, SessionLocal, get_setting, set_setting
+from .http_pool import create_ephemeral_http_client, get_http_client
+from .utils import extract_json_safely
 
 log = logging.getLogger(__name__)
+
+# 通道级轻量熔断器（线程安全）：连续 2 次瞬断/繁忙即熔断 60 秒，冷却期内 0ms 瞬切备用通道
+CIRCUIT_FAILURE_THRESHOLD = 2
+CIRCUIT_COOLDOWN_SEC = 60.0
+_CIRCUIT_LOCK = threading.Lock()
+_CIRCUIT_STATE: dict[str, dict[str, Any]] = {}
+
+
+def _circuit_remaining_sec(prov_key: str) -> float:
+    with _CIRCUIT_LOCK:
+        st = _CIRCUIT_STATE.get(prov_key)
+        if not st:
+            return 0.0
+        rem = float(st.get("open_until", 0.0)) - time.monotonic()
+        return rem if rem > 0.0 else 0.0
+
+
+def _record_circuit_success(prov_key: str) -> None:
+    with _CIRCUIT_LOCK:
+        if prov_key in _CIRCUIT_STATE:
+            _CIRCUIT_STATE.pop(prov_key, None)
+
+
+def _record_circuit_failure(prov_key: str, reason: str) -> None:
+    now = time.monotonic()
+    with _CIRCUIT_LOCK:
+        st = _CIRCUIT_STATE.setdefault(prov_key, {"fails": 0, "open_until": 0.0, "reason": ""})
+        st["fails"] = int(st.get("fails", 0)) + 1
+        st["reason"] = reason[:120]
+        if st["fails"] >= CIRCUIT_FAILURE_THRESHOLD:
+            st["open_until"] = now + CIRCUIT_COOLDOWN_SEC
+            log.warning(
+                "通道 %s 连续失败 %d 次，已触发熔断冷却 %.0fs（冷却期内将 0ms 直切备用通道）: %s",
+                prov_key,
+                st["fails"],
+                CIRCUIT_COOLDOWN_SEC,
+                st["reason"],
+            )
+
+
+def get_circuit_breakers_snapshot() -> dict[str, dict[str, Any]]:
+    now = time.monotonic()
+    out: dict[str, dict[str, Any]] = {}
+    with _CIRCUIT_LOCK:
+        for k, st in _CIRCUIT_STATE.items():
+            rem = float(st.get("open_until", 0.0)) - now
+            if rem > 0:
+                out[k] = {
+                    "remaining_sec": round(rem, 1),
+                    "fails": int(st.get("fails", 0)),
+                    "reason": str(st.get("reason") or ""),
+                }
+    return out
+
 
 # 参考单价：人民币 元 / 百万 Tokens（用户可在网页自由修改）
 DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
@@ -26,6 +90,8 @@ DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
         "api_key": "",
         "price_in": 2.1,
         "price_out": 8.5,
+        "prefer_stream": False,
+        "proxy_mode": "direct",
     },
     "claude": {
         "label": "Anthropic Claude",
@@ -34,6 +100,8 @@ DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
         "api_key": "",
         "price_in": 21.6,
         "price_out": 108.0,
+        "prefer_stream": False,
+        "proxy_mode": "system",
     },
     "openai": {
         "label": "OpenAI GPT",
@@ -42,6 +110,8 @@ DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
         "api_key": "",
         "price_in": 1.1,
         "price_out": 4.4,
+        "prefer_stream": False,
+        "proxy_mode": "system",
     },
     "gemini": {
         "label": "Google Gemini",
@@ -50,6 +120,8 @@ DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
         "api_key": "",
         "price_in": 2.2,
         "price_out": 18.0,
+        "prefer_stream": False,
+        "proxy_mode": "system",
     },
     "custom": {
         "label": "自定义（OpenAI 兼容网关）",
@@ -58,8 +130,12 @@ DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
         "api_key": "",
         "price_in": 2.1,
         "price_out": 8.5,
+        "prefer_stream": True,
+        "proxy_mode": "auto",
     },
 }
+
+VALID_PROXY_MODES = {"direct", "auto", "system", "custom_proxy"}
 
 DEEPSEEK_MODEL_ALIASES: dict[str, str] = {
     "deepseek": "deepseek-flash",
@@ -69,17 +145,105 @@ DEEPSEEK_MODEL_ALIASES: dict[str, str] = {
     "deepseek-r1": "deepseek-v4-pro",
 }
 
-SCENES = {
-    "market_review": "每日盘后复盘报告",
-    "stock_analysis": "个股五维综合简报",
-    "policy_digest": "行业政策新闻摘要",
-    "macro_analysis": "宏观流动性与风格配置",
-    "research_qa": "投研AI自由问答",
+# 与左侧四大工作台导航一一对应的专用模型路由组
+SCENES: dict[str, str] = {
+    "morning_brief": "盘前速递",
+    "intraday_cockpit": "盘中看盘",
+    "market_review": "盘后复盘与催化",
+    "sector_lens": "行业与主题透视",
 }
+
+# 所有业务子场景 -> 四大模块路由组映射（确保设置模块专用模型后，该模块下全部子场景统一生效）
+SCENE_TO_GROUP: dict[str, str] = {
+    # 1. 盘前速递
+    "morning_brief": "morning_brief",
+    "morning_client_brief": "morning_brief",
+    "morning_news_editor": "morning_brief",
+    "morning_sentiment_calibrate": "morning_brief",
+    "morning_news_search_polish": "morning_brief",
+    # 2. 盘中看盘
+    "intraday_cockpit": "intraday_cockpit",
+    "intraday_instant_brief": "intraday_cockpit",
+    "intraday_catalyst_editor": "intraday_cockpit",
+    "intraday_catalyst_risk_officer": "intraday_cockpit",
+    "intraday_catalyst_final_approver": "intraday_cockpit",
+    # 3. 盘后复盘与催化
+    "market_review": "market_review",
+    "review_catalyst": "market_review",
+    "policy_digest": "market_review",
+    # 4. 行业与主题透视
+    "sector_lens": "sector_lens",
+    "sector_lens_insight": "sector_lens",
+}
+
+# AI 费用审计明细展示名
+SCENE_DISPLAY_NAMES: dict[str, str] = {
+    **SCENES,
+    "morning_client_brief": "盘前速递 · 对客话术",
+    "morning_news_editor": "盘前速递 · 资讯精选",
+    "morning_sentiment_calibrate": "盘前速递 · 情绪校准",
+    "morning_news_search_polish": "盘前速递 · 联网搜新闻",
+    "intraday_instant_brief": "盘中看盘 · 实时简评",
+    "intraday_catalyst_editor": "盘中看盘 · 催化精选",
+    "review_catalyst": "盘后复盘 · 盘面催化归因",
+    "policy_digest": "盘后复盘 · 政策资讯摘要",
+    "sector_lens_insight": "行业与主题透视 · 对比提炼",
+    "connectivity_test": "连通性测试",
+}
+
+RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504, 529}
+RETRYABLE_BODY_KEYWORDS = (
+    "upstream_busy",
+    "rate_limit",
+    "rate limit",
+    "too many requests",
+    "overloaded",
+    "temporarily unavailable",
+    "please retry",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "server_error",
+    "try again",
+)
+FALLBACK_PRIORITY_ORDER = ("deepseek", "openai", "gemini", "claude", "custom")
+
+# 中转站批量线/免费降级模型特征（命中后可触发审计告警与自动切备用通道）
+DOWNGRADED_FREE_MARKERS = (
+    ":free",
+    "monk-batch",
+    "muse-ember",
+    "beam-contributor",
+    "subq-savant",
+)
 
 
 class LLMError(Exception):
     pass
+
+
+class _RetryableProviderError(LLMError):
+    def __init__(self, message: str, headers: Any = None, body_text: str = "") -> None:
+        super().__init__(message)
+        self.headers = headers
+        self.body_text = body_text
+
+
+class _DowngradedFreeModelError(LLMError):
+    def __init__(self, actual_model: str) -> None:
+        super().__init__(f"检测到中转站静默降级至免费/批量模型（{actual_model}）")
+        self.actual_model = actual_model
+
+
+class _StreamOptionsUnsupported(Exception):
+    pass
+
+
+def is_downgraded_free_model(model_name: str | None) -> bool:
+    low = str(model_name or "").strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in DOWNGRADED_FREE_MARKERS)
 
 
 def mask_key(key: str) -> str:
@@ -91,6 +255,109 @@ def mask_key(key: str) -> str:
     return f"{k[:4]}****{k[-4:]}"
 
 
+def _provider_is_ready(p: dict[str, Any] | None) -> bool:
+    if not isinstance(p, dict):
+        return False
+    return bool(str(p.get("api_key") or "").strip() and str(p.get("base_url") or "").strip() and str(p.get("model") or "").strip())
+
+
+def _resolve_proxy_params(prov_key: str, p: dict[str, Any], global_proxy: str, force_system_proxy: bool = False) -> tuple[str | None, bool]:
+    """根据通道 proxy_mode 计算 `(proxy_url, trust_env)`：
+    - direct: 强制直连（trust_env=False），不受 macOS 系统代理干扰
+    - custom_proxy: 使用全局自定义代理地址（若为空则退回直连）
+    - system: 优先用全局自定义代理，否则跟随系统代理（trust_env=True）
+    - auto: 若填了全局自定义代理则走它；否则先直连，仅当 force_system_proxy=True 时切系统代理
+    """
+    if force_system_proxy:
+        return (global_proxy or None), (not bool(global_proxy))
+
+    mode = str(p.get("proxy_mode") or DEFAULT_PROVIDERS.get(prov_key, {}).get("proxy_mode", "auto")).strip()
+    if mode not in VALID_PROXY_MODES:
+        mode = "direct" if prov_key == "deepseek" else "auto"
+
+    if mode == "direct":
+        return None, False
+    if mode == "custom_proxy":
+        return (global_proxy or None), False
+    if mode == "system":
+        if global_proxy:
+            return global_proxy, False
+        return None, True
+    # auto
+    if global_proxy:
+        return global_proxy, False
+    return None, False
+
+
+def resolve_provider_for_scene(
+    cfg: dict[str, Any],
+    scene: str | None = None,
+    explicit_provider: str | None = None,
+) -> str:
+    """解析最终路由通道：显式指定 > 精确子场景 > 所属四大模块组 > 全局默认。"""
+    if explicit_provider:
+        return explicit_provider
+    scene_models = cfg.get("scene_models") or {}
+    if scene:
+        direct = str(scene_models.get(scene) or "").strip()
+        if direct:
+            return direct
+        group_key = SCENE_TO_GROUP.get(scene)
+        if group_key:
+            grouped = str(scene_models.get(group_key) or "").strip()
+            if grouped:
+                return grouped
+    return str(cfg.get("default_provider") or "deepseek")
+
+
+def resolve_fallback_providers(cfg: dict[str, Any], primary_key: str) -> list[str]:
+    """根据 fallback_provider 配置返回可用于兜底切换的已配密钥备用通道列表。
+    若用户将备用通道误配成与当前主通道相同，自动退化为 auto 模式以防兜底失效。
+    """
+    fb = str(cfg.get("fallback_provider") or "auto").strip()
+    if fb == "none":
+        return []
+    providers = cfg.get("providers") or {}
+    if fb and fb != "auto":
+        if fb != primary_key and _provider_is_ready(providers.get(fb)):
+            return [fb]
+        if fb != primary_key:
+            return []
+    out: list[str] = []
+    for k in FALLBACK_PRIORITY_ORDER:
+        if k != primary_key and _provider_is_ready(providers.get(k)):
+            out.append(k)
+    for k in providers:
+        if k != primary_key and k not in out and _provider_is_ready(providers.get(k)):
+            out.append(k)
+    return out
+
+
+def _is_retryable_http_error(status_code: int, body_text: str) -> bool:
+    if status_code in RETRYABLE_STATUS_CODES:
+        return True
+    low = (body_text or "").lower()
+    return any(kw in low for kw in RETRYABLE_BODY_KEYWORDS)
+
+
+def _compute_retry_wait(headers: Any, body_text: str, attempt: int) -> float:
+    try:
+        ra = headers.get("retry-after") if headers is not None else None
+        if ra is not None:
+            sec = float(str(ra).strip())
+            return max(1.0, min(6.0, sec))
+    except Exception:
+        pass
+    m = re.search(r"retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s", body_text or "", flags=re.IGNORECASE)
+    if m:
+        try:
+            sec = float(m.group(1))
+            return max(1.0, min(6.0, sec))
+        except Exception:
+            pass
+    return min(5.0, 1.5 * (attempt + 1))
+
+
 def get_llm_config(masked: bool = False) -> dict[str, Any]:
     saved = get_setting("llm", {}) or {}
     providers: dict[str, dict[str, Any]] = {}
@@ -100,15 +367,30 @@ def get_llm_config(masked: bool = False) -> dict[str, Any]:
         for kk, vv in saved_p.items():
             if vv is not None:
                 p[kk] = vv
+        p["prefer_stream"] = bool(p.get("prefer_stream", k == "custom"))
+        pm = str(p.get("proxy_mode") or v.get("proxy_mode", "auto")).strip()
+        p["proxy_mode"] = pm if pm in VALID_PROXY_MODES else str(v.get("proxy_mode", "auto"))
         raw_key = str(p.get("api_key") or "")
-        p["has_key"] = bool(raw_key)
+        p["has_key"] = bool(raw_key.strip())
+        p["ready"] = _provider_is_ready(p)
         if masked:
             p["api_key"] = mask_key(raw_key)
         providers[k] = p
+
+    raw_scenes = dict(saved.get("scene_models") or {})
+    raw_scenes.pop("stock_analysis", None)
+    clean_scenes: dict[str, str] = {}
+    for sk in SCENES:
+        val = str(raw_scenes.get(sk) or "").strip()
+        if val:
+            clean_scenes[sk] = val
+
     return {
         "providers": providers,
         "default_provider": saved.get("default_provider", "deepseek"),
-        "scene_models": saved.get("scene_models", {}),
+        "fallback_provider": saved.get("fallback_provider", "auto"),
+        "auto_fallback_on_free": bool(saved.get("auto_fallback_on_free", True)),
+        "scene_models": clean_scenes,
         "monthly_budget": float(saved.get("monthly_budget", 150.0)),
         "auto_review_ai": bool(saved.get("auto_review_ai", True)),
         "proxy": saved.get("proxy", ""),
@@ -125,27 +407,46 @@ def save_llm_config(payload: dict[str, Any]) -> dict[str, Any]:
         inc_p = incoming_providers.get(k) or {}
         new_p = dict(cur_p)
         new_p.pop("has_key", None)
+        new_p.pop("ready", None)
         for field in ("base_url", "model", "price_in", "price_out", "label"):
             if field in inc_p and inc_p[field] is not None:
                 new_p[field] = inc_p[field]
+        if "prefer_stream" in inc_p and inc_p["prefer_stream"] is not None:
+            new_p["prefer_stream"] = bool(inc_p["prefer_stream"])
+        if "proxy_mode" in inc_p and inc_p["proxy_mode"] in VALID_PROXY_MODES:
+            new_p["proxy_mode"] = str(inc_p["proxy_mode"])
         if "api_key" in inc_p:
             new_key = str(inc_p["api_key"] or "").strip()
-            # 如果包含脱敏星号，说明用户未改动已有密钥，保留数据库原值
             if "****" in new_key:
                 new_p["api_key"] = cur_p.get("api_key", "")
             else:
                 new_p["api_key"] = new_key
         merged_providers[k] = new_p
 
+    inc_scenes = payload.get("scene_models", current["scene_models"]) or {}
+    clean_scenes: dict[str, str] = {}
+    for sk in SCENES:
+        val = str(inc_scenes.get(sk) or "").strip()
+        if val:
+            clean_scenes[sk] = val
+
+    fb_val = payload.get("fallback_provider", current.get("fallback_provider", "auto"))
+    fb_str = str(fb_val if fb_val is not None else "auto").strip() or "auto"
+
     to_save = {
         "providers": merged_providers,
         "default_provider": payload.get("default_provider", current["default_provider"]),
-        "scene_models": payload.get("scene_models", current["scene_models"]),
+        "fallback_provider": fb_str,
+        "auto_fallback_on_free": bool(payload.get("auto_fallback_on_free", current.get("auto_fallback_on_free", True))),
+        "scene_models": clean_scenes,
         "monthly_budget": float(payload.get("monthly_budget", current["monthly_budget"])),
         "auto_review_ai": bool(payload.get("auto_review_ai", current.get("auto_review_ai", True))),
         "proxy": str(payload.get("proxy", current["proxy"]) or "").strip(),
     }
     set_setting("llm", to_save)
+    # 保存配置后重置熔断器，让新配置立即可用
+    with _CIRCUIT_LOCK:
+        _CIRCUIT_STATE.clear()
     return get_llm_config(masked=True)
 
 
@@ -157,34 +458,88 @@ def month_cost() -> float:
 
 
 def get_usage_summary(limit: int = 30) -> dict[str, Any]:
+    """使用 SQL GROUP BY 原生聚合本月四模块调用与花费，避免全月明细拉入 Python 循环。"""
     start = datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     cfg = get_llm_config(masked=True)
     with SessionLocal() as s:
-        total_cost = float(
-            s.execute(select(func.coalesce(func.sum(AIUsage.cost_cny), 0.0)).where(AIUsage.ts >= start)).scalar() or 0.0
-        )
-        total_calls = int(
-            s.execute(select(func.count(AIUsage.id)).where(AIUsage.ts >= start)).scalar() or 0
-        )
-        ok_calls = int(
-            s.execute(select(func.count(AIUsage.id)).where(AIUsage.ts >= start, AIUsage.ok == 1)).scalar() or 0
-        )
+        agg_rows = s.execute(
+            select(
+                AIUsage.scene,
+                AIUsage.model,
+                AIUsage.ok,
+                func.count(AIUsage.id),
+                func.coalesce(func.sum(AIUsage.cost_cny), 0.0),
+            )
+            .where(AIUsage.ts >= start)
+            .group_by(AIUsage.scene, AIUsage.model, AIUsage.ok)
+        ).all()
         rows = s.execute(select(AIUsage).order_by(desc(AIUsage.id)).limit(limit)).scalars().all()
-        logs = [
-            {
-                "id": r.id,
-                "ts": r.ts.strftime("%Y-%m-%d %H:%M:%S") if r.ts else "",
-                "scene": SCENES.get(r.scene, r.scene),
-                "provider": r.provider,
-                "model": r.model,
-                "prompt_tokens": r.prompt_tokens,
-                "completion_tokens": r.completion_tokens,
-                "cost_cny": round(r.cost_cny or 0.0, 4),
-                "ok": bool(r.ok),
-                "error": r.error or "",
-            }
-            for r in rows
-        ]
+
+    total_cost = 0.0
+    total_calls = 0
+    ok_calls = 0
+    month_downgraded_calls = 0
+
+    mod_stats: dict[str, dict[str, Any]] = {
+        k: {"module": k, "label": v, "calls": 0, "ok_calls": 0, "cost_cny": 0.0, "downgraded_calls": 0}
+        for k, v in SCENES.items()
+    }
+    mod_stats["other"] = {
+        "module": "other",
+        "label": "测试与其他",
+        "calls": 0,
+        "ok_calls": 0,
+        "cost_cny": 0.0,
+        "downgraded_calls": 0,
+    }
+
+    for sc, mdl, ok, cnt, cost in agg_rows:
+        n = int(cnt or 0)
+        c = float(cost or 0.0)
+        is_ok = bool(ok)
+        dg = is_downgraded_free_model(mdl)
+
+        total_calls += n
+        total_cost += c
+        if is_ok:
+            ok_calls += n
+        if dg:
+            month_downgraded_calls += n
+
+        grp = SCENE_TO_GROUP.get(str(sc or ""), "other")
+        bucket = mod_stats.get(grp) or mod_stats["other"]
+        bucket["calls"] += n
+        if is_ok:
+            bucket["ok_calls"] += n
+        bucket["cost_cny"] += c
+        if dg:
+            bucket["downgraded_calls"] += n
+
+    by_module: list[dict[str, Any]] = []
+    for k in (*SCENES.keys(), "other"):
+        b = mod_stats[k]
+        if k == "other" and b["calls"] == 0:
+            continue
+        b["cost_cny"] = round(b["cost_cny"], 3)
+        by_module.append(b)
+
+    logs = [
+        {
+            "id": r.id,
+            "ts": r.ts.strftime("%Y-%m-%d %H:%M:%S") if r.ts else "",
+            "scene": SCENE_DISPLAY_NAMES.get(r.scene, SCENES.get(r.scene, r.scene)),
+            "provider": r.provider,
+            "model": r.model,
+            "is_downgraded": is_downgraded_free_model(r.model),
+            "prompt_tokens": r.prompt_tokens,
+            "completion_tokens": r.completion_tokens,
+            "cost_cny": round(r.cost_cny or 0.0, 4),
+            "ok": bool(r.ok),
+            "error": r.error or "",
+        }
+        for r in rows
+    ]
+
     budget = cfg["monthly_budget"]
     return {
         "month": start.strftime("%Y-%m"),
@@ -193,15 +548,219 @@ def get_usage_summary(limit: int = 30) -> dict[str, Any]:
         "budget_used_pct": round((total_cost / budget * 100) if budget > 0 else 0, 1),
         "month_calls": total_calls,
         "month_ok_calls": ok_calls,
+        "month_downgraded_calls": month_downgraded_calls,
+        "circuit_breakers": get_circuit_breakers_snapshot(),
+        "by_module": by_module,
         "recent_logs": logs,
     }
 
 
 def available(scene: str | None = None) -> bool:
     cfg = get_llm_config(masked=False)
-    prov_key = (cfg["scene_models"].get(scene) if scene else None) or cfg["default_provider"]
-    p = cfg["providers"].get(prov_key, {})
-    return bool(p.get("api_key")) and month_cost() < cfg["monthly_budget"]
+    if month_cost() >= cfg["monthly_budget"]:
+        return False
+    prov_key = resolve_provider_for_scene(cfg, scene=scene)
+    if _provider_is_ready(cfg["providers"].get(prov_key)):
+        return True
+    return bool(resolve_fallback_providers(cfg, prov_key))
+
+
+def _record_usage(usage: AIUsage) -> None:
+    try:
+        with SessionLocal() as s:
+            s.add(usage)
+            s.commit()
+    except Exception as e:
+        log.debug("写入 AIUsage 审计记录失败: %s", e)
+
+
+def _resolve_model_id(provider_key: str, p: dict[str, Any]) -> tuple[str, str, bool]:
+    base_url = str(p.get("base_url") or "").rstrip("/")
+    model_id = str(p.get("model") or "").strip()
+    if provider_key == "deepseek" or "deepseek.com" in base_url:
+        model_id = DEEPSEEK_MODEL_ALIASES.get(model_id.lower(), model_id)
+    is_native_anthropic = provider_key == "claude" and "anthropic.com" in base_url
+    return base_url, model_id, is_native_anthropic
+
+
+def _invoke_openai_via_stream(
+    client: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    p: dict[str, Any],
+    model_id: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+    max_tokens: int | None,
+    response_format: dict[str, str] | None = None,
+) -> tuple[str, int, int, str]:
+    """底层走 SSE stream=True 并拼装完整文本，规避中转站将非流式请求判为 batch 批量线。"""
+    body: dict[str, Any] = {
+        "model": model_id,
+        "messages": messages,
+        "temperature": temperature,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    if response_format is not None:
+        body["response_format"] = response_format
+
+    def _run(req_body: dict[str, Any]) -> tuple[str, int, int, str]:
+        chunks: list[str] = []
+        actual_model = model_id
+        in_tok = 0
+        out_tok = 0
+        with client.stream("POST", url, headers=headers, json=req_body, timeout=240.0) as r:
+            if r.status_code == 400 and "stream_options" in req_body:
+                req_body.pop("stream_options", None)
+                raise _StreamOptionsUnsupported()
+            if r.status_code == 400 and "response_format" in req_body:
+                req_body.pop("response_format", None)
+                raise _StreamOptionsUnsupported()
+            if r.status_code != 200:
+                err_txt = r.read().decode("utf-8", errors="ignore")[:280]
+                err_msg = f"{p['label']} 返回错误 ({r.status_code}): {err_txt}"
+                if _is_retryable_http_error(r.status_code, err_txt):
+                    raise _RetryableProviderError(err_msg, headers=r.headers, body_text=err_txt)
+                raise LLMError(err_msg)
+            for line in r.iter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw_d = line[5:].strip()
+                if not raw_d or raw_d == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(raw_d)
+                except Exception:
+                    continue
+                ev_model = str(ev.get("model") or "").strip()
+                if ev_model:
+                    actual_model = ev_model
+                u = ev.get("usage")
+                if isinstance(u, dict):
+                    if u.get("prompt_tokens"):
+                        in_tok = int(u["prompt_tokens"])
+                    if u.get("completion_tokens"):
+                        out_tok = int(u["completion_tokens"])
+                choices = ev.get("choices") or []
+                if choices:
+                    delta_obj = choices[0].get("delta") or {}
+                    delta = delta_obj.get("content") or ""
+                    if delta:
+                        chunks.append(delta)
+
+        content = "".join(chunks).strip()
+        if not content:
+            raise LLMError("流式拼装未返回有效正文，请重试。")
+        if in_tok == 0:
+            prompt_chars = sum(len(m.get("content") or "") for m in messages)
+            in_tok = max(1, int(prompt_chars * 0.65))
+        if out_tok == 0:
+            out_tok = max(1, int(len(content) * 0.65))
+        return content, in_tok, out_tok, actual_model
+
+    try:
+        return _run(body)
+    except _StreamOptionsUnsupported:
+        return _run(body)
+
+
+def _invoke_provider_once(
+    client: httpx.Client,
+    provider_key: str,
+    p: dict[str, Any],
+    messages: list[dict[str, str]],
+    temperature: float,
+    max_tokens: int | None,
+    response_format: dict[str, str] | None = None,
+) -> tuple[str, int, int, str]:
+    """对单一通道发起一次请求，返回 (content, prompt_tokens, completion_tokens, actual_model)。"""
+    base_url, model_id, is_native_anthropic = _resolve_model_id(provider_key, p)
+    if is_native_anthropic:
+        url = base_url + "/messages" if not base_url.endswith("/messages") else base_url
+        sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
+        user_msgs = [
+            {"role": ("assistant" if m.get("role") == "assistant" else "user"), "content": m["content"]}
+            for m in messages
+            if m.get("role") != "system"
+        ]
+        headers = {
+            "x-api-key": p["api_key"],
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        body: dict[str, Any] = {
+            "model": model_id,
+            "max_tokens": max_tokens or 8192,
+            "temperature": temperature,
+            "messages": user_msgs or [{"role": "user", "content": "你好"}],
+        }
+        if sys_parts:
+            body["system"] = "\n\n".join(sys_parts)
+        r = client.post(url, headers=headers, json=body, timeout=240.0)
+        if r.status_code != 200:
+            err_msg = f"{p['label']} 返回错误 ({r.status_code}): {r.text[:280]}"
+            if _is_retryable_http_error(r.status_code, r.text):
+                raise _RetryableProviderError(err_msg, headers=r.headers, body_text=r.text)
+            raise LLMError(err_msg)
+        data = r.json()
+        blocks = data.get("content") or []
+        content = "".join(b.get("text", "") for b in blocks if isinstance(b, dict)).strip()
+        u = data.get("usage") or {}
+        actual_model = str(data.get("model") or model_id).strip() or model_id
+        if not content:
+            raise LLMError("模型未返回有效正文，请重试。")
+        return content, int(u.get("input_tokens", 0)), int(u.get("output_tokens", 0)), actual_model
+
+    url = base_url + "/chat/completions" if not base_url.endswith("/chat/completions") else base_url
+    headers = {
+        "Authorization": f"Bearer {p['api_key']}",
+        "Content-Type": "application/json",
+    }
+
+    if bool(p.get("prefer_stream", provider_key == "custom")):
+        return _invoke_openai_via_stream(
+            client=client,
+            url=url,
+            headers=headers,
+            p=p,
+            model_id=model_id,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+        )
+
+    body = {
+        "model": model_id,
+        "messages": messages,
+        "temperature": temperature,
+    }
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    if response_format is not None:
+        body["response_format"] = response_format
+    r = client.post(url, headers=headers, json=body, timeout=240.0)
+    if r.status_code == 400 and "response_format" in body:
+        body.pop("response_format", None)
+        r = client.post(url, headers=headers, json=body, timeout=240.0)
+    if r.status_code != 200:
+        err_msg = f"{p['label']} 返回错误 ({r.status_code}): {r.text[:280]}"
+        if _is_retryable_http_error(r.status_code, r.text):
+            raise _RetryableProviderError(err_msg, headers=r.headers, body_text=r.text)
+        raise LLMError(err_msg)
+    data = r.json()
+    choice0 = (data.get("choices") or [{}])[0]
+    msg_obj = choice0.get("message") or {}
+    content = (msg_obj.get("content") or "").strip()
+    u = data.get("usage") or {}
+    actual_model = str(data.get("model") or model_id).strip() or model_id
+    if not content:
+        finish_reason = choice0.get("finish_reason")
+        raise LLMError(f"模型未返回有效正文（finish_reason={finish_reason}），请重试。")
+    return content, int(u.get("prompt_tokens", 0)), int(u.get("completion_tokens", 0)), actual_model
 
 
 def chat(
@@ -210,105 +769,203 @@ def chat(
     provider: str | None = None,
     temperature: float = 0.3,
     max_tokens: int | None = None,
+    response_format: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     """调用大模型并返回 (回复文本, 模型展示名)。
-    对 DeepSeek V4 等默认开启思维链（reasoning_content）的模型，不强行压低 max_tokens，
-    防止内部思考消耗完配额导致正文 content 返回空字符串。
+    - 通道级代理分流 + 短保活抗僵尸连接；
+    - 熔断冷却期内 0ms 瞬切备用通道；
+    - 遇连接重置/代理瞬断自动切换一次性新套接字重试；
+    - 识别 :free / monk-batch 降级自动兜底。
     """
     cfg = get_llm_config(masked=False)
-    provider_key = provider or cfg["scene_models"].get(scene) or cfg["default_provider"]
-    p = cfg["providers"].get(provider_key)
-    if not p or not p.get("api_key"):
-        label = p["label"] if p else provider_key
-        raise LLMError(f"尚未配置 {label} 的 API Key，请前往「系统设置 -> AI 模型配置」填写后使用。")
-    if not p.get("base_url") or not p.get("model"):
-        raise LLMError(f"{p['label']} 的接口地址或模型名称为空，请前往「系统设置」完善。")
-
     cur_cost = month_cost()
     if cur_cost >= cfg["monthly_budget"]:
         raise LLMError(f"本月 AI 累计费用（¥{cur_cost:.2f}）已达预算上限（¥{cfg['monthly_budget']:.2f}），已自动熔断保护。")
 
-    base_url = str(p["base_url"]).rstrip("/")
-    model_id = str(p["model"]).strip()
-    if provider_key == "deepseek" or "deepseek.com" in base_url:
-        model_id = DEEPSEEK_MODEL_ALIASES.get(model_id.lower(), model_id)
-    is_native_anthropic = provider_key == "claude" and "anthropic.com" in base_url
-    usage = AIUsage(scene=scene, provider=provider_key, model=model_id)
+    primary_key = resolve_provider_for_scene(cfg, scene=scene, explicit_provider=provider)
+    fallbacks = [] if provider is not None else resolve_fallback_providers(cfg, primary_key)
+    candidates: list[str] = []
 
-    try:
-        with httpx.Client(timeout=240.0, proxy=cfg["proxy"] or None) as client:
-            if is_native_anthropic:
-                url = base_url + "/messages" if not base_url.endswith("/messages") else base_url
-                sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
-                user_msgs = [
-                    {"role": ("assistant" if m.get("role") == "assistant" else "user"), "content": m["content"]}
-                    for m in messages
-                    if m.get("role") != "system"
-                ]
-                headers = {
-                    "x-api-key": p["api_key"],
-                    "anthropic-version": "2023-06-01",
-                    "Content-Type": "application/json",
-                }
-                body: dict[str, Any] = {
-                    "model": model_id,
-                    "max_tokens": max_tokens or 8192,
-                    "temperature": temperature,
-                    "messages": user_msgs or [{"role": "user", "content": "你好"}],
-                }
-                if sys_parts:
-                    body["system"] = "\n\n".join(sys_parts)
-                r = client.post(url, headers=headers, json=body)
-                if r.status_code != 200:
-                    raise LLMError(f"{p['label']} 返回错误 ({r.status_code}): {r.text[:280]}")
-                data = r.json()
-                blocks = data.get("content") or []
-                content = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-                u = data.get("usage") or {}
-                usage.prompt_tokens = int(u.get("input_tokens", 0))
-                usage.completion_tokens = int(u.get("output_tokens", 0))
-            else:
-                url = base_url + "/chat/completions" if not base_url.endswith("/chat/completions") else base_url
-                headers = {
-                    "Authorization": f"Bearer {p['api_key']}",
-                    "Content-Type": "application/json",
-                }
-                body = {
-                    "model": model_id,
-                    "messages": messages,
-                    "temperature": temperature,
-                }
-                if max_tokens is not None:
-                    body["max_tokens"] = max_tokens
-                r = client.post(url, headers=headers, json=body)
-                if r.status_code != 200:
-                    raise LLMError(f"{p['label']} 返回错误 ({r.status_code}): {r.text[:280]}")
-                data = r.json()
-                choice0 = (data.get("choices") or [{}])[0]
-                msg_obj = choice0.get("message") or {}
-                content = (msg_obj.get("content") or "").strip()
-                u = data.get("usage") or {}
-                usage.prompt_tokens = int(u.get("prompt_tokens", 0))
-                usage.completion_tokens = int(u.get("completion_tokens", 0))
-                if not content:
-                    finish_reason = choice0.get("finish_reason")
-                    raise LLMError(f"模型未返回有效正文（finish_reason={finish_reason}），请重试。")
+    p_primary = cfg["providers"].get(primary_key)
+    if _provider_is_ready(p_primary):
+        candidates.append(primary_key)
+    elif provider is not None or not fallbacks:
+        if not p_primary or not str(p_primary.get("api_key") or "").strip():
+            label = p_primary["label"] if p_primary else primary_key
+            raise LLMError(f"尚未配置 {label} 的 API Key，请前往「系统设置 -> AI 模型配置」填写后使用。")
+        raise LLMError(f"{p_primary['label']} 的接口地址或模型名称为空，请前往「系统设置」完善。")
+    else:
+        log.warning("主通道 %s 未配置完整密钥/地址，自动切换至备用通道 %s", primary_key, fallbacks[0])
 
-        usage.cost_cny = (
-            usage.prompt_tokens * float(p.get("price_in", 0.0))
-            + usage.completion_tokens * float(p.get("price_out", 0.0))
-        ) / 1e6
-        return content, f"{p['label'].split('（')[0]}/{model_id}"
-    except LLMError as e:
-        usage.ok, usage.error = 0, str(e)[:500]
-        raise
-    except Exception as e:  # noqa: BLE001
-        usage.ok, usage.error = 0, str(e)[:500]
-        raise LLMError(f"调用 {p['label']} 网络异常：{e}") from e
-    finally:
-        with SessionLocal() as s:
-            s.add(usage)
-            s.commit()
+    for fb_k in fallbacks:
+        if fb_k not in candidates:
+            candidates.append(fb_k)
+
+    auto_fb_on_free = bool(cfg.get("auto_fallback_on_free", True))
+    global_proxy = str(cfg.get("proxy") or "").strip()
+    errors: list[str] = []
+
+    for idx, prov_key in enumerate(candidates):
+        p = cfg["providers"][prov_key]
+        _, model_id, _ = _resolve_model_id(prov_key, p)
+        has_next = idx < len(candidates) - 1
+
+        # 熔断器快速跳过：若存在备用通道且当前通道正处于冷却期，0ms 瞬切备用（显式测试指定 provider 时不跳过）
+        if provider is None and has_next:
+            rem_cd = _circuit_remaining_sec(prov_key)
+            if rem_cd > 0:
+                log.info("通道 %s 处于熔断冷却期（剩余 %.0fs），0ms 直切备用通道 %s", prov_key, rem_cd, candidates[idx + 1])
+                continue
+
+        max_attempts = 3
+        usage = AIUsage(scene=scene, provider=prov_key, model=model_id)
+        use_ephemeral = (prov_key == "custom")
+        force_sys_proxy = False
+
+        for attempt in range(max_attempts):
+            proxy_url, trust_env = _resolve_proxy_params(prov_key, p, global_proxy, force_system_proxy=force_sys_proxy)
+            ephemeral_cli: httpx.Client | None = None
+            try:
+                if use_ephemeral:
+                    ephemeral_cli = create_ephemeral_http_client(proxy=proxy_url, trust_env=trust_env, timeout=120.0)
+                    req_client = ephemeral_cli
+                else:
+                    req_client = get_http_client(proxy=proxy_url, trust_env=trust_env)
+
+                content, in_tok, out_tok, actual_model = _invoke_provider_once(
+                    client=req_client,
+                    provider_key=prov_key,
+                    p=p,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                )
+                usage.model = actual_model
+                usage.prompt_tokens = in_tok
+                usage.completion_tokens = out_tok
+                usage.cost_cny = (
+                    in_tok * float(p.get("price_in", 0.0))
+                    + out_tok * float(p.get("price_out", 0.0))
+                ) / 1e6
+
+                if auto_fb_on_free and has_next and is_downgraded_free_model(actual_model):
+                    err_msg = f"通道 {prov_key} 被静默降级至免费模型 {actual_model}，已自动切换备用通道 {candidates[idx + 1]}"
+                    usage.ok = 0
+                    usage.error = err_msg[:500]
+                    _record_usage(usage)
+                    errors.append(err_msg)
+                    log.warning(err_msg)
+                    break
+
+                _record_circuit_success(prov_key)
+                usage.ok = 1
+                _record_usage(usage)
+                tag = f"{p['label'].split('（')[0]}/{actual_model}"
+                if idx > 0:
+                    log.info("场景 %s 已成功通过备用通道 %s 完成兜底", scene, tag)
+                return content, tag
+            except _RetryableProviderError as e:
+                if attempt + 1 < max_attempts:
+                    wait_sec = _compute_retry_wait(e.headers, e.body_text, attempt)
+                    log.warning("通道 %s 瞬时繁忙/限流（第 %d/%d 次），%.1fs 后重试: %s", prov_key, attempt + 1, max_attempts, wait_sec, e)
+                    time.sleep(wait_sec)
+                    continue
+                _record_circuit_failure(prov_key, str(e))
+                usage.ok, usage.error = 0, str(e)[:500]
+                _record_usage(usage)
+                errors.append(str(e))
+                if has_next:
+                    log.warning("通道 %s 重试后仍繁忙，自动切换备用通道 %s", prov_key, candidates[idx + 1])
+                break
+            except httpx.HTTPError as e:
+                err_msg = f"调用 {p['label']} 网络/代理异常：{e}"
+                # auto 模式下若直连建连失败/超时，下一次重试自动尝试跟随系统代理；若是断连/重置则强制换全新套接字
+                if (
+                    p.get("proxy_mode") == "auto"
+                    and not global_proxy
+                    and not force_sys_proxy
+                    and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
+                ):
+                    force_sys_proxy = True
+                use_ephemeral = True
+                if attempt + 1 < max_attempts:
+                    wait_sec = _compute_retry_wait(None, str(e), attempt)
+                    log.warning("通道 %s 网络/代理瞬断（第 %d/%d 次），%.1fs 后换新连接重试: %s", prov_key, attempt + 1, max_attempts, wait_sec, e)
+                    time.sleep(wait_sec)
+                    continue
+                _record_circuit_failure(prov_key, err_msg)
+                usage.ok, usage.error = 0, err_msg[:500]
+                _record_usage(usage)
+                errors.append(err_msg)
+                if has_next:
+                    log.warning("通道 %s 网络/代理异常，自动切换备用通道 %s", prov_key, candidates[idx + 1])
+                break
+            except LLMError as e:
+                usage.ok, usage.error = 0, str(e)[:500]
+                _record_usage(usage)
+                errors.append(str(e))
+                if has_next:
+                    log.warning("通道 %s 调用失败，自动切换备用通道 %s: %s", prov_key, candidates[idx + 1], e)
+                break
+            except Exception as e:  # noqa: BLE001
+                err_msg = f"调用 {p['label']} 异常：{e}"
+                _record_circuit_failure(prov_key, err_msg)
+                usage.ok, usage.error = 0, err_msg[:500]
+                _record_usage(usage)
+                errors.append(err_msg)
+                if has_next:
+                    log.warning("通道 %s 异常，自动切换备用通道 %s: %s", prov_key, candidates[idx + 1], e)
+                break
+            finally:
+                if ephemeral_cli is not None:
+                    try:
+                        ephemeral_cli.close()
+                    except Exception:
+                        pass
+
+    raise LLMError("；".join(errors) if errors else "AI 模型调用失败，请检查系统设置。")
+
+
+def chat_json(
+    messages: list[dict[str, str]],
+    scene: str = "general",
+    provider: str | None = None,
+    temperature: float = 0.1,
+    max_tokens: int | None = None,
+    expected_type: type[dict] | type[list] = dict,
+) -> tuple[dict[str, Any] | list[Any], str]:
+    """结构化 JSON 调用封装：自动启用 json_object 约束（仅 dict）、extract_json_safely 容错及截断/格式异常自动重试。"""
+    resp_fmt = {"type": "json_object"} if expected_type is dict else None
+    last_err: Exception | None = None
+
+    for attempt in range(2):
+        cur_temp = temperature if attempt == 0 else min(temperature, 0.05)
+        cur_max_tok = max_tokens if attempt == 0 else max(max_tokens or 4096, 6144)
+        try:
+            raw_text, model_tag = chat(
+                messages=messages,
+                scene=scene,
+                provider=provider,
+                temperature=cur_temp,
+                max_tokens=cur_max_tok,
+                response_format=resp_fmt,
+            )
+            parsed = extract_json_safely(raw_text)
+            if isinstance(parsed, expected_type):
+                return parsed, model_tag
+            last_err = LLMError(f"模型返回非预期 JSON 类型（期望 {expected_type.__name__}）")
+        except LLMError as e:
+            last_err = e
+            msg = str(e)
+            if attempt == 0 and ("finish_reason=length" in msg or "有效正文" in msg or "非预期 JSON" in msg):
+                log.warning("场景 %s 结构化调用首次异常（%s），自动提高预算重试", scene, msg[:80])
+                continue
+            raise
+
+    if last_err is not None:
+        raise last_err
+    raise LLMError("结构化 JSON 解析失败，请重试。")
 
 
 def test_provider(provider: str) -> str:
@@ -318,4 +975,310 @@ def test_provider(provider: str) -> str:
         provider=provider,
         max_tokens=512,
     )
-    return f"{model_tag} -> {content.strip()[:40]}"
+    warn = "（注意：返回为免费/批量降级模型）" if is_downgraded_free_model(model_tag) else ""
+    return f"{model_tag} -> {content.strip()[:40]}{warn}"
+
+
+def chat_stream(
+    messages: list[dict[str, str]],
+    scene: str = "general",
+    provider: str | None = None,
+    temperature: float = 0.3,
+    max_tokens: int | None = None,
+    on_complete: Callable[[str, str], None] | None = None,
+) -> Iterator[str]:
+    """以 SSE (text/event-stream) 格式流式输出大模型增量文本，支持通道级代理分流、熔断器快速跳过与降级自动兜底。"""
+    cfg = get_llm_config(masked=False)
+    cur_cost = month_cost()
+    if cur_cost >= cfg["monthly_budget"]:
+        raise LLMError(f"本月 AI 累计费用（¥{cur_cost:.2f}）已达预算上限（¥{cfg['monthly_budget']:.2f}），已自动熔断保护。")
+
+    primary_key = resolve_provider_for_scene(cfg, scene=scene, explicit_provider=provider)
+    fallbacks = [] if provider is not None else resolve_fallback_providers(cfg, primary_key)
+    candidates: list[str] = []
+
+    p_primary = cfg["providers"].get(primary_key)
+    if _provider_is_ready(p_primary):
+        candidates.append(primary_key)
+    elif provider is not None or not fallbacks:
+        if not p_primary or not str(p_primary.get("api_key") or "").strip():
+            label = p_primary["label"] if p_primary else primary_key
+            raise LLMError(f"尚未配置 {label} 的 API Key，请前往「系统设置 -> AI 模型配置」填写后使用。")
+        raise LLMError(f"{p_primary['label']} 的接口地址或模型名称为空，请前往「系统设置」完善。")
+
+    for fb_k in fallbacks:
+        if fb_k not in candidates:
+            candidates.append(fb_k)
+
+    auto_fb_on_free = bool(cfg.get("auto_fallback_on_free", True))
+    global_proxy = str(cfg.get("proxy") or "").strip()
+
+    def _sse(payload: dict[str, Any]) -> str:
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def _gen() -> Iterator[str]:
+        prompt_chars = sum(len(m.get("content") or "") for m in messages)
+        last_err = "AI 流式调用失败，请重试。"
+
+        for idx, prov_key in enumerate(candidates):
+            p = cfg["providers"][prov_key]
+            base_url, model_id, is_native_anthropic = _resolve_model_id(prov_key, p)
+            label_short = p["label"].split("（")[0]
+            has_next = idx < len(candidates) - 1
+
+            if provider is None and has_next:
+                rem_cd = _circuit_remaining_sec(prov_key)
+                if rem_cd > 0:
+                    log.info("流式通道 %s 处于熔断冷却期（剩余 %.0fs），0ms 直切备用通道 %s", prov_key, rem_cd, candidates[idx + 1])
+                    continue
+
+            max_attempts = 2 if has_next else 3
+            use_ephemeral = False
+            force_sys_proxy = False
+
+            for attempt in range(max_attempts):
+                usage = AIUsage(scene=scene, provider=prov_key, model=model_id)
+                actual_model = model_id
+                chunks: list[str] = []
+                yielded_any = False
+                meta_sent = False
+                proxy_url, trust_env = _resolve_proxy_params(prov_key, p, global_proxy, force_system_proxy=force_sys_proxy)
+                ephemeral_cli: httpx.Client | None = None
+                try:
+                    if use_ephemeral:
+                        ephemeral_cli = create_ephemeral_http_client(proxy=proxy_url, trust_env=trust_env, timeout=240.0)
+                        client = ephemeral_cli
+                    else:
+                        client = get_http_client(proxy=proxy_url, trust_env=trust_env)
+
+                    if is_native_anthropic:
+                        url = base_url + "/messages" if not base_url.endswith("/messages") else base_url
+                        sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
+                        user_msgs = [
+                            {"role": ("assistant" if m.get("role") == "assistant" else "user"), "content": m["content"]}
+                            for m in messages
+                            if m.get("role") != "system"
+                        ]
+                        headers = {
+                            "x-api-key": p["api_key"],
+                            "anthropic-version": "2023-06-01",
+                            "Content-Type": "application/json",
+                        }
+                        body: dict[str, Any] = {
+                            "model": model_id,
+                            "max_tokens": max_tokens or 8192,
+                            "temperature": temperature,
+                            "stream": True,
+                            "messages": user_msgs or [{"role": "user", "content": "你好"}],
+                        }
+                        if sys_parts:
+                            body["system"] = "\n\n".join(sys_parts)
+                        with client.stream("POST", url, headers=headers, json=body, timeout=240.0) as r:
+                            if r.status_code != 200:
+                                err_txt = r.read().decode("utf-8", errors="ignore")[:280]
+                                err_msg = f"{p['label']} 返回错误 ({r.status_code}): {err_txt}"
+                                if _is_retryable_http_error(r.status_code, err_txt):
+                                    raise _RetryableProviderError(err_msg, headers=r.headers, body_text=err_txt)
+                                raise LLMError(err_msg)
+                            for line in r.iter_lines():
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                raw_d = line[5:].strip()
+                                if not raw_d or raw_d == "[DONE]":
+                                    continue
+                                try:
+                                    ev = json.loads(raw_d)
+                                except Exception:
+                                    continue
+                                ev_type = ev.get("type")
+                                if ev_type == "message_start":
+                                    msg_meta = ev.get("message") or {}
+                                    if msg_meta.get("model"):
+                                        actual_model = str(msg_meta["model"]).strip()
+                                        usage.model = actual_model
+                                    u = msg_meta.get("usage") or {}
+                                    if u.get("input_tokens"):
+                                        usage.prompt_tokens = int(u["input_tokens"])
+                                elif ev_type == "content_block_delta":
+                                    delta = (ev.get("delta") or {}).get("text") or ""
+                                    if delta:
+                                        if not meta_sent:
+                                            yield _sse({"type": "meta", "model": f"{label_short}/{actual_model}"})
+                                            meta_sent = True
+                                        yielded_any = True
+                                        chunks.append(delta)
+                                        yield _sse({"type": "delta", "text": delta})
+                                elif ev_type == "message_delta":
+                                    u = ev.get("usage") or {}
+                                    if u.get("output_tokens"):
+                                        usage.completion_tokens = int(u["output_tokens"])
+                    else:
+                        url = base_url + "/chat/completions" if not base_url.endswith("/chat/completions") else base_url
+                        headers = {
+                            "Authorization": f"Bearer {p['api_key']}",
+                            "Content-Type": "application/json",
+                        }
+                        body = {
+                            "model": model_id,
+                            "messages": messages,
+                            "temperature": temperature,
+                            "stream": True,
+                            "stream_options": {"include_usage": True},
+                        }
+                        if max_tokens is not None:
+                            body["max_tokens"] = max_tokens
+
+                        def _consume_openai_stream(req_body: dict[str, Any]) -> Iterator[str]:
+                            nonlocal yielded_any, actual_model, meta_sent
+                            with client.stream("POST", url, headers=headers, json=req_body, timeout=240.0) as r:
+                                if r.status_code == 400 and "stream_options" in req_body:
+                                    req_body.pop("stream_options", None)
+                                    raise _StreamOptionsUnsupported()
+                                if r.status_code != 200:
+                                    err_txt = r.read().decode("utf-8", errors="ignore")[:280]
+                                    err_msg = f"{p['label']} 返回错误 ({r.status_code}): {err_txt}"
+                                    if _is_retryable_http_error(r.status_code, err_txt):
+                                        raise _RetryableProviderError(err_msg, headers=r.headers, body_text=err_txt)
+                                    raise LLMError(err_msg)
+                                for line in r.iter_lines():
+                                    if not line or not line.startswith("data:"):
+                                        continue
+                                    raw_d = line[5:].strip()
+                                    if not raw_d or raw_d == "[DONE]":
+                                        continue
+                                    try:
+                                        ev = json.loads(raw_d)
+                                    except Exception:
+                                        continue
+                                    ev_model = str(ev.get("model") or "").strip()
+                                    if ev_model:
+                                        actual_model = ev_model
+                                        usage.model = actual_model
+                                        if auto_fb_on_free and has_next and not yielded_any and is_downgraded_free_model(actual_model):
+                                            raise _DowngradedFreeModelError(actual_model)
+                                    u = ev.get("usage")
+                                    if isinstance(u, dict):
+                                        if u.get("prompt_tokens"):
+                                            usage.prompt_tokens = int(u["prompt_tokens"])
+                                        if u.get("completion_tokens"):
+                                            usage.completion_tokens = int(u["completion_tokens"])
+                                    choices = ev.get("choices") or []
+                                    if choices:
+                                        delta_obj = choices[0].get("delta") or {}
+                                        delta = delta_obj.get("content") or ""
+                                        if delta:
+                                            if not meta_sent:
+                                                yield _sse({"type": "meta", "model": f"{label_short}/{actual_model}"})
+                                                meta_sent = True
+                                            yielded_any = True
+                                            chunks.append(delta)
+                                            yield _sse({"type": "delta", "text": delta})
+
+                        try:
+                            yield from _consume_openai_stream(body)
+                        except _StreamOptionsUnsupported:
+                            yield from _consume_openai_stream(body)
+
+                    full_text = "".join(chunks).strip()
+                    if not full_text:
+                        raise LLMError("流式返回正文为空，请重试或切换模型。")
+
+                    _record_circuit_success(prov_key)
+                    model_tag = f"{label_short}/{actual_model}"
+                    if usage.prompt_tokens == 0:
+                        usage.prompt_tokens = max(1, int(prompt_chars * 0.65))
+                    if usage.completion_tokens == 0:
+                        usage.completion_tokens = max(1, int(len(full_text) * 0.65))
+                    usage.cost_cny = (
+                        usage.prompt_tokens * float(p.get("price_in", 0.0))
+                        + usage.completion_tokens * float(p.get("price_out", 0.0))
+                    ) / 1e6
+                    usage.ok = 1
+                    _record_usage(usage)
+
+                    if on_complete:
+                        try:
+                            on_complete(full_text, model_tag)
+                        except Exception as cb_err:
+                            log.warning("流式完成回调保存异常: %s", cb_err)
+
+                    yield _sse({
+                        "type": "done",
+                        "model": model_tag,
+                        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    })
+                    return
+                except _DowngradedFreeModelError as e:
+                    last_err = str(e)
+                    usage.model = e.actual_model
+                    usage.ok, usage.error = 0, f"{last_err}，已自动切换备用通道"[:500]
+                    _record_usage(usage)
+                    if not yielded_any and has_next:
+                        log.warning("流式通道 %s 被降级至 %s，自动切换备用通道 %s", prov_key, e.actual_model, candidates[idx + 1])
+                        break
+                    yield _sse({"type": "error", "message": last_err})
+                    return
+                except _RetryableProviderError as e:
+                    last_err = str(e)
+                    if not yielded_any and attempt + 1 < max_attempts:
+                        wait_sec = _compute_retry_wait(e.headers, e.body_text, attempt)
+                        log.warning("流式通道 %s 瞬时繁忙（第 %d/%d 次），%.1fs 后重试: %s", prov_key, attempt + 1, max_attempts, wait_sec, e)
+                        time.sleep(wait_sec)
+                        continue
+                    _record_circuit_failure(prov_key, last_err)
+                    usage.ok, usage.error = 0, last_err[:500]
+                    _record_usage(usage)
+                    if not yielded_any and has_next:
+                        log.warning("流式通道 %s 繁忙，切换备用通道 %s", prov_key, candidates[idx + 1])
+                        break
+                    yield _sse({"type": "error", "message": last_err})
+                    return
+                except httpx.HTTPError as e:
+                    last_err = f"调用 {p['label']} 流式网络/代理异常：{e}"
+                    if (
+                        p.get("proxy_mode") == "auto"
+                        and not global_proxy
+                        and not force_sys_proxy
+                        and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
+                    ):
+                        force_sys_proxy = True
+                    use_ephemeral = True
+                    if not yielded_any and attempt + 1 < max_attempts:
+                        wait_sec = _compute_retry_wait(None, str(e), attempt)
+                        log.warning("流式通道 %s 网络/代理瞬断（第 %d/%d 次），%.1fs 后换新连接重试: %s", prov_key, attempt + 1, max_attempts, wait_sec, e)
+                        time.sleep(wait_sec)
+                        continue
+                    _record_circuit_failure(prov_key, last_err)
+                    usage.ok, usage.error = 0, last_err[:500]
+                    _record_usage(usage)
+                    if not yielded_any and has_next:
+                        break
+                    yield _sse({"type": "error", "message": last_err})
+                    return
+                except LLMError as e:
+                    last_err = str(e)
+                    usage.ok, usage.error = 0, last_err[:500]
+                    _record_usage(usage)
+                    if not yielded_any and has_next:
+                        break
+                    yield _sse({"type": "error", "message": last_err})
+                    return
+                except Exception as e:  # noqa: BLE001
+                    last_err = f"调用 {p['label']} 流式异常：{e}"
+                    _record_circuit_failure(prov_key, last_err)
+                    usage.ok, usage.error = 0, last_err[:500]
+                    _record_usage(usage)
+                    if not yielded_any and has_next:
+                        break
+                    yield _sse({"type": "error", "message": last_err})
+                    return
+                finally:
+                    if ephemeral_cli is not None:
+                        try:
+                            ephemeral_cli.close()
+                        except Exception:
+                            pass
+
+        yield _sse({"type": "error", "message": last_err})
+
+    return _gen()

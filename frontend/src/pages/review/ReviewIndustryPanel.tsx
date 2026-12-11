@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Badge, Card, Col, Row, Space, Spin, Table, Typography } from 'antd';
+import { Badge, Card, Col, Row, Space, Spin, Table, Tag, Tooltip, Typography } from 'antd';
 import { FireOutlined } from '@ant-design/icons';
 import { apiFetch, fmtNum, fmtPct, pctColor } from '../../api';
 import { StockHoverMiniChart } from '../../components/StockHoverMiniChart';
@@ -122,8 +122,61 @@ export const ReviewIndustryPanel: React.FC<ReviewIndustryPanelProps> = ({ mainTh
           },
         }}
         columns={[
-          { title: '领涨行业', dataIndex: 'name', render: (t: string) => <b>{t}</b> },
-          { title: '涨跌幅', dataIndex: 'pct', align: 'right', render: (v: number) => <b style={{ color: pctColor(v) }}>{fmtPct(v)}</b> },
+          {
+            title: '领涨行业（同花顺）',
+            dataIndex: 'name',
+            render: (t: string, r: any) => (
+              <Space direction="vertical" size={2}>
+                <b>{t}</b>
+                {r.persistence_tag && (
+                  <Tag color={r.persistence_color || 'default'} style={{ fontSize: 10.5, margin: 0, lineHeight: '16px', padding: '0 4px' }}>
+                    {r.persistence_tag}
+                  </Tag>
+                )}
+              </Space>
+            ),
+          },
+          {
+            title: '近5日持续性热力',
+            dataIndex: 'days_5d',
+            align: 'center',
+            render: (days: any[]) => {
+              if (!Array.isArray(days) || days.length === 0) return <Text type="secondary" style={{ fontSize: 11 }}>--</Text>;
+              return (
+                <Space size={3}>
+                  {days.map((d: any, i: number) => {
+                    const p = Number(d.pct || 0);
+                    const bg =
+                      p >= 2.0
+                        ? '#cf1322'
+                        : p > 0.05
+                        ? '#ff7875'
+                        : p <= -2.0
+                        ? '#15803d'
+                        : p < -0.05
+                        ? '#86efac'
+                        : '#cbd5e1';
+                    return (
+                      <Tooltip key={i} title={`${d.full_date || d.date}：${fmtPct(p)}${d.amount_yi ? ` · 成交${d.amount_yi}亿` : ''}`}>
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            width: 13,
+                            height: 16,
+                            borderRadius: 3,
+                            background: bg,
+                            border: i === days.length - 1 ? '1.5px solid #0f172a' : 'none',
+                            cursor: 'pointer',
+                          }}
+                        />
+                      </Tooltip>
+                    );
+                  })}
+                </Space>
+              );
+            },
+          },
+          { title: '今日涨幅', dataIndex: 'pct', align: 'right', render: (v: number) => <b style={{ color: pctColor(v) }}>{fmtPct(v)}</b> },
           { title: '净流入(亿)', dataIndex: 'net_inflow_yi', align: 'right', render: (v: number) => (v !== null ? `${v > 0 ? '+' : ''}${v}` : '--') },
         ]}
       />

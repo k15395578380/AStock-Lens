@@ -1,15 +1,111 @@
-// 统一后端 API 请求封装与 A 股红涨绿跌格式化工具
+// 统一后端 API 请求封装、内存 SWR 缓存与请求去重、A 股红涨绿跌格式化工具
+
+const _getCache = new Map<string, { data: any; ts: number }>();
+const _inflight = new Map<string, Promise<any>>();
+
+export function getCachedApi<T = any>(url: string, maxAgeMs = 10 * 60_000): { data: T; ageMs: number } | null {
+  const hit = _getCache.get(url);
+  if (!hit) return null;
+  const ageMs = Date.now() - hit.ts;
+  if (ageMs > maxAgeMs) {
+    _getCache.delete(url);
+    return null;
+  }
+  return { data: hit.data as T, ageMs };
+}
+
+export function invalidateApiCache(prefix?: string): void {
+  if (!prefix) {
+    _getCache.clear();
+    return;
+  }
+  for (const k of Array.from(_getCache.keys())) {
+    if (k.startsWith(prefix)) _getCache.delete(k);
+  }
+}
 
 export async function apiFetch<T = any>(url: string, options?: RequestInit): Promise<T> {
+  const method = (options?.method || 'GET').toUpperCase();
+  const isGet = method === 'GET';
+
+  if (isGet) {
+    // /api/health 30 秒内直接复用内存缓存，避免切页重复请求
+    if (url === '/api/health') {
+      const hit = getCachedApi<T>(url, 30_000);
+      if (hit) return hit.data;
+    }
+    const pending = _inflight.get(url);
+    if (pending) return pending as Promise<T>;
+  }
+
+  const run = (async (): Promise<T> => {
+    const res = await fetch(url, {
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options?.headers || {}),
+      },
+      ...options,
+    });
+    if (!res.ok) {
+      let errMsg = `请求失败 (${res.status})`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.detail) {
+          errMsg = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
+        }
+      } catch {
+        // ignore
+      }
+      throw new Error(errMsg);
+    }
+    const data: T = await res.json();
+    if (isGet) {
+      const now = Date.now();
+      if (!url.includes('force=true')) {
+        _getCache.set(url, { data, ts: now });
+      } else {
+        // 强制刷新成功后，同步回填对应的非强制缓存键，切页回来 0ms 展示最新数据
+        _getCache.set(url.replace('force=true', 'force=false'), { data, ts: now });
+      }
+    } else {
+      // 写操作自动清理同前缀缓存，防止页面展示过期状态
+      const segs = url.split('?')[0].split('/').filter(Boolean);
+      if (segs.length >= 2) {
+        const prefix = `/${segs[0]}/${segs[1]}`;
+        invalidateApiCache(prefix);
+        if (prefix === '/api/settings') invalidateApiCache('/api/health');
+      }
+    }
+    return data;
+  })();
+
+  if (isGet) {
+    _inflight.set(url, run);
+    run.finally(() => {
+      if (_inflight.get(url) === run) _inflight.delete(url);
+    });
+  }
+  return run;
+}
+
+export interface StreamCallbacks {
+  onMeta?: (model: string) => void;
+  onDelta: (chunk: string, accumulated: string) => void;
+  onDone?: (meta: { model?: string; updated_at?: string }) => void;
+}
+
+export async function apiStreamPost(
+  url: string,
+  payload: Record<string, any>,
+  callbacks: StreamCallbacks,
+): Promise<{ content: string; model: string; updated_at: string }> {
   const res = await fetch(url, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options?.headers || {}),
-    },
-    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    let errMsg = `请求失败 (${res.status})`;
+  if (!res.ok || !res.body) {
+    let errMsg = `流式请求失败 (${res.status})`;
     try {
       const errJson = await res.json();
       if (errJson?.detail) {
@@ -20,12 +116,58 @@ export async function apiFetch<T = any>(url: string, options?: RequestInit): Pro
     }
     throw new Error(errMsg);
   }
-  return res.json();
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let accumulated = '';
+  let model = '';
+  let updatedAt = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop() || '';
+    for (const block of parts) {
+      const line = block.trim();
+      if (!line.startsWith('data:')) continue;
+      const rawJson = line.slice(5).trim();
+      if (!rawJson) continue;
+      let ev: any = null;
+      try {
+        ev = JSON.parse(rawJson);
+      } catch {
+        continue;
+      }
+      if (ev.type === 'meta') {
+        model = ev.model || model;
+        callbacks.onMeta?.(model);
+      } else if (ev.type === 'delta') {
+        const chunk = ev.text || '';
+        accumulated += chunk;
+        callbacks.onDelta(chunk, accumulated);
+      } else if (ev.type === 'done') {
+        model = ev.model || model;
+        updatedAt = ev.updated_at || '';
+        callbacks.onDone?.({ model, updated_at: updatedAt });
+      } else if (ev.type === 'error') {
+        throw new Error(ev.message || 'AI 流式生成中断');
+      }
+    }
+  }
+
+  return { content: accumulated, model, updated_at: updatedAt };
 }
 
-export const A_UP_COLOR = '#cf1322';
-export const A_DOWN_COLOR = '#1f8f4e';
-export const A_FLAT_COLOR = '#64748b';
+export const A_UP_COLOR = '#C92A2A';
+export const A_DOWN_COLOR = '#18794E';
+export const A_FLAT_COLOR = '#64748B';
+export const A_UP_COLOR_DARK = '#F26363';
+export const A_DOWN_COLOR_DARK = '#3DD68C';
+export const A_UP_BAR = '#D9383A';
+export const A_DOWN_BAR = '#1E9E63';
 
 export function pctColor(val: number | null | undefined): string {
   if (val === null || val === undefined || Number.isNaN(val)) return A_FLAT_COLOR;

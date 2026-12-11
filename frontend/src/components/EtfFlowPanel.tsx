@@ -15,8 +15,9 @@ import {
   message,
 } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
-import ReactECharts from 'echarts-for-react';
-import { apiFetch } from '../api';
+import ReactEChart from './ReactEChart';
+import { A_DOWN_COLOR, A_UP_COLOR, apiFetch, fmtPct, pctColor } from '../api';
+import { StockHoverMiniChart } from './StockHoverMiniChart';
 
 const DEFAULT_ETF_OPTIONS = [
   { value: '510300', label: '510300 华泰柏瑞沪深300ETF' },
@@ -99,14 +100,14 @@ export const EtfFlowPanel: React.FC = () => {
         type: 'line',
         showSymbol: false,
         data: series.map((x) => x.shares_yi),
-        lineStyle: { width: 2.5, color: '#cf1322' },
-        itemStyle: { color: '#cf1322' },
-        areaStyle: { color: 'rgba(207, 19, 34, 0.08)' },
+        lineStyle: { width: 2.5, color: A_UP_COLOR },
+        itemStyle: { color: A_UP_COLOR },
+        areaStyle: { color: 'rgba(201, 42, 42, 0.08)' },
         markPoint: {
           symbolSize: 36,
           data: [
             { type: 'max', name: '峰值', label: { formatter: '峰 {c}' } },
-            { type: 'min', name: '谷底', label: { formatter: '谷 {c}' }, itemStyle: { color: '#16a34a' } },
+            { type: 'min', name: '谷底', label: { formatter: '谷 {c}' }, itemStyle: { color: A_DOWN_COLOR } },
           ],
         },
       },
@@ -160,7 +161,7 @@ export const EtfFlowPanel: React.FC = () => {
     >
       <Row gutter={[16, 16]}>
         <Col xs={24} lg={15}>
-          <ReactECharts option={option} notMerge={true} style={{ height: 340 }} />
+          <ReactEChart option={option} notMerge={true} style={{ height: 340 }} />
           <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
             {(data.etf_list || []).map((it: any) => (
               <Tag
@@ -182,10 +183,10 @@ export const EtfFlowPanel: React.FC = () => {
               </div>
               <Row gutter={[10, 10]}>
                 <Col span={12}>
-                  <Statistic title={`份额峰值 (${stats.peak_date})`} value={stats.peak_shares_yi} suffix="亿份" valueStyle={{ fontSize: 18, color: '#cf1322' }} />
+                  <Statistic title={`份额峰值 (${stats.peak_date})`} value={stats.peak_shares_yi} suffix="亿份" valueStyle={{ fontSize: 18, color: A_UP_COLOR }} />
                 </Col>
                 <Col span={12}>
-                  <Statistic title={`峰后谷底 (${stats.trough_date})`} value={stats.trough_shares_yi} suffix="亿份" valueStyle={{ fontSize: 18, color: '#16a34a' }} />
+                  <Statistic title={`峰后谷底 (${stats.trough_date})`} value={stats.trough_shares_yi} suffix="亿份" valueStyle={{ fontSize: 18, color: A_DOWN_COLOR }} />
                 </Col>
                 <Col span={12}>
                   <Statistic title={`最新份额 (${stats.latest_date})`} value={stats.latest_shares_yi} suffix="亿份" valueStyle={{ fontSize: 18, color: '#0f172a' }} />
@@ -195,7 +196,7 @@ export const EtfFlowPanel: React.FC = () => {
                 </Col>
               </Row>
               <div style={{ marginTop: 10, fontSize: 12, color: '#475569' }}>
-                峰后回落：<b>{stats.drop_from_peak_pct}%</b> ｜ 谷底回升：<b style={{ color: '#cf1322' }}>+{stats.rebound_from_trough_pct}%</b>
+                峰后回落：<b>{stats.drop_from_peak_pct}%</b> ｜ 谷底回升：<b style={{ color: A_UP_COLOR }}>+{stats.rebound_from_trough_pct}%</b>
               </div>
             </Card>
 
@@ -214,6 +215,52 @@ export const EtfFlowPanel: React.FC = () => {
           </Space>
         </Col>
       </Row>
+
+      {Array.isArray(data.cross_market_spot) && data.cross_market_spot.length > 0 && (
+        <Card
+          size="small"
+          type="inner"
+          style={{ marginTop: 14 }}
+          title="⚡ 沪深全市场代表性宽基 ETF 实时量价与活跃度对照（补充深市创业板 / 沪深300 / 中证1000）"
+        >
+          <Row gutter={[10, 10]}>
+            {data.cross_market_spot.map((etf: any) => (
+              <Col xs={12} sm={8} md={6} lg={4} key={etf.code}>
+                <div
+                  style={{
+                    background: '#f8fafc',
+                    border: '1px solid #e2e8f0',
+                    borderRadius: 8,
+                    padding: '8px 10px',
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <Tag color={etf.market === '深市' ? 'purple' : 'blue'} style={{ fontSize: 10.5, margin: 0, padding: '0 4px' }}>
+                      {etf.market}
+                    </Tag>
+                    <span style={{ color: '#64748b', fontSize: 11 }}>{etf.code}</span>
+                  </div>
+                  <div style={{ marginTop: 4, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    <StockHoverMiniChart code={etf.code} name={etf.name}>
+                      <span style={{ cursor: 'pointer', color: '#0f172a' }}>{etf.name}</span>
+                    </StockHoverMiniChart>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4 }}>
+                    <b style={{ color: pctColor(etf.pct) }}>{fmtPct(etf.pct)}</b>
+                    <span style={{ color: '#475569', fontSize: 11.5 }}>{etf.amount_yi ? `${etf.amount_yi}亿` : '--'}</span>
+                  </div>
+                  {etf.vol_ratio !== null && etf.vol_ratio !== undefined && (
+                    <div style={{ fontSize: 11, color: etf.vol_ratio >= 1.8 ? '#cf1322' : '#64748b', marginTop: 2 }}>
+                      量比：{etf.vol_ratio}x
+                    </div>
+                  )}
+                </div>
+              </Col>
+            ))}
+          </Row>
+        </Card>
+      )}
     </Card>
   );
 };

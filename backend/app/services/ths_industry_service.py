@@ -1,14 +1,22 @@
 """同花顺行业成分股本地映射与行情聚合服务（读取 data/ths_industry_stocks.csv）。"""
 from __future__ import annotations
 
+import concurrent.futures
 import csv
+import logging
 import os
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ..datasource.akshare_source import source
+import akshare as ak
+import pandas as pd
+
+from ..datasource.akshare_source import source, tracked_call
 from . import cache
 from .utils import clean_json, safe_round
+
+log = logging.getLogger(__name__)
 
 _DATA_CSV = Path(__file__).resolve().parents[3] / "data" / "ths_industry_stocks.csv"
 _CACHE_STATE: dict[str, Any] = {"mtime": None, "by_l2": {}, "by_l3": {}, "by_code": {}, "total": 0}
@@ -96,7 +104,7 @@ def get_ths_industry_stocks(industry_name: str, limit: int = 30) -> dict[str, An
         df = source.spot_quotes(codes)
         items: list[dict[str, Any]] = []
         if df is not None and not df.empty:
-            for _, r in df.iterrows():
+            for r in df.to_dict("records"):
                 code = str(r.get("code") or "").zfill(6)
                 meta = sub_map.get(code, {})
                 amt = r.get("amount")
@@ -126,3 +134,123 @@ def get_ths_industry_stocks(industry_name: str, limit: int = 30) -> dict[str, An
         "items": all_items[:limit],
         "error": None,
     })
+
+
+def _classify_persistence_label(days: list[dict[str, Any]]) -> dict[str, str]:
+    """根据近 5 日同花顺行业涨跌幅序列给出客观持续性状态标签（防电风扇一日游）。"""
+    if not days:
+        return {"tag": "--", "color": "default"}
+    pcts = [float(d.get("pct") or 0.0) for d in days]
+    today_p = pcts[-1]
+    prev_pcts = pcts[:-1]
+
+    # 计算末尾连阳天数
+    up_streak = 0
+    for p in reversed(pcts):
+        if p > 0.05:
+            up_streak += 1
+        else:
+            break
+
+    cum_5d = round(sum(pcts), 2)
+    if up_streak >= 3:
+        return {"tag": f"🔥 {up_streak}连阳主升({cum_5d:+.1f}%)", "color": "red"}
+    if today_p > 0.3 and len(prev_pcts) >= 2 and prev_pcts[-1] < -0.15 and sum(1 for x in prev_pcts[-3:] if x > 0.2) >= 1:
+        return {"tag": f"🔄 分歧后回流({cum_5d:+.1f}%)", "color": "volcano"}
+    if today_p > 0.5 and prev_pcts and all(x <= 0.1 for x in prev_pcts[-3:]):
+        return {"tag": "⚡ 超跌首日反抽", "color": "gold"}
+    if up_streak == 2:
+        return {"tag": f"📈 2连阳延续({cum_5d:+.1f}%)", "color": "orange"}
+    if today_p < -0.3 and len(prev_pcts) >= 1 and prev_pcts[-1] > 0.8:
+        return {"tag": "💧 冲高次日兑现", "color": "green"}
+    return {"tag": f"〰️ 5日累计 {cum_5d:+.1f}%", "color": "blue" if cum_5d >= 0 else "default"}
+
+
+def _fetch_single_ths_board_5d(board_name: str, end_date_str: str) -> list[dict[str, Any]]:
+    """拉取单个同花顺一级/二级行业指数近 5 个交易日逐日涨跌幅（严格同花顺同源口径）。"""
+    cache_key = f"ths_ind_5d:{board_name}:{end_date_str}"
+
+    def _load() -> list[dict[str, Any]]:
+        end_dt = datetime.strptime(end_date_str[:10], "%Y-%m-%d")
+        start_s = (end_dt - timedelta(days=22)).strftime("%Y%m%d")
+        end_s = end_dt.strftime("%Y%m%d")
+        df = tracked_call(
+            "行业日线指数(同花顺)",
+            lambda: ak.stock_board_industry_index_ths(symbol=board_name, start_date=start_s, end_date=end_s),
+            retries=0,
+        )
+        if df is None or df.empty:
+            return []
+        c_dt = next((c for c in df.columns if "日期" in str(c)), "日期")
+        c_close = next((c for c in df.columns if "收盘" in str(c)), "收盘价")
+        c_amt = next((c for c in df.columns if "成交额" in str(c)), None)
+        work = pd.DataFrame({
+            "date": pd.to_datetime(df[c_dt]).dt.strftime("%Y-%m-%d"),
+            "close": pd.to_numeric(df[c_close], errors="coerce"),
+            "amount_yi": (pd.to_numeric(df[c_amt], errors="coerce") / 1e8) if c_amt else None,
+        }).dropna(subset=["date", "close"]).sort_values("date").reset_index(drop=True)
+        work["pct"] = work["close"].pct_change() * 100.0
+        tail5 = work.tail(5)
+        out: list[dict[str, Any]] = []
+        for _, r in tail5.iterrows():
+            pv = safe_round(r.get("pct"), 2)
+            if pv is None:
+                continue
+            out.append({
+                "date": str(r["date"])[5:],
+                "full_date": str(r["date"]),
+                "pct": pv,
+                "amount_yi": safe_round(r.get("amount_yi"), 1),
+            })
+        return out
+
+    try:
+        return cache.cached(cache_key, ttl=1800, fn=_load) or []
+    except Exception as e:
+        log.debug("同花顺行业 %s 近5日序列获取跳过: %s", board_name, e)
+        return []
+
+
+def enrich_industries_with_5d_persistence(
+    boards: list[dict[str, Any]],
+    ref_date: str,
+    max_boards: int = 8,
+) -> list[dict[str, Any]]:
+    """为领涨行业列表并发挂载近 5 日同花顺行业逐日涨跌热力条与持续性标签。"""
+    if not boards:
+        return boards
+    targets = boards[:max_boards]
+    names = [str(b.get("name") or "").strip() for b in targets if b.get("name")]
+
+    series_by_name: dict[str, list[dict[str, Any]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {nm: pool.submit(_fetch_single_ths_board_5d, nm, ref_date) for nm in names}
+        for nm, fut in futs.items():
+            try:
+                series_by_name[nm] = fut.result(timeout=8) or []
+            except Exception:
+                series_by_name[nm] = []
+
+    enriched: list[dict[str, Any]] = []
+    for idx, b in enumerate(boards):
+        item = dict(b)
+        nm = str(item.get("name") or "").strip()
+        if idx < max_boards and nm in series_by_name and series_by_name[nm]:
+            days = list(series_by_name[nm])
+            # 若当日盘中/收盘最新涨跌幅已出且同花顺日线末尾尚未推进到 ref_date，用最新同源实时涨跌幅补齐今日格
+            if days and days[-1]["full_date"] < ref_date and item.get("pct") is not None:
+                days = (days + [{
+                    "date": ref_date[5:],
+                    "full_date": ref_date,
+                    "pct": item["pct"],
+                    "amount_yi": item.get("amount_yi"),
+                }])[-5:]
+            elif days and days[-1]["full_date"] == ref_date and item.get("pct") is not None:
+                days[-1]["pct"] = item["pct"]
+            meta = _classify_persistence_label(days)
+            item["days_5d"] = days
+            item["persistence_tag"] = meta["tag"]
+            item["persistence_color"] = meta["color"]
+            item["cum_5d_pct"] = round(sum(float(d.get("pct") or 0.0) for d in days), 2)
+        enriched.append(item)
+    return enriched

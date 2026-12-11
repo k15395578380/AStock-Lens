@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Alert, Button, Card, Col, Empty, Row, Space, Spin, Table, Tag, Typography } from 'antd';
-import ReactECharts from 'echarts-for-react';
+import ReactEChart from '../../components/ReactEChart';
 import { A_DOWN_COLOR, A_UP_COLOR, apiFetch, fmtNum, fmtPct, pctColor } from '../../api';
 import { StockHoverMiniChart } from '../../components/StockHoverMiniChart';
 
@@ -134,7 +134,7 @@ export const IntradayIndexDrivers: React.FC<IntradayIndexDriversProps> = ({
               <Spin size="small" tip="加载分时走势..." />
             </div>
           ) : idxCurve?.points?.length > 1 ? (
-            <ReactECharts
+            <ReactEChart
               style={{ height: 160 }}
               option={{
                 grid: { left: 48, right: 16, top: 12, bottom: 22 },

@@ -14,7 +14,7 @@ import {
   message,
 } from 'antd';
 import { MailOutlined, ReloadOutlined, SaveOutlined, SendOutlined, SoundOutlined } from '@ant-design/icons';
-import { apiFetch } from '../api';
+import { apiFetch, getCachedApi } from '../api';
 import { WatchdogBanner, WatchdogTag } from '../components/WatchdogBanner';
 import { MorningClientCard } from './morning/MorningClientCard';
 import { MorningNewsPool } from './morning/MorningNewsPool';
@@ -41,31 +41,63 @@ export const MorningBriefPage: React.FC = () => {
   const [aiCardNews, setAiCardNews] = useState<any[] | null>(null);
   const [aiLoading, setAiLoading] = useState<boolean>(false);
   const [emailSending, setEmailSending] = useState<boolean>(false);
-  const [viewInterpretation, setViewInterpretation] = useState<string>('');
-  const [viewOptimistic, setViewOptimistic] = useState<string>('');
-  const [viewBase, setViewBase] = useState<string>('');
-  const [viewCautious, setViewCautious] = useState<string>('');
+  const [stageVerdict, setStageVerdict] = useState<string>('');
+  const [keyVariables, setKeyVariables] = useState<string>('');
+  const [watchSignalsText, setWatchSignalsText] = useState<string>('');
   const [polishingViewpoint, setPolishingViewpoint] = useState<boolean>(false);
   const pollTimerRef = React.useRef<number | null>(null);
+  const scenarioSaveTimerRef = React.useRef<number | null>(null);
 
-  const syncViewpointToWechat = (interp: string, opt: string, base: string, caut: string) => {
+  const parseSignals = (txt: string): string[] =>
+    txt
+      .split('\n')
+      .map((s) => s.replace(/^[\d①②③④•·.\s、]+/, '').trim())
+      .filter(Boolean)
+      .slice(0, 3);
+
+  const syncVerdictToWechat = (verdict: string, vars: string, signalsTxt: string) => {
     setWechatCopy((prev) => {
       if (!prev) return prev;
       let next = prev;
-      if (interp && /📊 【市场传导解读】\n[^\n]*/.test(next)) {
-        next = next.replace(/(📊 【市场传导解读】\n)[^\n]*/, `$1${interp}`);
+      if (verdict && /🎯 【当前盘面定调】\n[\s\S]*?(?=\n\n⚡)/.test(next)) {
+        next = next.replace(/(🎯 【当前盘面定调】\n)[\s\S]*?(?=\n\n⚡)/, `$1${verdict}`);
       }
-      if (opt && /🟢 乐观情形：[^\n]*/.test(next)) {
-        next = next.replace(/🟢 乐观情形：[^\n]*/, `🟢 乐观情形：${opt}`);
+      if (vars && /⚡ 【今日核心变量】\n[\s\S]*?(?=\n\n👀)/.test(next)) {
+        next = next.replace(/(⚡ 【今日核心变量】\n)[\s\S]*?(?=\n\n👀)/, `$1${vars}`);
       }
-      if (base && /🟡 基准情形：[^\n]*/.test(next)) {
-        next = next.replace(/🟡 基准情形：[^\n]*/, `🟡 基准情形：${base}`);
-      }
-      if (caut && /🔴 审慎情形：[^\n]*/.test(next)) {
-        next = next.replace(/🔴 审慎情形：[^\n]*/, `🔴 审慎情形：${caut}`);
+      const sigs = parseSignals(signalsTxt);
+      if (sigs.length > 0 && /👀 【关键观察与应对路标】\n[\s\S]*?(?=\n\n📰)/.test(next)) {
+        const formatted = sigs.map((s, idx) => `${idx + 1}. ${s}`).join('\n');
+        next = next.replace(/(👀 【关键观察与应对路标】\n)[\s\S]*?(?=\n\n📰)/, `$1${formatted}`);
       }
       return next;
     });
+  };
+
+  const applyWorkspaceData = (res: any, silent: boolean) => {
+    setWs(res);
+    const cfg = res.config || {};
+    setColumnTitle(cfg.column_title || '盘前速递');
+    setAuthorTag(cfg.author_tag || '投研服务专席');
+    setAutoEmail(Boolean(cfg.auto_email_enabled));
+    setComplianceFooter(cfg.compliance_footer || '');
+
+    const allNews: any[] = res.overnight_news || [];
+    const availableIds = new Set(allNews.map((n: any) => n.id));
+    const keptIds = selectedNewsIds.filter((id) => availableIds.has(id));
+    const defIds = allNews.filter((n: any) => n.default_selected).map((n: any) => n.id);
+    setSelectedNewsIds(keptIds.length > 0 ? keptIds : defIds);
+
+    setWechatCopy(res.drafts?.wechat_short || '');
+    setDividendScript(res.drafts?.dividend_client_script || '');
+    setGrowthScript(res.drafts?.growth_client_script || '');
+    if (!silent) {
+      const spec = res.drafts?.card_spec || {};
+      setStageVerdict(spec.stage_verdict || '');
+      setKeyVariables(spec.key_variables || '');
+      setWatchSignalsText((spec.watch_signals || []).join('\n'));
+    }
+    setAiCardNews(null);
   };
 
   const loadWorkspace = async (force = false, silent = false, pollAttempt = 0) => {
@@ -73,41 +105,32 @@ export const MorningBriefPage: React.FC = () => {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
-    if (!silent) setLoading(true);
-    try {
-      const res = await apiFetch(`/api/morning-brief?force=${force ? 'true' : 'false'}`);
-      setWs(res);
-      const cfg = res.config || {};
-      setColumnTitle(cfg.column_title || '盘前速递');
-      setAuthorTag(cfg.author_tag || '投研服务专席');
-      setAutoEmail(Boolean(cfg.auto_email_enabled));
-      setComplianceFooter(cfg.compliance_footer || '');
-
-      const allNews: any[] = res.overnight_news || [];
-      const availableIds = new Set(allNews.map((n: any) => n.id));
-      const keptIds = selectedNewsIds.filter((id) => availableIds.has(id));
-      const defIds = allNews.filter((n: any) => n.default_selected).map((n: any) => n.id);
-      setSelectedNewsIds(keptIds.length > 0 ? keptIds : defIds);
-
-      setWechatCopy(res.drafts?.wechat_short || '');
-      setDividendScript(res.drafts?.dividend_client_script || '');
-      setGrowthScript(res.drafts?.growth_client_script || '');
-      if (!silent) {
-        const spec = res.drafts?.card_spec || {};
-        const scs: any[] = spec.scenarios || [];
-        setViewInterpretation(spec.interpretation || '');
-        setViewOptimistic(scs[0]?.desc || '');
-        setViewBase(scs[1]?.desc || '');
-        setViewCautious(scs[2]?.desc || '');
+    const url = `/api/morning-brief?force=${force ? 'true' : 'false'}`;
+    let hasSwrCache = false;
+    if (!force && !silent) {
+      const cached = getCachedApi(url);
+      if (cached) {
+        hasSwrCache = true;
+        applyWorkspaceData(cached.data, false);
+        setLoading(false);
+        if (cached.ageMs < 60_000 && !cached.data?.ai_pending) {
+          return;
+        }
       }
-      setAiCardNews(null);
-      if (res?.ai_pending && pollAttempt < 2) {
+    }
+    if (!silent && !hasSwrCache) setLoading(true);
+    try {
+      const res = await apiFetch(url);
+      applyWorkspaceData(res, silent || hasSwrCache);
+      if (res?.ai_pending && pollAttempt < 1) {
         pollTimerRef.current = window.setTimeout(() => {
-          loadWorkspace(false, true, pollAttempt + 1);
-        }, 4500);
+          if (document.visibilityState === 'visible') {
+            loadWorkspace(false, true, pollAttempt + 1);
+          }
+        }, 8000);
       }
     } catch (e: any) {
-      if (!silent) message.error(e.message || '加载盘前对客工作台失败');
+      if (!silent && !hasSwrCache) message.error(e.message || '加载盘前对客工作台失败');
     } finally {
       if (!silent) setLoading(false);
     }
@@ -168,7 +191,12 @@ export const MorningBriefPage: React.FC = () => {
       if (Array.isArray(res.card_news) && res.card_news.length > 0) {
         setAiCardNews(res.card_news);
       }
-      message.success(`已由 ${res.model || 'AI'} 基于勾选资讯定制对客话术`);
+      if (res.stage_verdict) setStageVerdict(res.stage_verdict);
+      if (res.key_variables) setKeyVariables(res.key_variables);
+      if (Array.isArray(res.watch_signals) && res.watch_signals.length > 0) {
+        setWatchSignalsText(res.watch_signals.join('\n'));
+      }
+      message.success(`已由 ${res.model || 'AI'} 同步生成对客晨报与长卡定调观察`);
     } catch (e: any) {
       message.warning(e.message || 'AI 润色生成失败');
     } finally {
@@ -176,16 +204,26 @@ export const MorningBriefPage: React.FC = () => {
     }
   };
 
-  const handleChangeViewpoint = (field: 'interpretation' | 'optimistic' | 'base' | 'cautious', val: string) => {
-    const nextInterp = field === 'interpretation' ? val : viewInterpretation;
-    const nextOpt = field === 'optimistic' ? val : viewOptimistic;
-    const nextBase = field === 'base' ? val : viewBase;
-    const nextCaut = field === 'cautious' ? val : viewCautious;
-    if (field === 'interpretation') setViewInterpretation(val);
-    if (field === 'optimistic') setViewOptimistic(val);
-    if (field === 'base') setViewBase(val);
-    if (field === 'cautious') setViewCautious(val);
-    syncViewpointToWechat(nextInterp, nextOpt, nextBase, nextCaut);
+  const handleChangeViewpoint = (field: 'stage_verdict' | 'key_variables' | 'watch_signals', val: string) => {
+    const nextVerdict = field === 'stage_verdict' ? val : stageVerdict;
+    const nextVars = field === 'key_variables' ? val : keyVariables;
+    const nextSignalsTxt = field === 'watch_signals' ? val : watchSignalsText;
+    if (field === 'stage_verdict') setStageVerdict(val);
+    if (field === 'key_variables') setKeyVariables(val);
+    if (field === 'watch_signals') setWatchSignalsText(val);
+    syncVerdictToWechat(nextVerdict, nextVars, nextSignalsTxt);
+    if (scenarioSaveTimerRef.current) window.clearTimeout(scenarioSaveTimerRef.current);
+    scenarioSaveTimerRef.current = window.setTimeout(() => {
+      apiFetch('/api/morning-brief/scenarios', {
+        method: 'PUT',
+        body: JSON.stringify({
+          date: ws?.today_date,
+          stage_verdict: nextVerdict,
+          key_variables: nextVars,
+          watch_signals: parseSignals(nextSignalsTxt),
+        }),
+      }).catch(() => {});
+    }, 900);
   };
 
   const handlePolishViewpoint = async () => {
@@ -194,22 +232,19 @@ export const MorningBriefPage: React.FC = () => {
       const res = await apiFetch('/api/morning-brief/polish-viewpoint', {
         method: 'POST',
         body: JSON.stringify({
-          interpretation: viewInterpretation,
-          optimistic: viewOptimistic,
-          base: viewBase,
-          cautious: viewCautious,
+          stage_verdict: stageVerdict,
+          key_variables: keyVariables,
+          watch_signals: parseSignals(watchSignalsText),
         }),
       });
-      const nextInterp = res.interpretation ?? viewInterpretation;
-      const nextOpt = res.optimistic ?? viewOptimistic;
-      const nextBase = res.base ?? viewBase;
-      const nextCaut = res.cautious ?? viewCautious;
-      setViewInterpretation(nextInterp);
-      setViewOptimistic(nextOpt);
-      setViewBase(nextBase);
-      setViewCautious(nextCaut);
-      syncViewpointToWechat(nextInterp, nextOpt, nextBase, nextCaut);
-      message.success(`已由 ${res.model || 'AI'} 完成观点与三态观察润色`);
+      const nextVerdict = res.stage_verdict ?? stageVerdict;
+      const nextVars = res.key_variables ?? keyVariables;
+      const nextSignalsTxt = Array.isArray(res.watch_signals) ? res.watch_signals.join('\n') : watchSignalsText;
+      setStageVerdict(nextVerdict);
+      setKeyVariables(nextVars);
+      setWatchSignalsText(nextSignalsTxt);
+      syncVerdictToWechat(nextVerdict, nextVars, nextSignalsTxt);
+      message.success(`已由 ${res.model || 'AI'} 完成阶段定调与观察信号润色`);
     } catch (e: any) {
       message.warning(e.message || 'AI 润色失败');
     } finally {
@@ -322,10 +357,9 @@ export const MorningBriefPage: React.FC = () => {
             onChangeDividendScript={setDividendScript}
             growthScript={growthScript}
             onChangeGrowthScript={setGrowthScript}
-            viewInterpretation={viewInterpretation}
-            viewOptimistic={viewOptimistic}
-            viewBase={viewBase}
-            viewCautious={viewCautious}
+            stageVerdict={stageVerdict}
+            keyVariables={keyVariables}
+            watchSignalsText={watchSignalsText}
             polishingViewpoint={polishingViewpoint}
             onChangeViewpoint={handleChangeViewpoint}
             onPolishViewpoint={handlePolishViewpoint}
