@@ -235,38 +235,49 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                     return clean_json(out)
 
     ttl_sec = 90 if (date_str == latest_td and phase["is_market_open"]) else 1800
+    # 仅在用户主动点击「刷新大盘数据」(force=True) 时绕过旧行情缓存，同时保留旧值作超时/断流兜底
+    use_force = bool(force)
 
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+    import time as _time
+    _t0 = _time.monotonic()
+    _deadline = _t0 + 6.5  # 全局并发抓取硬上限 6.5 秒（原逻辑 10 项串行 timeout=12s 最坏可卡 120s）
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=10)
     try:
-        f_idx = pool.submit(lambda: cache.cached("review:index_spot", ttl=ttl_sec, fn=source.index_spot))
-        f_ind = pool.submit(lambda: cache.cached("review:industry_boards", ttl=ttl_sec, fn=source.industry_boards))
-        f_con = pool.submit(lambda: cache.cached("review:concept_boards", ttl=ttl_sec, fn=source.concept_boards))
-        f_zt = pool.submit(lambda: cache.cached(f"review:zt:{date_str}", ttl=ttl_sec, fn=lambda: source.limit_up_pool(date_str)))
-        f_dt = pool.submit(lambda: cache.cached(f"review:dt:{date_str}", ttl=ttl_sec, fn=lambda: source.limit_down_pool(date_str)))
-        f_zb = pool.submit(lambda: cache.cached(f"review:zb:{date_str}", ttl=ttl_sec, fn=lambda: source.broken_pool(date_str)))
-        f_pzt = pool.submit(lambda: cache.cached(f"review:pzt:{date_str}", ttl=ttl_sec, fn=lambda: source.prev_limit_up_pool(date_str)))
-        f_act = pool.submit(lambda: cache.cached("review:activity", ttl=ttl_sec, fn=source.market_activity))
-        f_hsgt = pool.submit(lambda: cache.cached("review:hsgt", ttl=600, fn=source.hsgt_summary))
-        f_ff = pool.submit(lambda: cache.cached("review:ff_top", ttl=ttl_sec, fn=lambda: source.fund_flow_top(20)))
+        f_idx = pool.submit(lambda: cache.cached("review:index_spot", ttl=ttl_sec, fn=source.index_spot, force_refresh=use_force))
+        f_ind = pool.submit(lambda: cache.cached("review:industry_boards", ttl=ttl_sec, fn=source.industry_boards, force_refresh=use_force))
+        f_con = pool.submit(lambda: cache.cached("review:concept_boards", ttl=ttl_sec, fn=source.concept_boards, force_refresh=use_force))
+        f_zt = pool.submit(lambda: cache.cached(f"review:zt:{date_str}", ttl=ttl_sec, fn=lambda: source.limit_up_pool(date_str), force_refresh=use_force))
+        f_dt = pool.submit(lambda: cache.cached(f"review:dt:{date_str}", ttl=ttl_sec, fn=lambda: source.limit_down_pool(date_str), force_refresh=use_force))
+        f_zb = pool.submit(lambda: cache.cached(f"review:zb:{date_str}", ttl=ttl_sec, fn=lambda: source.broken_pool(date_str), force_refresh=use_force))
+        f_pzt = pool.submit(lambda: cache.cached(f"review:pzt:{date_str}", ttl=ttl_sec, fn=lambda: source.prev_limit_up_pool(date_str), force_refresh=use_force))
+        f_act = pool.submit(lambda: cache.cached("review:activity", ttl=ttl_sec, fn=source.market_activity, force_refresh=use_force))
+        f_hsgt = pool.submit(lambda: cache.cached("review:hsgt", ttl=600, fn=source.hsgt_summary, force_refresh=use_force))
+        f_ff = pool.submit(lambda: cache.cached("review:ff_top", ttl=ttl_sec, fn=lambda: source.fund_flow_top(20), force_refresh=use_force))
 
-        def _res(fut: concurrent.futures.Future, name: str) -> pd.DataFrame:
+        def _res(fut: concurrent.futures.Future, name: str, fallback_key: str) -> pd.DataFrame:
+            rem = max(0.05, _deadline - _time.monotonic())
             try:
-                r = fut.result(timeout=12)
+                r = fut.result(timeout=rem)
                 return r if isinstance(r, pd.DataFrame) else pd.DataFrame()
             except Exception as e:
+                stale = cache.get(fallback_key, allow_stale=True)
+                if isinstance(stale, pd.DataFrame) and not stale.empty:
+                    log.info("复盘子项 [%s] 超时/异常(%s)，已瞬时回退本地缓存", name, e)
+                    return stale
                 log.warning("复盘子项 [%s] 获取异常: %s", name, e)
                 return pd.DataFrame()
 
-        idx_df = _res(f_idx, "指数")
-        ind_df = _res(f_ind, "行业板块")
-        con_df = _res(f_con, "概念板块")
-        zt_df = _res(f_zt, "涨停池")
-        dt_df = _res(f_dt, "跌停池")
-        zb_df = _res(f_zb, "炸板池")
-        pzt_df = _res(f_pzt, "昨日涨停池")
-        act_df = _res(f_act, "赚钱效应")
-        hsgt_df = _res(f_hsgt, "沪深港通")
-        ff_df = _res(f_ff, "个股资金流")
+        idx_df = _res(f_idx, "指数", "review:index_spot")
+        ind_df = _res(f_ind, "行业板块", "review:industry_boards")
+        con_df = _res(f_con, "概念板块", "review:concept_boards")
+        zt_df = _res(f_zt, "涨停池", f"review:zt:{date_str}")
+        dt_df = _res(f_dt, "跌停池", f"review:dt:{date_str}")
+        zb_df = _res(f_zb, "炸板池", f"review:zb:{date_str}")
+        pzt_df = _res(f_pzt, "昨日涨停池", f"review:pzt:{date_str}")
+        act_df = _res(f_act, "赚钱效应", "review:activity")
+        hsgt_df = _res(f_hsgt, "沪深港通", "review:hsgt")
+        ff_df = _res(f_ff, "个股资金流", "review:ff_top")
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 

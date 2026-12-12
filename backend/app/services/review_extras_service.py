@@ -159,7 +159,7 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
 
     etf_summary: dict[str, Any] = {"available": False}
     try:
-        etf_res = get_etf_flow_overview(window="3m", force=False)
+        etf_res = get_etf_flow_overview(window="3m", force=False, include_spot=False)
         if etf_res.get("available"):
             stats = etf_res.get("stats") or {}
             series = etf_res.get("series") or []
@@ -193,13 +193,15 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         "sentiment_stage": sentiment.get("stage"),
         "etf_latest_diff_yi": etf_summary.get("latest_diff_yi") if etf_summary.get("available") else None,
     }
+    # 刷新大盘数据时禁止同步阻塞 LLM 归因（节省 8~25 秒 + 零 Token 浪费）；
+    # 若当日尚无归因缓存则自动后台异步补算，用户需要重算时点「重新归因盘面催化」即可。
     catalysts, catalyst_note, ai_pending = extract_market_catalysts_async(
         date_str=date_str,
         indices=indices,
         ind_top=ind_top,
         ind_bottom=ind_bottom,
-        force=force,
-        allow_sync_ai=force,
+        force=False,
+        allow_sync_ai=False,
         market_stats=market_stats_ctx,
     )
 

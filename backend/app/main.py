@@ -819,6 +819,7 @@ def api_system_status() -> dict[str, Any]:
         "datasource": source_health.snapshot(),
         "scheduler": get_scheduler_status(),
         "storage": market_store.storage_stats(),
+        "cache": cache.stats(),
         "ai_usage": llm.get_usage_summary(limit=15),
     }
 
@@ -831,10 +832,12 @@ def api_trigger_sync() -> dict[str, Any]:
 @app.post("/api/system/cache/clear")
 def api_clear_cache() -> dict[str, Any]:
     removed = cache.cleanup(max_age_days=0)
-    cache._mem.clear()
+    pruned = cache.prune_app_db_bloat(vacuum=True)
     return {
         "ok": True,
         "removed_files": removed,
+        "pruned_app_db": pruned,
+        "cache": cache.stats(),
         "storage": market_store.storage_stats(),
     }
 

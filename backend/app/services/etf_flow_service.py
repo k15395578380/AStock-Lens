@@ -162,7 +162,12 @@ def _fetch_etf_nav(fund_code: str = "510300") -> pd.DataFrame:
     return pd.DataFrame(columns=["date", "nav"])
 
 
-def get_etf_flow_overview(window: str = "1y", nav_code: str = "510300", force: bool = False) -> dict[str, Any]:
+def get_etf_flow_overview(
+    window: str = "1y",
+    nav_code: str = "510300",
+    force: bool = False,
+    include_spot: bool = True,
+) -> dict[str, Any]:
     """返回宽基 ETF 合计份额 vs 选定宽基 ETF 净值双轴观测数据及量化统计。"""
     target_nav_code = str(nav_code or "510300").strip().zfill(6)
     if target_nav_code not in SSE_BROAD_ETFS:
@@ -174,7 +179,11 @@ def get_etf_flow_overview(window: str = "1y", nav_code: str = "510300", force: b
         cache.set(f"macro:etf_nav:{target_nav_code}", None, -1)
 
     shares_map = cache.cached("macro:etf_flow_shares", ttl=3600, fn=lambda: _sync_sse_etf_history(force=force))
-    nav_df = cache.cached(f"macro:etf_nav:{target_nav_code}", ttl=3600, fn=lambda: _fetch_etf_nav(target_nav_code))
+    nav_df = (
+        cache.cached(f"macro:etf_nav:{target_nav_code}", ttl=3600, fn=lambda: _fetch_etf_nav(target_nav_code))
+        if include_spot
+        else pd.DataFrame(columns=["date", "nav"])
+    )
 
     if not shares_map:
         return clean_json({
@@ -245,25 +254,26 @@ def get_etf_flow_overview(window: str = "1y", nav_code: str = "510300", force: b
 
     # 补充沪深代表性核心宽基 ETF 实时量价矩阵（严格腾讯同源快照，不与上交所日频历史份额曲线混算）
     cross_market_spot: list[dict[str, Any]] = []
-    try:
-        spot_codes = ["510300", "510050", "510500", "512100", "588000"] + list(SZSE_CORE_BROAD_ETFS.keys())
-        all_names = {**SSE_BROAD_ETFS, **SZSE_CORE_BROAD_ETFS}
-        qdf = cache.cached("etf_flow:cross_spot", ttl=60, fn=lambda: source.spot_quotes(spot_codes))
-        if qdf is not None and not qdf.empty:
-            for _, r in qdf.iterrows():
-                c = str(r.get("code") or "").zfill(6)
-                amt = r.get("amount")
-                cross_market_spot.append({
-                    "code": c,
-                    "market": "深市" if c.startswith("159") else "沪市",
-                    "name": all_names.get(c) or str(r.get("name") or c),
-                    "price": round(float(r["price"]), 3) if pd.notna(r.get("price")) else None,
-                    "pct": round(float(r["pct"]), 2) if pd.notna(r.get("pct")) else None,
-                    "amount_yi": round(float(amt) / 1e8, 2) if pd.notna(amt) else None,
-                    "vol_ratio": round(float(r["vol_ratio"]), 2) if pd.notna(r.get("vol_ratio")) else None,
-                })
-    except Exception:
-        pass
+    if include_spot:
+        try:
+            spot_codes = ["510300", "510050", "510500", "512100", "588000"] + list(SZSE_CORE_BROAD_ETFS.keys())
+            all_names = {**SSE_BROAD_ETFS, **SZSE_CORE_BROAD_ETFS}
+            qdf = cache.cached("etf_flow:cross_spot", ttl=60, fn=lambda: source.spot_quotes(spot_codes))
+            if qdf is not None and not qdf.empty:
+                for _, r in qdf.iterrows():
+                    c = str(r.get("code") or "").zfill(6)
+                    amt = r.get("amount")
+                    cross_market_spot.append({
+                        "code": c,
+                        "market": "深市" if c.startswith("159") else "沪市",
+                        "name": all_names.get(c) or str(r.get("name") or c),
+                        "price": round(float(r["price"]), 3) if pd.notna(r.get("price")) else None,
+                        "pct": round(float(r["pct"]), 2) if pd.notna(r.get("pct")) else None,
+                        "amount_yi": round(float(amt) / 1e8, 2) if pd.notna(amt) else None,
+                        "vol_ratio": round(float(r["vol_ratio"]), 2) if pd.notna(r.get("vol_ratio")) else None,
+                    })
+        except Exception:
+            pass
 
     return clean_json({
         "available": True,

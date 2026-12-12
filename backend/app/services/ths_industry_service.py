@@ -205,7 +205,8 @@ def _fetch_single_ths_board_5d(board_name: str, end_date_str: str) -> list[dict[
         return out
 
     try:
-        return cache.cached(cache_key, ttl=1800, fn=_load) or []
+        # 历史 5 日收盘序列当日不变（今日格由实时 pct 动态补齐），TTL 拉长至 12 小时大幅降调用
+        return cache.cached(cache_key, ttl=43200, fn=_load) or []
     except Exception as e:
         log.debug("同花顺行业 %s 近5日序列获取跳过: %s", board_name, e)
         return []
@@ -215,21 +216,40 @@ def enrich_industries_with_5d_persistence(
     boards: list[dict[str, Any]],
     ref_date: str,
     max_boards: int = 8,
+    budget_sec: float = 3.0,
 ) -> list[dict[str, Any]]:
-    """为领涨行业列表并发挂载近 5 日同花顺行业逐日涨跌热力条与持续性标签。"""
+    """为领涨行业列表挂载近 5 日同花顺行业逐日涨跌热力条与持续性标签。
+
+    性能优化：
+    1. 优先零耗时直读 L1/L2 缓存（12h TTL，命中时 <2ms / 0 次网络请求）；
+    2. 仅对未命中板块并发拉取，且施加严格全局时间预算（默认 3.0s），超时项留在后台静默回填缓存，绝不卡死刷新接口。
+    """
     if not boards:
         return boards
     targets = boards[:max_boards]
     names = [str(b.get("name") or "").strip() for b in targets if b.get("name")]
 
     series_by_name: dict[str, list[dict[str, Any]]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        futs = {nm: pool.submit(_fetch_single_ths_board_5d, nm, ref_date) for nm in names}
-        for nm, fut in futs.items():
+    miss_names: list[str] = []
+    for nm in names:
+        hit = cache.get(f"ths_ind_5d:{nm}:{ref_date}")
+        if hit is not None:
+            series_by_name[nm] = hit or []
+        else:
+            miss_names.append(nm)
+
+    if miss_names:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        futs = {pool.submit(_fetch_single_ths_board_5d, nm, ref_date): nm for nm in miss_names}
+        done, _pending = concurrent.futures.wait(futs.keys(), timeout=budget_sec)
+        for fut in done:
+            nm = futs[fut]
             try:
-                series_by_name[nm] = fut.result(timeout=8) or []
+                series_by_name[nm] = fut.result() or []
             except Exception:
                 series_by_name[nm] = []
+        # 不等待超时任务，允许其后台写入缓存供下次毫秒命中
+        pool.shutdown(wait=False, cancel_futures=False)
 
     enriched: list[dict[str, Any]] = []
     for idx, b in enumerate(boards):

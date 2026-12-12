@@ -256,9 +256,11 @@ def sync_after_market_job(manual: bool = False) -> dict[str, Any]:
         except Exception as e:
             log.debug("盘后 P2 汇总跳过: %s", e)
 
-        cleaned = cache.cleanup(max_age_days=3, max_files=400)
-        if cleaned:
-            steps_done.append(f"清理过期/冗余缓存({cleaned}个)")
+        cleaned = cache.cleanup(max_age_days=2, max_files=200)
+        pruned = cache.prune_app_db_bloat()
+        pruned_total = sum(pruned.values())
+        if cleaned or pruned_total:
+            steps_done.append(f"清理缓存({cleaned}条)与旧日志/电报({pruned_total}条)")
 
         summary = " | ".join(steps_done)
         _log_finish(log_id, "success", summary)
@@ -281,7 +283,8 @@ def trigger_background_sync(manual: bool = True) -> dict[str, str]:
 
 def _initial_warmup_worker() -> None:
     try:
-        cache.cleanup(max_age_days=3, max_files=400)
+        cache.cleanup(max_age_days=2, max_files=200)
+        cache.prune_app_db_bloat()
         _check_and_catchup_missed_sync(datetime.now())
         with SessionLocal() as s:
             news_n = int(s.execute(select(func.count(NewsItem.id))).scalar() or 0)
