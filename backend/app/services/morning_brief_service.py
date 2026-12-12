@@ -738,7 +738,19 @@ def _compose_structured_client_copy(
     )
 
     saved_m = get_saved_morning_scenarios(date_label) or {}
-    if str(saved_m.get("source_mode") or "") in ("custom", "ai") and (saved_m.get("stage_verdict") or saved_m.get("watch_signals")):
+    saved_m_mode = str(saved_m.get("source_mode") or "")
+    use_saved_m = saved_m_mode in ("custom", "ai") and bool(saved_m.get("stage_verdict") or saved_m.get("watch_signals"))
+    if use_saved_m and saved_m_mode == "ai":
+        m_blob = "\n".join([
+            str(saved_m.get("stage_verdict") or ""),
+            str(saved_m.get("key_variables") or ""),
+            *[str(x) for x in (saved_m.get("watch_signals") or [])],
+        ])
+        m_chk = audit_anti_ai_slop(m_blob)
+        if not m_chk["passed"]:
+            log.info("盘前速递 %s 旧版 AI 情景归档命中反AI腔规则 %s，自动回退干净规则基线", date_label, m_chk["hits"])
+            use_saved_m = False
+    if use_saved_m:
         stage_verdict = str(saved_m.get("stage_verdict") or rule_verdict).strip()
         key_variables = str(saved_m.get("key_variables") or rule_vars).strip()
         watch_signals = [str(x).strip() for x in (saved_m.get("watch_signals") or []) if str(x).strip()] or rule_signals
@@ -1060,13 +1072,17 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
         out_sigs = ws["drafts"]["card_spec"].get("watch_signals") or []
 
     if out_verdict or out_sigs:
-        record_morning_scenarios(
-            trade_date=str(ws.get("today_date") or datetime.now().strftime("%Y-%m-%d")),
-            stage_verdict=out_verdict,
-            key_variables=out_vars,
-            watch_signals=out_sigs,
-            source_mode="ai",
-        )
+        m_gen_chk = audit_anti_ai_slop("\n".join([out_verdict, out_vars, *out_sigs]))
+        if m_gen_chk["passed"]:
+            record_morning_scenarios(
+                trade_date=str(ws.get("today_date") or datetime.now().strftime("%Y-%m-%d")),
+                stage_verdict=out_verdict,
+                key_variables=out_vars,
+                watch_signals=out_sigs,
+                source_mode="ai",
+            )
+        else:
+            log.warning("盘前 AI 生成情景命中反AI腔规则 %s，已禁止持久化为 ai 缓存", m_gen_chk["hits"])
 
     final_wechat = parsed.get("wechat_short") or ws["drafts"]["wechat_short"]
     if "当前盘面定调" not in final_wechat and "盘面阶段定调" not in final_wechat:

@@ -20,7 +20,7 @@ from sqlalchemy import asc, select
 
 from ..db import NewsItem, SessionLocal, Setting, delete_setting, get_setting, set_setting
 from . import cache, llm
-from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK
+from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK, audit_anti_ai_slop
 from .utils import extract_json_safely
 
 _review_cat_inflight: set[str] = set()
@@ -354,13 +354,20 @@ def _run_catalyst_attribution(
             if str(x or "").strip()
         ][:3]
         if ai_verdict or ai_sigs:
-            record_review_scenarios(
-                trade_date=date_str,
-                stage_verdict=ai_verdict,
-                key_variables=ai_vars,
-                watch_signals=ai_sigs,
-                source_mode="ai",
-            )
+            clean_sigs = [s for s in ai_sigs if audit_anti_ai_slop(s)["passed"]]
+            verdict_chk = audit_anti_ai_slop(f"{ai_verdict}\n{ai_vars}")
+            sigs_ok = (not ai_sigs) or (len(clean_sigs) > 0)
+            if verdict_chk["passed"] and sigs_ok:
+                record_review_scenarios(
+                    trade_date=date_str,
+                    stage_verdict=ai_verdict,
+                    key_variables=ai_vars,
+                    watch_signals=clean_sigs,
+                    source_mode="ai",
+                )
+            else:
+                all_hits = audit_anti_ai_slop("\n".join([ai_verdict, ai_vars, *ai_sigs]))["hits"]
+                log.warning("盘后催化 %s AI 情景命中反AI腔规则 %s，已拦截不写入 ai 缓存", date_str, all_hits)
     return {"ok": True, "catalysts": out, "note": note, "model": model_tag}
 
 

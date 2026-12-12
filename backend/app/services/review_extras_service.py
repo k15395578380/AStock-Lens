@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from .anti_ai_slop import HUMAN_COMPLIANCE_FOOTER
+from .anti_ai_slop import HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop
 from .etf_flow_service import get_etf_flow_overview
 from .review_catalyst_service import extract_market_catalysts_async
 from .scenario_tracker_service import get_saved_review_scenarios, record_review_scenarios
@@ -277,7 +277,18 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
 
     saved_sc = get_saved_review_scenarios(date_str) or {}
     saved_mode = str(saved_sc.get("source_mode") or "")
-    if saved_mode in ("custom", "ai") and (saved_sc.get("stage_verdict") or saved_sc.get("watch_signals")):
+    use_saved = saved_mode in ("custom", "ai") and bool(saved_sc.get("stage_verdict") or saved_sc.get("watch_signals"))
+    if use_saved and saved_mode == "ai":
+        ai_blob = "\n".join([
+            str(saved_sc.get("stage_verdict") or ""),
+            str(saved_sc.get("key_variables") or ""),
+            *[str(x) for x in (saved_sc.get("watch_signals") or [])],
+        ])
+        slop_chk = audit_anti_ai_slop(ai_blob)
+        if not slop_chk["passed"]:
+            log.info("盘后复盘 %s 旧版 AI 情景归档命中反AI腔规则 %s，自动回退干净规则基线", date_str, slop_chk["hits"])
+            use_saved = False
+    if use_saved:
         stage_verdict = str(saved_sc.get("stage_verdict") or rule_verdict).strip()
         key_variables = str(saved_sc.get("key_variables") or rule_vars).strip()
         watch_signals = [str(x).strip() for x in (saved_sc.get("watch_signals") or []) if str(x).strip()][:3] or rule_sigs
