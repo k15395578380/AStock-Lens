@@ -227,12 +227,8 @@ export const SingleStockTearSheetCard: React.FC<SingleStockTearSheetCardProps> =
         elementId="clean-single-stock-tearsheet"
         template={template}
         viewMode="full"
-        eyebrow={
-          template === 'blackgold'
-            ? `PRIVATE WEALTH TEAR SHEET · ${item.paradigm_short_tag}`
-            : `单票一页纸深度体检（L2 白盒拆解 · ${item.paradigm_short_tag}）`
-        }
-        metaRight={`${(updatedAt || '').slice(0, 10)}｜${authorTag}`}
+        eyebrow={`单票一页纸深度体检（L2 白盒拆解 · ${item.paradigm_short_tag}）`}
+        metaRight={`${(updatedAt || '').slice(0, 10)} · ${authorTag}`}
         headline={`${item.name}（${item.canonical}）：基本面验真与隐含预期测算`}
         subtitle={`${va.quadrant?.label || item.paradigm_name} · ${item.ths_l1 ? `${item.ths_l1}/${item.ths_l2}` : item.market === 'HK' ? '港股核心标的' : 'A股标的'}`}
         heroStats={heroStats}

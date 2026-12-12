@@ -291,12 +291,8 @@ export const PeerComparisonClientCard: React.FC<PeerComparisonClientCardProps> =
         elementId="clean-peer-pk-card"
         template={template}
         viewMode="full"
-        eyebrow={
-          template === 'blackgold'
-            ? 'PRIVATE WEALTH PEER COMPARISON · 核心标的横向 PK'
-            : '跨市场核心标的横向深度 PK（L2.5 对比专报）'
-        }
-        metaRight={`${(updatedAt || '').slice(0, 10)}｜${authorTag}`}
+        eyebrow="跨市场核心标的横向深度 PK（L2.5 对比专报）"
+        metaRight={`${(updatedAt || '').slice(0, 10)} · ${authorTag}`}
         headline={`${peers.map((p) => p.name).join(' vs ')}：基本面与估值横向透视`}
         subtitle="同口径盈利能力、现金流含金量、历史水位与隐含预期横评（★ 标示组内最优项）"
         heroStats={heroStats}

@@ -271,14 +271,9 @@ export const PeriodicFiveLensCard: React.FC<PeriodicFiveLensCardProps> = ({ data
   const styleAuditPassed = report.style_audit?.passed !== false && styleAuditHits.length === 0;
   const groundingPassed = report.grounding?.passed !== false;
 
-  const heroBg = isDark
-    ? 'linear-gradient(135deg, #0B111E 0%, #162138 60%, #1B2740 100%)'
-    : template === 'wechat'
-      ? '#FFFFFF'
-      : 'linear-gradient(135deg, #0D1B36 0%, #19355D 65%, #1E4474 100%)';
-  const heroText = template === 'wechat' ? '#0F172A' : '#F8FAFC';
-  const heroAccent = isDark ? '#E5C77A' : template === 'wechat' ? '#1D4ED8' : '#FCD34D';
-  const sectionAccent = isDark ? '#E5C77A' : '#1D4ED8';
+  const isEditorial = palette.isEditorial;
+  const heroAccent = palette.accentColor;
+  const sectionAccent = palette.sectionTitle;
 
   const patchSection = (sec: string, field: string, val: any) => {
     setDraft((prev: any) => ({
@@ -295,27 +290,52 @@ export const PeriodicFiveLensCard: React.FC<PeriodicFiveLensCardProps> = ({ data
         alignItems: 'center',
         marginBottom: 8,
         paddingBottom: 6,
-        borderBottom: `1px solid ${palette.hairline}`,
+        borderBottom: isEditorial ? '1px solid #E7E2D8' : `1px solid ${palette.hairline}`,
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+        {isEditorial ? (
+          <span
+            style={{
+              fontFamily: palette.serifFont,
+              fontSize: 15,
+              fontWeight: 900,
+              color: heroAccent,
+              letterSpacing: 0.5,
+              lineHeight: 1,
+            }}
+          >
+            {num}
+          </span>
+        ) : (
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              width: 22,
+              height: 22,
+              borderRadius: 5,
+              background: palette.sectionBadgeBg,
+              color: palette.sectionBadgeText,
+              fontSize: 11.5,
+              fontWeight: 800,
+            }}
+          >
+            {num}
+          </span>
+        )}
         <span
           style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            width: 22,
-            height: 22,
-            borderRadius: 5,
-            background: palette.sectionBadgeBg,
-            color: palette.sectionBadgeText,
-            fontSize: 11.5,
+            fontSize: 14.5,
             fontWeight: 800,
+            color: sectionAccent,
+            letterSpacing: 0.3,
+            fontFamily: isEditorial ? palette.serifFont : palette.sansFont,
           }}
         >
-          {num}
+          {title}
         </span>
-        <span style={{ fontSize: 14.5, fontWeight: 800, color: sectionAccent, letterSpacing: 0.3 }}>{title}</span>
       </div>
       {tag && <span style={{ fontSize: 10.5, fontWeight: 600, color: palette.mutedText }}>{tag}</span>}
     </div>
@@ -436,62 +456,131 @@ export const PeriodicFiveLensCard: React.FC<PeriodicFiveLensCardProps> = ({ data
           style={{
             background: palette.cardBg,
             border: palette.cardBorder,
-            borderRadius: 12,
+            borderRadius: isEditorial ? 6 : 12,
             overflow: 'hidden',
             color: palette.cardText,
+            fontFamily: palette.sansFont,
           }}
         >
-          {/* 顶部杂志级报头 */}
-          <div
-            style={{
-              background: heroBg,
-              color: heroText,
-              padding: '18px 20px 16px',
-              borderBottom: `2px solid ${heroAccent}`,
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-              <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: 1.2, color: heroAccent, textTransform: 'uppercase' }}>
-                {meta.horizon_tag || '周期战略研报'}{isBrief ? ' · 一页通简报' : ''}
-              </span>
-              <span
-                style={{
-                  fontSize: 11,
-                  fontWeight: 600,
-                  padding: '2px 8px',
-                  borderRadius: 999,
-                  background: template === 'wechat' ? '#EFF6FF' : 'rgba(255,255,255,0.12)',
-                  color: template === 'wechat' ? '#1E40AF' : heroText,
-                }}
-              >
-                {bounds.review_label || `${data?.period_start} ~ ${data?.period_end}`}
-              </span>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
-              <div style={{ fontSize: 20, fontWeight: 900, letterSpacing: 0.4 }}>
-                {formatPeriodicTitle(cfg.card_title, meta.label || '周度战略研报')}
-              </div>
-              {data?.macro?.regime_label && (
-                <span style={{ fontSize: 11, fontWeight: 700, color: heroAccent }}>
-                  宏观坐标：{data.macro.regime_label}
+          {/* 顶部全浅色三套差异化报头 */}
+          {isEditorial ? (
+            <div
+              style={{
+                background: palette.cardBg,
+                color: palette.cardText,
+                padding: '18px 22px 16px',
+                borderTop: '3px double #1C1917',
+                borderBottom: `1px solid ${palette.hairline}`,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginBottom: 10, paddingBottom: 8, borderBottom: '1px solid #E7E2D8' }}>
+                <span style={{ fontSize: 11.5, fontWeight: 700, letterSpacing: 1.4, color: heroAccent, fontFamily: palette.serifFont }}>
+                  {meta.horizon_tag || '周期战略研报'}{isBrief ? ' · 一页通简报' : ''}
                 </span>
+                <span style={{ fontSize: 11, fontWeight: 600, color: palette.mutedText }}>
+                  {bounds.review_label || `${data?.period_start} ~ ${data?.period_end}`}
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+                <div style={{ fontSize: 21, fontWeight: 900, letterSpacing: 0.4, color: '#1C1917', fontFamily: palette.serifFont }}>
+                  {formatPeriodicTitle(cfg.card_title, meta.label || '周度战略研报')}
+                </div>
+                {data?.macro?.regime_label && (
+                  <span style={{ fontSize: 11, fontWeight: 700, color: heroAccent }}>
+                    宏观坐标：{data.macro.regime_label}
+                  </span>
+                )}
+              </div>
+
+              {editing ? (
+                <TextArea
+                  rows={2}
+                  value={draft.executive_summary || ''}
+                  onChange={(e) => setDraft((p: any) => ({ ...p, executive_summary: e.target.value }))}
+                  style={{ background: '#fff', color: '#0F172A' }}
+                />
+              ) : (
+                <div style={{ fontSize: 13.5, lineHeight: 1.7, color: '#292524', paddingLeft: 12, borderLeft: `3px solid ${heroAccent}` }}>
+                  {view.executive_summary ? <HighlightedText text={view.executive_summary} /> : '暂无总定调'}
+                </div>
               )}
             </div>
-
-            {editing ? (
-              <TextArea
-                rows={2}
-                value={draft.executive_summary || ''}
-                onChange={(e) => setDraft((p: any) => ({ ...p, executive_summary: e.target.value }))}
-                style={{ background: '#fff', color: '#0F172A' }}
-              />
-            ) : (
-              <div style={{ fontSize: 13.5, lineHeight: 1.65, color: heroText, opacity: 0.96, paddingLeft: 10, borderLeft: `3px solid ${heroAccent}` }}>
-                {view.executive_summary ? <HighlightedText text={view.executive_summary} dark={template !== 'wechat'} /> : '暂无总定调'}
+          ) : (
+            <div
+              style={{
+                background: palette.cardBg,
+                color: palette.cardText,
+                borderBottom: `1px solid ${palette.hairline}`,
+              }}
+            >
+              <div
+                style={{
+                  background: '#F4F6F9',
+                  padding: '8px 20px',
+                  borderBottom: '1px solid #E5E7EB',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, fontWeight: 700, color: '#334155' }}>
+                  <span style={{ width: 7, height: 7, borderRadius: '50%', background: heroAccent, display: 'inline-block' }} />
+                  {meta.horizon_tag || '周期战略研报'}{isBrief ? ' · 一页通简报' : ''}
+                </span>
+                <span style={{ fontSize: 11, fontWeight: 600, color: '#64748B' }}>
+                  {bounds.review_label || `${data?.period_start} ~ ${data?.period_end}`}
+                </span>
               </div>
-            )}
-          </div>
+
+              <div style={{ padding: '16px 20px 15px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 8, marginBottom: 9 }}>
+                  <div style={{ fontSize: 20, fontWeight: 900, letterSpacing: -0.2, color: '#0F172A' }}>
+                    {formatPeriodicTitle(cfg.card_title, meta.label || '周度战略研报')}
+                  </div>
+                  {data?.macro?.regime_label && (
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 700,
+                        padding: '2px 8px',
+                        borderRadius: 999,
+                        background: palette.accentSoftBg,
+                        color: heroAccent,
+                      }}
+                    >
+                      宏观坐标：{data.macro.regime_label}
+                    </span>
+                  )}
+                </div>
+
+                {editing ? (
+                  <TextArea
+                    rows={2}
+                    value={draft.executive_summary || ''}
+                    onChange={(e) => setDraft((p: any) => ({ ...p, executive_summary: e.target.value }))}
+                    style={{ background: '#fff', color: '#0F172A' }}
+                  />
+                ) : (
+                  <div
+                    style={{
+                      fontSize: 13.5,
+                      lineHeight: 1.68,
+                      color: '#1E293B',
+                      background: palette.accentSoftBg,
+                      padding: '9px 12px',
+                      borderRadius: 6,
+                      borderLeft: `3px solid ${heroAccent}`,
+                    }}
+                  >
+                    {view.executive_summary ? <HighlightedText text={view.executive_summary} /> : '暂无总定调'}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* 5 列核心宽基 + 成交额 KPI 徽章条 + 市场情绪温度计（简报与全景画报均展示） */}
           {(isBrief || isFullPoster) && (

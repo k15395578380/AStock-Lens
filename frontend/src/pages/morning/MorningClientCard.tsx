@@ -30,7 +30,7 @@ import {
 } from '../../components/ClientCardPrimitives';
 import { CardHeroSpec, CardHeroStat, checkHeadlineCompliance } from '../../utils/complianceGuard';
 import { StyleSampleActions } from '../../components/StyleSampleActions';
-import { copyTextWithComplianceCheck, exportCardElementToPng } from '../../utils/cardExport';
+import { copyTextWithComplianceCheck, exportCardElementToPng, printCardElement } from '../../utils/cardExport';
 import { HighlightedText, MiniIntradaySvg } from './MorningShared';
 
 interface MorningClientCardProps {
@@ -161,23 +161,8 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
   };
 
   const handlePrintCard = () => {
-    const el = document.getElementById('clean-morning-card');
-    if (!el) return;
     const pal = getClientCardPalette(template);
-    const win = window.open('', '_blank', 'width=760,height=960');
-    if (!win) return;
-    win.document.write(`
-      <html>
-        <head>
-          <title>${columnTitle} - ${ws?.today_date || ''}</title>
-          <style>
-            body { margin: 20px; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: ${pal.cardBg}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-          </style>
-        </head>
-        <body>${el.outerHTML}<script>setTimeout(() => window.print(), 250);</script></body>
-      </html>
-    `);
-    win.document.close();
+    printCardElement('clean-morning-card', `${columnTitle} - ${ws?.today_date || ''}`, pal.cardBg);
   };
 
   const handleExportPng = async (copyToClipboard = false) => {

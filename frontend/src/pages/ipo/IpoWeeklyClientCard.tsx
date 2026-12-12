@@ -9,7 +9,7 @@ import {
 import { ClientReportCanvas } from '../../components/ClientReportCanvas';
 import { CardSectionHeader } from '../../components/ClientCardPrimitives';
 import { CardHeroStat } from '../../utils/complianceGuard';
-import { exportCardElementToPng } from '../../utils/cardExport';
+import { exportCardElementToPng, printCardElement } from '../../utils/cardExport';
 
 interface IpoWeeklyClientCardProps {
   ws: any;
@@ -85,23 +85,7 @@ export const IpoWeeklyClientCard: React.FC<IpoWeeklyClientCardProps> = ({
   ];
 
   const handlePrint = () => {
-    const el = document.getElementById('ipo-weekly-client-card');
-    if (!el) return;
-    const win = window.open('', '_blank', 'width=760,height=980');
-    if (!win) return;
-    const bg = template === 'blackgold' ? '#090C12' : '#ffffff';
-    win.document.write(`
-      <html>
-        <head>
-          <title>每周打新雷达 - ${ws?.week_label || ''}</title>
-          <style>
-            body { margin: 20px; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: ${bg}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-          </style>
-        </head>
-        <body>${el.outerHTML}<script>setTimeout(() => window.print(), 250);</script></body>
-      </html>
-    `);
-    win.document.close();
+    printCardElement('ipo-weekly-client-card', `每周打新雷达 - ${ws?.week_label || ''}`, pal.cardBg);
   };
 
   const handleExport = async (copyToClipboard = false) => {
@@ -163,8 +147,8 @@ export const IpoWeeklyClientCard: React.FC<IpoWeeklyClientCardProps> = ({
         elementId="ipo-weekly-client-card"
         template={template}
         viewMode="full"
-        eyebrow={dk ? 'PRIVATE WEALTH · 每周打新雷达' : '每周打新雷达 · A股白盒日历'}
-        wechatEyebrow="每周打新雷达 · 3秒速览卡"
+        eyebrow="每周打新雷达 · A股白盒日历"
+        wechatEyebrow="每周打新雷达 · 极速一屏"
         metaRight={`${ws?.week_start || ''} ~ ${ws?.week_end || ''}`}
         headline={headline}
         subtitle="沪深新股 · 北交所 · 可转债 · 白盒估值与资金门槛对照"

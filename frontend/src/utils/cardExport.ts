@@ -28,6 +28,35 @@ export async function copyTextWithComplianceCheck(txt: string, label: string): P
 }
 
 /**
+ * 统一对客卡片 PDF / 打印弹窗辅助，消除各卡片重复的 window.open 样板代码。
+ */
+export function printCardElement(
+  elementId: string,
+  title: string,
+  bgColor = '#FFFFFF',
+): void {
+  const el = document.getElementById(elementId);
+  if (!el) return;
+  const win = window.open('', '_blank', 'width=780,height=980');
+  if (!win) {
+    message.warning('浏览器拦截了打印弹窗，请允许弹窗或直接使用下载 PNG 功能');
+    return;
+  }
+  win.document.write(`<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>${title}</title>
+    <style>
+      body { margin: 20px; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; background: ${bgColor}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    </style>
+  </head>
+  <body>${el.outerHTML}<script>setTimeout(() => window.print(), 250);</script></body>
+</html>`);
+  win.document.close();
+}
+
+/**
  * 注入 SVG foreignObject 的轻量基础样式，替代对所有节点无差别拷贝默认属性，
  * 减少约 70% 的主线程 getComputedStyle 读写与序列化体积。
  */
