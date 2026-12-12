@@ -12,6 +12,7 @@ export interface ClientReportCanvasProps {
   metaRight: string;
   headline: string;
   subtitle?: string;
+  leadVerdict?: string;
   heroStats: CardHeroStat[];
   coverVerdictLabel?: string;
   stageVerdict?: string;
@@ -35,6 +36,7 @@ export const ClientReportCanvas: React.FC<ClientReportCanvasProps> = ({
   metaRight,
   headline,
   subtitle,
+  leadVerdict,
   heroStats,
   coverVerdictLabel = '01 · 核心阶段定调',
   stageVerdict,
@@ -68,11 +70,12 @@ export const ClientReportCanvas: React.FC<ClientReportCanvasProps> = ({
 
   const pal = getClientCardPalette(template);
   const isWechat = template === 'wechat';
+  const isEditorial = pal.isEditorial;
 
   const renderFooter = () => (
     <div
       style={{
-        marginTop: 2,
+        marginTop: 4,
         paddingTop: 11,
         borderTop: pal.footerBorder,
         display: 'flex',
@@ -85,18 +88,18 @@ export const ClientReportCanvas: React.FC<ClientReportCanvasProps> = ({
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
-          fontSize: 10.5,
-          color: pal.isDark ? '#E5C77A' : pal.sectionTitle,
+          fontSize: 10.8,
+          color: pal.sectionTitle,
           fontWeight: 700,
           letterSpacing: 0.3,
         }}
       >
-        <span>{eyebrow}</span>
+        <span style={{ fontFamily: isEditorial ? pal.serifFont : pal.sansFont }}>{eyebrow}</span>
         <span style={{ color: pal.mutedText, fontWeight: 500 }}>{metaRight}</span>
       </div>
       <div
         style={{
-          fontSize: 10.8,
+          fontSize: 10.6,
           color: pal.mutedText,
           lineHeight: 1.5,
         }}
@@ -115,21 +118,22 @@ export const ClientReportCanvas: React.FC<ClientReportCanvasProps> = ({
           maxWidth: 750,
           margin: '0 auto',
           borderRadius: 14,
-          padding: '20px 24px',
+          padding: '18px 22px',
           border: pal.cardBorder,
           backgroundColor: pal.cardBg,
           color: pal.cardText,
-          fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
+          fontFamily: pal.sansFont,
           fontVariantNumeric: 'tabular-nums',
-          boxShadow: '0 10px 28px rgba(15,23,42,0.06)',
+          boxShadow: '0 8px 24px rgba(15,23,42,0.05)',
           boxSizing: 'border-box',
         }}
       >
         <CardHeroHeader
           template="wechat"
-          eyebrow={wechatEyebrow || `${eyebrow} · 3秒速览卡`}
+          eyebrow={wechatEyebrow || `${eyebrow} · 极速一屏`}
           metaRight={metaRight}
           headline={headline}
+          subtitle={subtitle}
           heroStats={heroStats}
         />
 
@@ -148,14 +152,14 @@ export const ClientReportCanvas: React.FC<ClientReportCanvasProps> = ({
         width: '100%',
         maxWidth: 750,
         margin: '0 auto',
-        borderRadius: 12,
+        borderRadius: isEditorial ? 6 : 12,
         overflow: 'hidden',
         border: pal.cardBorder,
         backgroundColor: pal.cardBg,
         color: pal.cardText,
-        fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
+        fontFamily: pal.sansFont,
         fontVariantNumeric: 'tabular-nums',
-        boxShadow: '0 10px 30px rgba(15,23,42,0.08)',
+        boxShadow: '0 8px 26px rgba(15,23,42,0.06)',
         boxSizing: 'border-box',
       }}
     >
@@ -165,12 +169,13 @@ export const ClientReportCanvas: React.FC<ClientReportCanvasProps> = ({
         metaRight={metaRight}
         headline={headline}
         subtitle={subtitle}
+        leadVerdict={leadVerdict}
         heroStats={heroStats}
       />
 
       <div
         style={{
-          padding: '18px 24px 20px',
+          padding: isEditorial ? '16px 28px 20px' : '18px 26px 20px',
           display: 'flex',
           flexDirection: 'column',
           gap: bodyGap,

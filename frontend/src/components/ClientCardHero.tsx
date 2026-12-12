@@ -1,9 +1,8 @@
 import React from 'react';
 import { Button, Input, Segmented, Space, Tag, Typography } from 'antd';
 import { CheckCircleOutlined, ExclamationCircleOutlined, UndoOutlined } from '@ant-design/icons';
-import { A_DOWN_COLOR, A_DOWN_COLOR_DARK, A_UP_COLOR, A_UP_COLOR_DARK } from '../api';
 import { CardHeroStat, HeadlineComplianceResult } from '../utils/complianceGuard';
-import { ClientCardTemplateKey, getClientCardPalette } from './ClientCardTheme';
+import { CardPalette, ClientCardTemplateKey, getClientCardPalette } from './ClientCardTheme';
 
 const { Text } = Typography;
 
@@ -18,8 +17,8 @@ export const CardViewModeSegmented: React.FC<{
     value={value}
     onChange={(v) => onChange(v as CardViewMode)}
     options={[
-      { label: '完整长图', value: 'full' },
-      { label: '封面速览卡 (≤750px)', value: 'cover' },
+      { label: '标准长图', value: 'full' },
+      { label: '封面速览卡', value: 'cover' },
     ]}
   />
 );
@@ -41,10 +40,19 @@ export const CardHeadlineEditorBar: React.FC<{
         marginBottom: 12,
       }}
     >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, flexWrap: 'wrap', gap: 6 }}>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          marginBottom: 6,
+          flexWrap: 'wrap',
+          gap: 6,
+        }}
+      >
         <Space size={8}>
           <Text strong style={{ fontSize: 12.5, color: '#0F172A' }}>
-            首屏主标题（投顾人工确认）
+            首屏核心观点标题（投顾人工确认）
           </Text>
           {compliance.passed ? (
             <Tag color="success" icon={<CheckCircleOutlined />} style={{ margin: 0, fontSize: 11 }}>
@@ -64,17 +72,17 @@ export const CardHeadlineEditorBar: React.FC<{
             style={{ padding: 0, height: 'auto', fontSize: 12 }}
             onClick={() => onChange(templateHeadline)}
           >
-            恢复模板标题
+            恢复默认标题
           </Button>
         )}
       </div>
       <Input
         size="small"
         value={value}
-        maxLength={42}
+        maxLength={44}
         status={compliance.passed ? undefined : 'warning'}
         onChange={(e) => onChange(e.target.value)}
-        placeholder={templateHeadline || '输入客观事实摘要标题（14~26字）'}
+        placeholder={templateHeadline || '输入一句话核心观点或客观事实摘要（14~26字）'}
       />
       {!compliance.passed && (
         <div style={{ marginTop: 6, fontSize: 12, color: '#B45309', lineHeight: 1.45 }}>
@@ -85,16 +93,10 @@ export const CardHeadlineEditorBar: React.FC<{
   );
 };
 
-function resolveToneColor(tone: CardHeroStat['tone'], isDarkSurface: boolean): string {
-  if (tone === 'up') return isDarkSurface ? A_UP_COLOR_DARK : A_UP_COLOR;
-  if (tone === 'down') return isDarkSurface ? A_DOWN_COLOR_DARK : A_DOWN_COLOR;
-  return isDarkSurface ? '#F8FAFC' : '#0F172A';
-}
-
-function resolveToneAccent(tone: CardHeroStat['tone'], isDarkSurface: boolean): string {
-  if (tone === 'up') return isDarkSurface ? A_UP_COLOR_DARK : A_UP_COLOR;
-  if (tone === 'down') return isDarkSurface ? A_DOWN_COLOR_DARK : A_DOWN_COLOR;
-  return isDarkSurface ? 'rgba(212,180,106,0.55)' : '#94A3B8';
+function resolveToneColor(tone: CardHeroStat['tone'], pal: CardPalette): string {
+  if (tone === 'up') return pal.upText;
+  if (tone === 'down') return pal.downText;
+  return pal.cardText;
 }
 
 export const CardHeroHeader: React.FC<{
@@ -103,18 +105,30 @@ export const CardHeroHeader: React.FC<{
   metaRight: string;
   headline: string;
   subtitle?: string;
+  leadVerdict?: string;
   heroStats: CardHeroStat[];
   compact?: boolean;
-}> = ({ template, eyebrow, metaRight, headline, subtitle, heroStats, compact = false }) => {
-  const stats = (heroStats || []).slice(0, 3);
+}> = ({
+  template,
+  eyebrow,
+  metaRight,
+  headline,
+  subtitle,
+  leadVerdict,
+  heroStats,
+  compact = false,
+}) => {
+  const pal = getClientCardPalette(template);
+  const stats = (heroStats || []).slice(0, 4);
 
+  // 1) 晨光暖白版（Editorial Warm Ivory — 双细线刊头 + 宋体大标题 + 砖红竖线定调 + 无框排版指标条）
   if (template === 'blackgold') {
+    const editorialLead = leadVerdict || subtitle;
     return (
       <div
         style={{
-          padding: compact ? '18px 22px 14px' : '22px 24px 18px',
-          borderBottom: '1px solid rgba(212,180,106,0.28)',
-          background: 'linear-gradient(155deg, #0D111A 0%, #141B29 65%, #0B0F17 100%)',
+          backgroundColor: pal.cardBg,
+          padding: compact ? '16px 24px 0' : '20px 28px 0',
         }}
       >
         <div
@@ -122,86 +136,102 @@ export const CardHeroHeader: React.FC<{
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
-            gap: 10,
-            paddingBottom: 9,
-            borderBottom: '1px solid rgba(212,180,106,0.18)',
+            gap: 12,
+            borderTop: '2px solid #1C1917',
+            borderBottom: '1px solid #D6D3CD',
+            padding: '7px 0',
           }}
         >
           <span
             style={{
-              color: '#E5C77A',
-              fontSize: 11,
-              letterSpacing: 1.4,
+              fontFamily: pal.serifFont,
+              fontSize: 12,
               fontWeight: 700,
-              textTransform: 'uppercase',
+              color: '#1C1917',
+              letterSpacing: 1.6,
             }}
           >
             {eyebrow}
           </span>
           <span
             style={{
-              color: '#CBD5E1',
               fontSize: 11.5,
-              backgroundColor: 'rgba(212,180,106,0.10)',
-              border: '1px solid rgba(212,180,106,0.22)',
-              padding: '2px 8px',
-              borderRadius: 99,
+              color: pal.mutedText,
+              fontWeight: 500,
+              whiteSpace: 'nowrap',
             }}
           >
             {metaRight}
           </span>
         </div>
 
-        <div
-          style={{
-            fontSize: compact ? 20 : 22,
-            fontWeight: 800,
-            color: '#FBF6E8',
-            lineHeight: 1.34,
-            letterSpacing: -0.2,
-            marginTop: 11,
-          }}
-        >
-          {headline}
+        <div style={{ padding: compact ? '14px 0 12px' : '18px 0 14px' }}>
+          <div
+            style={{
+              fontFamily: pal.serifFont,
+              fontSize: compact ? 22 : 26,
+              fontWeight: 800,
+              color: '#1C1917',
+              lineHeight: 1.32,
+              letterSpacing: -0.2,
+            }}
+          >
+            {headline}
+          </div>
+
+          {editorialLead && (
+            <div
+              style={{
+                marginTop: compact ? 8 : 11,
+                paddingLeft: 12,
+                borderLeft: `2.5px solid ${pal.accentColor}`,
+                fontSize: compact ? 12.2 : 13,
+                color: pal.subText,
+                lineHeight: 1.6,
+                fontWeight: 500,
+              }}
+            >
+              {editorialLead}
+            </div>
+          )}
         </div>
-        {subtitle && !compact && (
-          <div style={{ fontSize: 12, color: '#94A3B8', marginTop: 5, letterSpacing: 0.2 }}>{subtitle}</div>
-        )}
 
         {stats.length > 0 && (
           <div
             style={{
               display: 'grid',
               gridTemplateColumns: `repeat(${stats.length}, minmax(0, 1fr))`,
-              gap: 10,
-              marginTop: compact ? 12 : 14,
+              borderTop: `1px solid ${pal.hairline}`,
+              borderBottom: `1px solid ${pal.hairline}`,
+              padding: compact ? '9px 0' : '11px 0',
             }}
           >
             {stats.map((st, idx) => {
               const valStr = String(st.value || '');
-              const valFontSize = valStr.length >= 13 ? (compact ? 13 : 14) : valStr.length >= 10 ? (compact ? 14 : 15) : compact ? 15 : 16.5;
+              const valSize =
+                valStr.length >= 13 ? 13 : valStr.length >= 10 ? 14.5 : compact ? 15.5 : 17;
               return (
                 <div
                   key={idx}
                   style={{
-                    backgroundColor: 'rgba(17,22,34,0.92)',
-                    border: '1px solid rgba(212,180,106,0.22)',
-                    borderTop: `2px solid ${resolveToneAccent(st.tone, true)}`,
-                    borderRadius: 8,
-                    padding: compact ? '8px 10px' : '9px 11px',
+                    paddingLeft: idx === 0 ? 0 : 12,
+                    paddingRight: idx === stats.length - 1 ? 0 : 12,
+                    borderRight: idx < stats.length - 1 ? `1px solid ${pal.hairline}` : 'none',
                     minWidth: 0,
                   }}
                 >
-                  <div style={{ fontSize: 11, color: '#94A3B8', fontWeight: 500 }}>{st.label}</div>
+                  <div style={{ fontSize: 11, color: pal.mutedText, fontWeight: 500 }}>
+                    {st.label}
+                  </div>
                   <div
                     style={{
-                      fontSize: valFontSize,
+                      fontSize: valSize,
                       fontWeight: 800,
-                      color: resolveToneColor(st.tone, true),
-                      marginTop: 3,
+                      color: resolveToneColor(st.tone, pal),
+                      marginTop: 2,
                       fontVariantNumeric: 'tabular-nums',
                       whiteSpace: 'nowrap',
-                      letterSpacing: valStr.length >= 12 ? -0.3 : 0,
+                      letterSpacing: valStr.length >= 11 ? -0.3 : 0,
                     }}
                   >
                     {st.value}
@@ -215,21 +245,31 @@ export const CardHeroHeader: React.FC<{
     );
   }
 
+  // 2) 极速一屏版（3 秒速览快卡 — 极简亮白灰底 + 紧凑单行指标条）
   if (template === 'wechat') {
+    const wechatStats = stats.slice(0, 3);
     return (
       <div
         style={{
-          marginBottom: compact ? 12 : 14,
-          paddingBottom: compact ? 12 : 14,
-          borderBottom: '1px solid #E2E8F0',
+          marginBottom: compact ? 11 : 13,
+          paddingBottom: compact ? 11 : 13,
+          borderBottom: `1px solid ${pal.hairline}`,
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 9, gap: 8 }}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            marginBottom: 9,
+            gap: 8,
+          }}
+        >
           <span
             style={{
               backgroundColor: '#0F172A',
-              color: '#F8FAFC',
-              padding: '3px 10px',
+              color: '#FFFFFF',
+              padding: '2px 9px',
               borderRadius: 99,
               fontSize: 11,
               fontWeight: 700,
@@ -238,54 +278,63 @@ export const CardHeroHeader: React.FC<{
           >
             {eyebrow}
           </span>
-          <span style={{ fontSize: 11.5, color: '#64748B', fontWeight: 500, whiteSpace: 'nowrap' }}>{metaRight}</span>
+          <span style={{ fontSize: 11.5, color: pal.mutedText, fontWeight: 500, whiteSpace: 'nowrap' }}>
+            {metaRight}
+          </span>
         </div>
+
         <div
           style={{
             fontSize: compact ? 19.5 : 21.5,
             fontWeight: 800,
-            color: '#0F172A',
-            lineHeight: 1.35,
-            letterSpacing: -0.2,
+            color: pal.cardText,
+            lineHeight: 1.32,
+            letterSpacing: -0.3,
           }}
         >
           {headline}
         </div>
-        {stats.length > 0 && (
+        {subtitle && !compact && (
+          <div style={{ fontSize: 12, color: pal.mutedText, marginTop: 5, lineHeight: 1.5 }}>
+            {subtitle}
+          </div>
+        )}
+
+        {wechatStats.length > 0 && (
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: `repeat(${stats.length}, minmax(0, 1fr))`,
-              gap: 10,
-              marginTop: 12,
+              gridTemplateColumns: `repeat(${wechatStats.length}, minmax(0, 1fr))`,
+              marginTop: 11,
+              backgroundColor: '#FFFFFF',
+              border: `1px solid ${pal.hairline}`,
+              borderRadius: 9,
+              padding: '8px 0',
             }}
           >
-            {stats.map((st, idx) => {
+            {wechatStats.map((st, idx) => {
               const valStr = String(st.value || '');
-              const valFontSize = valStr.length >= 13 ? 13.5 : valStr.length >= 10 ? 14.5 : 15.5;
+              const valSize = valStr.length >= 13 ? 13 : valStr.length >= 10 ? 14 : 15.5;
               return (
                 <div
                   key={idx}
                   style={{
-                    backgroundColor: '#FFFFFF',
-                    border: '1px solid #E2E8F0',
-                    borderTop: `2.5px solid ${resolveToneAccent(st.tone, false)}`,
-                    borderRadius: 9,
-                    padding: '8px 10px',
-                    boxShadow: '0 1px 3px rgba(15,23,42,0.04)',
+                    padding: '0 11px',
+                    borderRight: idx < wechatStats.length - 1 ? `1px solid ${pal.hairline}` : 'none',
                     minWidth: 0,
                   }}
                 >
-                  <div style={{ fontSize: 11, color: '#64748B', fontWeight: 500 }}>{st.label}</div>
+                  <div style={{ fontSize: 10.8, color: pal.mutedText, fontWeight: 500 }}>
+                    {st.label}
+                  </div>
                   <div
                     style={{
-                      fontSize: valFontSize,
+                      fontSize: valSize,
                       fontWeight: 800,
-                      color: resolveToneColor(st.tone, false),
-                      marginTop: 3,
+                      color: resolveToneColor(st.tone, pal),
+                      marginTop: 2,
                       fontVariantNumeric: 'tabular-nums',
                       whiteSpace: 'nowrap',
-                      letterSpacing: valStr.length >= 12 ? -0.3 : 0,
                     }}
                   >
                     {st.value}
@@ -299,105 +348,92 @@ export const CardHeroHeader: React.FC<{
     );
   }
 
-  // classic 研报经典白（Institutional Navy-Slate Masthead）
+  // 3) classic 纯白现代版（GitHub 单行浅灰行情条 + 纯白留白观点大标题）
   return (
-    <div
-      style={{
-        background: 'linear-gradient(135deg, #0B132B 0%, #162A5A 60%, #1E3A8A 100%)',
-        color: '#FFFFFF',
-        padding: compact ? '18px 22px 15px' : '22px 24px 18px',
-        borderBottom: '2px solid #D4B46A',
-      }}
-    >
+    <div style={{ backgroundColor: '#FFFFFF' }}>
       <div
         style={{
+          backgroundColor: pal.subtleBg,
+          borderBottom: `1px solid ${pal.hairline}`,
+          padding: compact ? '8px 22px' : '9px 26px',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
+          flexWrap: 'wrap',
           gap: 10,
-          paddingBottom: 9,
-          borderBottom: '1px solid rgba(255,255,255,0.14)',
         }}
       >
-        <span style={{ fontSize: 11.5, fontWeight: 700, letterSpacing: 1.2, color: '#E2E8F0' }}>
-          {eyebrow}
-        </span>
-        <span
-          style={{
-            fontSize: 11.5,
-            color: '#F1F5F9',
-            backgroundColor: 'rgba(255,255,255,0.10)',
-            border: '1px solid rgba(255,255,255,0.16)',
-            padding: '2px 8px',
-            borderRadius: 99,
-            whiteSpace: 'nowrap',
-          }}
-        >
-          {metaRight}
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+          <span
+            style={{
+              display: 'inline-block',
+              width: 7,
+              height: 7,
+              borderRadius: 99,
+              backgroundColor: pal.accentColor,
+              flexShrink: 0,
+            }}
+          />
+          <span style={{ fontSize: 11.8, fontWeight: 800, color: pal.cardText, letterSpacing: 0.2 }}>
+            {eyebrow}
+          </span>
+          <span style={{ fontSize: 11.2, color: pal.mutedText, whiteSpace: 'nowrap' }}>
+            {metaRight}
+          </span>
+        </div>
+
+        {stats.length > 0 && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 12,
+              fontSize: 11.8,
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
+            {stats.map((st, idx) => (
+              <span key={idx} style={{ display: 'inline-flex', alignItems: 'baseline', gap: 4, whiteSpace: 'nowrap' }}>
+                <span style={{ color: pal.mutedText, fontWeight: 500 }}>{st.label}</span>
+                <b style={{ color: resolveToneColor(st.tone, pal), fontWeight: 800 }}>{st.value}</b>
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       <div
         style={{
-          fontSize: compact ? 20 : 22,
-          fontWeight: 800,
-          color: '#FFFFFF',
-          lineHeight: 1.34,
-          letterSpacing: -0.2,
-          marginTop: 11,
+          padding: compact ? '16px 22px 13px' : '22px 26px 16px',
+          borderBottom: `1px solid ${pal.hairline}`,
         }}
       >
-        {headline}
-      </div>
-      {subtitle && !compact && (
-        <div style={{ fontSize: 12, color: 'rgba(226,232,240,0.82)', marginTop: 5, letterSpacing: 0.2 }}>
-          {subtitle}
-        </div>
-      )}
-
-      {stats.length > 0 && (
         <div
           style={{
-            display: 'grid',
-            gridTemplateColumns: `repeat(${stats.length}, minmax(0, 1fr))`,
-            gap: 10,
-            marginTop: compact ? 12 : 14,
+            fontSize: compact ? 21 : 25,
+            fontWeight: 800,
+            color: pal.cardText,
+            lineHeight: 1.3,
+            letterSpacing: -0.4,
           }}
         >
-          {stats.map((st, idx) => {
-            const valStr = String(st.value || '');
-            const valFontSize = valStr.length >= 13 ? (compact ? 13 : 14) : valStr.length >= 10 ? (compact ? 14 : 15) : compact ? 15 : 16.5;
-            return (
-              <div
-                key={idx}
-                style={{
-                  backgroundColor: 'rgba(255,255,255,0.09)',
-                  border: '1px solid rgba(255,255,255,0.16)',
-                  borderTop: `2px solid ${resolveToneAccent(st.tone, true)}`,
-                  borderRadius: 8,
-                  padding: compact ? '8px 10px' : '9px 11px',
-                  minWidth: 0,
-                }}
-              >
-                <div style={{ fontSize: 11, color: 'rgba(226,232,240,0.82)', fontWeight: 500 }}>{st.label}</div>
-                <div
-                  style={{
-                    fontSize: valFontSize,
-                    fontWeight: 800,
-                    color: resolveToneColor(st.tone, true),
-                    marginTop: 3,
-                    fontVariantNumeric: 'tabular-nums',
-                    whiteSpace: 'nowrap',
-                    letterSpacing: valStr.length >= 12 ? -0.3 : 0,
-                  }}
-                >
-                  {st.value}
-                </div>
-              </div>
-            );
-          })}
+          {headline}
         </div>
-      )}
+        {subtitle && (
+          <div
+            style={{
+              fontSize: 12.4,
+              color: pal.mutedText,
+              marginTop: 7,
+              lineHeight: 1.55,
+              fontWeight: 500,
+            }}
+          >
+            {subtitle}
+          </div>
+        )}
+      </div>
     </div>
   );
 };
@@ -431,6 +467,7 @@ export const CardCoverSummary: React.FC<{
 }) => {
   const pal = getClientCardPalette(template);
   const isWechat = template === 'wechat';
+  const isEditorial = pal.isEditorial;
   const signals = (watchSignals || []).filter(Boolean).slice(0, 2);
 
   return (
@@ -440,15 +477,15 @@ export const CardCoverSummary: React.FC<{
         width: '100%',
         maxWidth: 750,
         margin: '0 auto',
-        borderRadius: isWechat ? 14 : 12,
+        borderRadius: isEditorial ? 6 : isWechat ? 14 : 12,
         overflow: 'hidden',
         border: pal.cardBorder,
         backgroundColor: pal.cardBg,
         color: pal.cardText,
-        fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
+        fontFamily: pal.sansFont,
         fontVariantNumeric: 'tabular-nums',
-        boxShadow: '0 10px 28px rgba(15,23,42,0.08)',
-        padding: isWechat ? '20px 22px' : 0,
+        boxShadow: '0 8px 24px rgba(15,23,42,0.06)',
+        padding: isWechat ? '18px 22px' : 0,
         boxSizing: 'border-box',
       }}
     >
@@ -463,7 +500,7 @@ export const CardCoverSummary: React.FC<{
 
       <div
         style={{
-          padding: isWechat ? 0 : '16px 24px 18px',
+          padding: isWechat ? 0 : isEditorial ? '14px 28px 18px' : '16px 26px 18px',
           display: 'flex',
           flexDirection: 'column',
           gap: 12,
@@ -474,14 +511,11 @@ export const CardCoverSummary: React.FC<{
             style={{
               backgroundColor: pal.verdictBg,
               borderLeft: pal.verdictBorder,
-              borderTop: pal.panelBorder,
-              borderRight: pal.panelBorder,
-              borderBottom: pal.panelBorder,
-              borderRadius: 9,
+              borderRadius: isEditorial ? 4 : 8,
               padding: '12px 15px',
             }}
           >
-            <div style={{ fontSize: 12, fontWeight: 800, color: pal.verdictLabel, marginBottom: 4 }}>
+            <div style={{ fontSize: 11.8, fontWeight: 800, color: pal.verdictLabel, marginBottom: 4 }}>
               {verdictLabel}
             </div>
             {stageVerdict && (
@@ -519,11 +553,11 @@ export const CardCoverSummary: React.FC<{
             style={{
               backgroundColor: pal.panelBg,
               border: pal.panelBorder,
-              borderRadius: 9,
+              borderRadius: isEditorial ? 4 : 8,
               padding: '12px 15px',
             }}
           >
-            <div style={{ fontSize: 12, fontWeight: 800, color: pal.sectionTitle, marginBottom: 7 }}>
+            <div style={{ fontSize: 11.8, fontWeight: 800, color: pal.sectionTitle, marginBottom: 7 }}>
               {watchTitle}
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
