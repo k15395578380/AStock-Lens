@@ -251,12 +251,8 @@ export const StockMatrixClientCard: React.FC<StockMatrixClientCardProps> = ({
         elementId="clean-stock-matrix-card"
         template={template}
         viewMode="full"
-        eyebrow={
-          template === 'blackgold'
-            ? 'PRIVATE WEALTH RESEARCH · 白盒基本面与估值地图'
-            : '跨市场基本面与白盒估值总览（L1 首轮地图）'
-        }
-        metaRight={`${(data?.updated_at || '').slice(0, 10)}｜${authorTag}`}
+        eyebrow="跨市场基本面与白盒估值总览（L1 首轮地图）"
+        metaRight={`${(data?.updated_at || '').slice(0, 10)} · ${authorTag}`}
         headline={
           groupMode === 'quadrant'
             ? '核心关注标的：四象限基本面质量与估值水位地图'
