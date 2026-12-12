@@ -14,14 +14,17 @@
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
+import time
 from datetime import datetime
 from typing import Any
 
 from ..datasource.akshare_source import source
 from ..db import get_setting, set_setting
-from . import llm
+from . import cache, llm
+from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK
 from .compliance_guard import check_advisor_compliance
 from .stock_research_analytics import WATCHLISTS_SETTING_KEY, list_client_watchlists
 from .style_memory_service import build_few_shot_style_prompt
@@ -310,6 +313,52 @@ def _build_deterministic_channels(
     return {"moments": moments, "group": group, "dm": dm}
 
 
+MULTI_CHANNEL_CACHE_KEY = "multi_channel_rewrite_cache_v1"
+
+
+def _compress_source_for_rewrite(raw: str, max_chars: int = 1350) -> str:
+    """清洗分隔线、免责声明尾巴与多余空行，压缩输入 Token 以显著降低 AI 首字延迟。"""
+    lines: list[str] = []
+    for ln in str(raw or "").splitlines():
+        s = ln.strip()
+        if not s or set(s) <= {"━", "-", "—", "=", "_"}:
+            continue
+        if s.startswith(("💡", "免责声明", "风险提示", "只做客观数据复盘", "（只做客观")):
+            continue
+        lines.append(s)
+    return "\n".join(lines)[:max_chars]
+
+
+def _multi_channel_cache_fingerprint(scene_key: str, dt: str, raw: str, hint: str, use_ai: bool) -> str:
+    digest_src = f"{scene_key}|{dt}|{int(bool(use_ai))}|{hint}|{raw.strip()}"
+    return hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:20]
+
+
+def _load_multi_channel_cache(fp: str) -> dict[str, Any] | None:
+    mem_hit = cache.get(f"mc_rewrite:{fp}")
+    if isinstance(mem_hit, dict) and mem_hit.get("channels"):
+        return mem_hit
+    store = get_setting(MULTI_CHANNEL_CACHE_KEY, {}) or {}
+    if isinstance(store, dict):
+        db_hit = store.get(fp)
+        if isinstance(db_hit, dict) and db_hit.get("channels"):
+            cache.set(f"mc_rewrite:{fp}", db_hit, ttl=1800)
+            return db_hit
+    return None
+
+
+def _save_multi_channel_cache(fp: str, result_obj: dict[str, Any]) -> None:
+    cache.set(f"mc_rewrite:{fp}", result_obj, ttl=1800)
+    store = get_setting(MULTI_CHANNEL_CACHE_KEY, {}) or {}
+    if not isinstance(store, dict):
+        store = {}
+    store[fp] = {**result_obj, "_ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    if len(store) > 24:
+        keys_sorted = sorted(store.keys(), key=lambda k: str((store.get(k) or {}).get("_ts") or ""), reverse=True)
+        store = {k: store[k] for k in keys_sorted[:24]}
+    set_setting(MULTI_CHANNEL_CACHE_KEY, store)
+
+
 def rewrite_brief_multi_channel(
     *,
     scene: str = "review",
@@ -317,8 +366,10 @@ def rewrite_brief_multi_channel(
     date_str: str = "",
     client_hint: str = "",
     use_ai: bool = True,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """将早/中/晚报一键拆解改写为 3 套完全不同结构与语气的去同质化对客文案。"""
+    """将早/中/晚报一键拆解改写为 3 套完全不同结构与语气的去同质化对客文案（带二级缓存与输入压缩）。"""
+    t0 = time.perf_counter()
     raw = str(source_text or "").strip()
     if len(raw) < 15:
         raise ValueError("待改写的早中晚报内容过短（至少需 15 字），请先生成或粘贴正文")
@@ -327,34 +378,47 @@ def rewrite_brief_multi_channel(
     meta = SCENE_META[scene_key]
     dt = str(date_str or datetime.now().strftime("%Y-%m-%d")).strip()
     hint = str(client_hint or "").strip()[:60]
+    fp = _multi_channel_cache_fingerprint(scene_key, dt, raw, hint, use_ai)
+
+    if not force:
+        cached_obj = _load_multi_channel_cache(fp)
+        if cached_obj:
+            return clean_json({
+                **cached_obj,
+                "cached": True,
+                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+            })
 
     fallback_map = _build_deterministic_channels(scene_key, raw, dt, hint)
     final_map = dict(fallback_map)
     model_used = "deterministic_template"
     source_modes = {"moments": "template", "group": "template", "dm": "template"}
+    ai_succeeded = False
 
-    if use_ai and llm.available(scene="morning_brief" if scene_key == "morning" else "market_review"):
+    llm_scene = "morning_brief" if scene_key == "morning" else "market_review"
+    if use_ai and llm.available(scene=llm_scene):
         style_block = build_few_shot_style_prompt(meta["style_scene"], max_examples=1)
         hint_line = f"老客画像/关注点提示：{hint}\n" if hint else ""
+        compact_raw = _compress_source_for_rewrite(raw, max_chars=1350)
         sys_prompt = (
-            "你是一位资深持牌证券投顾的内容主编，擅长解决“早中晚报同质化、像群发模板”的痛点。\n"
-            "请严格基于用户提供的原始早/中/晚报事实与数据，将其改写为 3 套结构、字数、语气截然不同的渠道文案，返回 JSON：\n"
+            "你是资深持牌证券投顾内容主编，负责将早/中/晚报一键拆解为 3 套结构、字数、语气完全不同的渠道文案，严格输出 JSON：\n"
             "{\n"
-            '  "moments": "朋友圈极简金句版（45~85字）：1个反常识/干练切入 + 1组硬数据 + 1句克制观察；绝不写长段、绝不用“整体来看/值得注意的是/综上所述”、不带标题框",\n'
-            '  "group": "微信群结构速览版（110~180字）：首行带【日期 时段速览】，正文严格用 3 条极短分点（盘面/主线/观察位），末尾加一句（客观数据梳理，仅供投研参考），让群友 3 秒扫完",\n'
-            '  "dm": "1对1老客破冰私聊版（75~135字）：像熟人发微信一样自然口语开场，只提 1 个今天最值得聊的细节，绝不能像群发公告，最后用一句轻松开放式提问自然收尾"\n'
+            '  "moments": "朋友圈极简金句版（45~85字）：1个反常识/干练切入 + 1组硬数据 + 1句克制观察；绝不写长段、不带标题框",\n'
+            '  "group": "微信群结构速览版（110~170字）：首行带【日期 时段速览】，正文严格用 3 条极短分点（盘面/主线/观察位），末尾加（客观数据梳理，仅供投研参考），3秒扫完",\n'
+            '  "dm": "1对1老客破冰私聊版（70~125字）：像熟人发微信一样自然口语开场，只提 1 个今天最值得聊的细节，零群发感，最后一句轻松提问收尾"\n'
             "}\n"
             "⚠️ 绝对合规红线：\n"
             "1. 严禁任何荐股/买卖指令（买入/卖出/加仓/减仓/抄底/逃顶/目标价/止损位等）；\n"
             "2. 严禁收益承诺或极端情绪词（必涨/稳赚/翻倍/崩盘/暴跌预警等）；\n"
             "3. 所有指数、涨跌幅、成交额、板块名称必须 100% 来自输入原文，严禁编造数字。"
+            + ANTI_AI_SLOP_PROMPT_BLOCK
             + style_block
         )
         user_prompt = (
             f"日期：{dt}｜时段：{meta['label']}\n"
             f"{hint_line}"
-            f"【原始早/中/晚报正文】\n{raw[:2400]}\n\n"
-            "请输出严格 JSON 对象，包含 moments、group、dm 三个字符串字段。"
+            f"【原始正文】\n{compact_raw}\n\n"
+            "直接输出 JSON 对象（仅含 moments、group、dm 三个字符串字段）。"
         )
         try:
             parsed, m_tag = llm.chat_json(
@@ -362,9 +426,9 @@ def rewrite_brief_multi_channel(
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                scene="morning_brief" if scene_key == "morning" else "market_review",
-                temperature=0.35,
-                max_tokens=1200,
+                scene=llm_scene,
+                temperature=0.3,
+                max_tokens=760,
                 expected_type=dict,
             )
             if isinstance(parsed, dict):
@@ -376,6 +440,7 @@ def rewrite_brief_multi_channel(
                         if chk["passed"]:
                             final_map[ch_key] = cand
                             source_modes[ch_key] = "ai"
+                            ai_succeeded = True
                         else:
                             log.warning("三渠道改写[%s]命中合规词(%s)，自动回退模板", ch_key, chk["hits"])
                             source_modes[ch_key] = "compliance_fallback"
@@ -415,11 +480,17 @@ def rewrite_brief_multi_channel(
         },
     ]
 
-    return clean_json({
+    out_payload = {
         "ok": True,
         "scene": scene_key,
         "scene_label": meta["label"],
         "date": dt,
         "model": model_used,
         "channels": channel_specs,
-    })
+        "cached": False,
+        "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+    }
+    # 仅在极速模板模式或 AI 成功时写入缓存，避免 AI 失败降级结果污染缓存
+    if (not use_ai) or ai_succeeded:
+        _save_multi_channel_cache(fp, out_payload)
+    return clean_json(out_payload)

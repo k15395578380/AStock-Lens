@@ -59,7 +59,7 @@ def _build_dynamic_rule_review_verdict(
         key_variables = f"全天成交 {vol_desc}{etf_hint}，{bot_ind_str} 领跌砸盘，跌停 {dt_cnt} 家。"
         watch_signals = [
             f"承接锚点：明天早盘先看惯性下杀后，宽基 ETF 或 {top_ind_name} 能不能带量把上涨家数拉回 2500 家以上；单边普跌没行情的板块直接跳过。",
-            "应对思路：先守住仓位纪律控回撤，高弹性方向等右侧真金白银放量承接走出来再动手。",
+            "应对思路：连续回调后的低位不情绪化越跌越减，真要调仓等反抽阳线顺势做减法；单根反抽阳线也不急着追高加回，先看持续放量能否扭转趋势。",
         ]
         return stage_verdict, key_variables, watch_signals
 

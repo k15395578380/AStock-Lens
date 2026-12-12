@@ -173,7 +173,7 @@ def _compute_sentiment_temp(
         stage = "震荡轮动（重结构轻指数，买跌不追高）"
         color = "#fa8c16"
     elif temp >= 28:
-        stage = "低温防守（控制仓位，聚焦高股息/核心前排）"
+        stage = "低温磨底（不追杀低位，只看抗跌前排）"
         color = "#1677ff"
     else:
         stage = "情绪冰点（恐慌宣泄尾声，观察先手试错信号）"

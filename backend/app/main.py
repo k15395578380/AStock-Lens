@@ -1076,6 +1076,7 @@ def api_rewrite_multi_channel_copy(payload: dict[str, Any]) -> dict[str, Any]:
             date_str=str(p.get("date") or ""),
             client_hint=str(p.get("client_hint") or ""),
             use_ai=bool(p.get("use_ai", True)),
+            force=bool(p.get("force", False)),
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e

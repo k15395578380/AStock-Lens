@@ -372,7 +372,7 @@ def _build_dynamic_rule_intraday_verdict(
         key_variables = f"预计全天成交 {est_str}（{vol_label or '量能变化'}），{dn_sec} 领跌拖累情绪，重点看护盘资金承接力度。"
         watch_signals = [
             f"{phase_word}承接锚点：只盯宽基 ETF 或 {top_sec} 能否带量把上涨家数拉起来、跌停家数收敛；单边走弱没行情的板块直接跳过。",
-            "仓位纪律：先控住总仓位与回撤，高波动方向在右侧放量承接走出来之前不盲目左侧抄底。",
+            "仓位纪律：连续下杀的低位方向不追跌割肉，仓位调整留到修复反抽阳线时顺势处理；反抽阳线也不急着追高加回，先看能否放量扭转趋势。",
         ]
         return stage_verdict, key_variables, watch_signals
 
