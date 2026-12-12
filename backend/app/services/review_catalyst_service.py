@@ -283,11 +283,13 @@ def _run_catalyst_attribution(
         "   - `stage_verdict`（🎯 当前盘面定调）：1~2句（40~85字）鲜明钉死今日收盘后市场所处阶段与总应对基调（如普跌未见恐慌出清/缩量平衡点时直接提示防守控回撤，不急着左侧接飞刀）；\n"
         "   - `key_variables`（⚡ 核心变量与矛盾）：1~2句（35~75字）点出今日量能、情绪溢价或主线分化中的最大矛盾；\n"
         "   - `watch_signals`（👀 次日关键观察与应对路标）：数组（1~3条，每条28~60字，不带序号），只点明次日真正有博弈价值的量能/主线验证锚点与中性仓位纪律（普跌没行情的方向直接不提，严禁机械写观察是否企稳或硬塞红利底仓）；\n"
+        "   - `counter_thesis`（🔄 反向压力测试）：1句话（25~55字）站在反方视角挑出今天定调最硬的一个反驳点；\n"
+        "   - `falsify_line`（🚨 认错/证伪线）：1句话（25~55字）把反驳点落成带具体数字的次日认错条件（禁用若…则…句式，直接写「明天……即推翻当前定调」）；\n"
         + ANTI_AI_SLOP_PROMPT_BLOCK
         + "3. 严格返回 JSON 对象：\n"
         '{"items":[{"id":123,"tag":"海外冲击|宏观政策|板块催化|流动性","sector":"受影响板块或大盘","reason_hint":"一句话讲清传导逻辑"}],'
         '"fallback_note":"若items为空，用一句话客观说明今日主要受资金轮动/技术结构驱动",'
-        '"stage_verdict":"...","key_variables":"...","watch_signals":["...","..."]}'
+        '"stage_verdict":"...","key_variables":"...","watch_signals":["...","..."],"counter_thesis":"...","falsify_line":"..."}'
     )
     user_prompt = (
         f"日期：{date_str}\n"
@@ -347,6 +349,8 @@ def _run_catalyst_attribution(
     if isinstance(parsed, dict):
         ai_verdict = str(parsed.get("stage_verdict") or "").strip()
         ai_vars = str(parsed.get("key_variables") or "").strip()
+        ai_counter = str(parsed.get("counter_thesis") or "").strip()
+        ai_falsify = str(parsed.get("falsify_line") or "").strip()
         raw_sigs = parsed.get("watch_signals")
         ai_sigs = [
             re.sub(r"^[\d①②③④•·.\s、]+", "", str(x).strip()).strip()
@@ -356,6 +360,8 @@ def _run_catalyst_attribution(
         if ai_verdict or ai_sigs:
             clean_sigs = [s for s in ai_sigs if audit_anti_ai_slop(s)["passed"]]
             verdict_chk = audit_anti_ai_slop(f"{ai_verdict}\n{ai_vars}")
+            clean_counter = ai_counter if audit_anti_ai_slop(ai_counter)["passed"] else ""
+            clean_falsify = ai_falsify if audit_anti_ai_slop(ai_falsify)["passed"] else ""
             sigs_ok = (not ai_sigs) or (len(clean_sigs) > 0)
             if verdict_chk["passed"] and sigs_ok:
                 record_review_scenarios(
@@ -364,6 +370,9 @@ def _run_catalyst_attribution(
                     key_variables=ai_vars,
                     watch_signals=clean_sigs,
                     source_mode="ai",
+                    top_sector=str(ind_top[0]["name"]) if ind_top else "",
+                    counter_thesis=clean_counter,
+                    falsify_line=clean_falsify,
                 )
             else:
                 all_hits = audit_anti_ai_slop("\n".join([ai_verdict, ai_vars, *ai_sigs]))["hits"]

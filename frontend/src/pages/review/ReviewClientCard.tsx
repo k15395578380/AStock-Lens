@@ -567,6 +567,28 @@ export const ReviewClientCard: React.FC<ReviewClientCardProps> = ({
             </div>
           )}
           <div style={{ color: pal.cardText, marginTop: 2 }}>{priorVerif.actual_summary}</div>
+          {Array.isArray(priorVerif.propositions) && priorVerif.propositions.length > 0 && (
+            <div style={{ marginTop: 6, paddingTop: 6, borderTop: `1px dashed ${pal.hairline}`, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {priorVerif.hit_summary && (
+                <div style={{ fontSize: 11, fontWeight: 700, color: pal.verifTitle }}>
+                  明日验证命题回溯 · {priorVerif.hit_summary}
+                </div>
+              )}
+              {priorVerif.propositions.map((prop: any, idx: number) => (
+                <div key={prop.id || idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, fontSize: 11.4 }}>
+                  <span style={{ color: pal.subText }}>
+                    <b style={{ color: prop.status === 'hit' ? pal.upText : prop.status === 'miss' ? pal.downText : pal.mutedText, marginRight: 5 }}>
+                      {prop.badge}
+                    </b>
+                    {prop.label}
+                  </span>
+                  <span style={{ color: pal.mutedText, fontSize: 11, flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                    {prop.actual_value}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -779,6 +801,32 @@ export const ReviewClientCard: React.FC<ReviewClientCardProps> = ({
           watchSignals={card.watch_signals || []}
           renderText={(txt) => <HighlightedText text={txt} />}
         />
+        {(card.falsify_line || card.counter_thesis) && (
+          <div
+            style={{
+              marginTop: 8,
+              backgroundColor: pal.subtleBg,
+              border: pal.panelBorder,
+              borderLeft: `3px solid ${pal.accentColor}`,
+              borderRadius: pal.isEditorial ? 4 : 8,
+              padding: '9px 12px',
+              fontSize: 11.8,
+              lineHeight: 1.6,
+              color: pal.subText,
+            }}
+          >
+            {card.counter_thesis && (
+              <div>
+                <HighlightedText text={card.counter_thesis} />
+              </div>
+            )}
+            {card.falsify_line && (
+              <div style={{ marginTop: card.counter_thesis ? 3 : 0, color: pal.cardText, fontWeight: 600 }}>
+                <HighlightedText text={card.falsify_line} />
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </>
   );

@@ -591,6 +591,28 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
             </div>
           )}
           <div style={{ color: pal.cardText, marginTop: 2 }}>{priorVerif.actual_summary}</div>
+          {Array.isArray(priorVerif.propositions) && priorVerif.propositions.length > 0 && (
+            <div style={{ marginTop: 6, paddingTop: 6, borderTop: `1px dashed ${pal.hairline}`, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {priorVerif.hit_summary && (
+                <div style={{ fontSize: 11, fontWeight: 700, color: pal.verifTitle }}>
+                  前日验证命题回溯 · {priorVerif.hit_summary}
+                </div>
+              )}
+              {priorVerif.propositions.map((prop: any, idx: number) => (
+                <div key={prop.id || idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, fontSize: 11.4 }}>
+                  <span style={{ color: pal.subText }}>
+                    <b style={{ color: prop.status === 'hit' ? pal.upText : prop.status === 'miss' ? pal.downText : pal.mutedText, marginRight: 5 }}>
+                      {prop.badge}
+                    </b>
+                    {prop.label}
+                  </span>
+                  <span style={{ color: pal.mutedText, fontSize: 11, flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                    {prop.actual_value}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

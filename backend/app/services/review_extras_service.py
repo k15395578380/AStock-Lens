@@ -6,6 +6,7 @@ from typing import Any
 
 from .anti_ai_slop import HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop
 from .etf_flow_service import get_etf_flow_overview
+from .fact_guard import build_review_fact_trace
 from .review_catalyst_service import extract_market_catalysts_async
 from .scenario_tracker_service import get_saved_review_scenarios, record_review_scenarios
 
@@ -101,6 +102,46 @@ def _build_dynamic_rule_review_verdict(
         "应对思路：底仓只留业绩扎实或逆势抗跌的方向，机动仓沿着政策与产业节点分歧低吸，绝不追日内脉冲高点；弱势无量板块先放一边。",
     ]
     return stage_verdict, key_variables, watch_signals
+
+
+def _build_counter_thesis_and_falsify(
+    sh_pct: float,
+    cy_pct: float,
+    tot_yi: float | None,
+    up_cnt: int,
+    down_cnt: int,
+    seal_rate: Any,
+    prev_zt_prem: float | None,
+    temp: int,
+    top_ind_name: str,
+) -> tuple[str, str]:
+    """单轮反向压力测试 -> 量化认错/证伪线（纯代码零AI腔兜底，直接对应次日可核验锚点）。"""
+    tot_stocks = max(1, up_cnt + down_cnt)
+    up_ratio = up_cnt / tot_stocks * 100.0
+    prem = float(prev_zt_prem) if prev_zt_prem is not None else 0.0
+    seal_num = float(seal_rate) if isinstance(seal_rate, (int, float)) else 70.0
+    up_vol = f"{round(tot_yi * 1.08, -2):,.0f}亿" if tot_yi and tot_yi >= 1000 else "昨日放量一成"
+    dn_vol = f"{round(tot_yi * 0.88, -2):,.0f}亿" if tot_yi and tot_yi >= 1000 else "昨日缩量一成"
+
+    if up_ratio <= 35.0 or sh_pct <= -0.8 or cy_pct <= -1.6:
+        return (
+            "反向检验：单日急杀宣泄后容易触发次日早盘资金抢修复，不能把一天普跌直接等同于中线破位。",
+            f"认错线：明天两市成交额放大至 {up_vol} 以上且上涨家数拉回 3000 家上方，防守判断作废，盘面切回修复节奏。",
+        )
+    if seal_num < 60.0 or prem < -0.5:
+        return (
+            f"反向检验：高分歧日往往也是筹码换手日，只要 {top_ind_name} 核心前排次日迅速反包，分歧就会转成二次加速。",
+            f"认错线：明天封板率回到 75% 以上且 {top_ind_name} 领涨延续，谨慎防退潮的判断作废。",
+        )
+    if up_ratio >= 65.0 and temp >= 58:
+        return (
+            "反向检验：普涨次日获利盘集中兑现，量能一旦跟不上，早盘一致高开很容易演变成高开低走。",
+            f"认错线：明天两市成交额缩回 {dn_vol} 以下且上涨家数跌破 2000 家，进攻窗口判断作废，立刻切回防守。",
+        )
+    return (
+        f"反向检验：存量轮动市里只要增量资金进场，{top_ind_name} 领涨叠加放量就能打破电风扇格局。",
+        f"认错线：明天成交额放量站上 {up_vol} 且 {top_ind_name} 连续两日领涨，震荡轮动判断作废，按主线趋势跟踪。",
+    )
 
 
 def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[str, Any]:
@@ -275,6 +316,19 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         etf_summary=etf_summary,
     )
 
+    top_ind_name = str(ind_top[0]["name"]) if ind_top else "核心主线"
+    rule_counter, rule_falsify = _build_counter_thesis_and_falsify(
+        sh_pct=float(sh.get("pct") or 0.0),
+        cy_pct=float(cy.get("pct") or 0.0),
+        tot_yi=tot_yi,
+        up_cnt=int(up_cnt or 0),
+        down_cnt=int(down_cnt or 0),
+        seal_rate=seal_rate,
+        prev_zt_prem=prev_zt_prem,
+        temp=int(sentiment.get("temperature") or 50),
+        top_ind_name=top_ind_name,
+    )
+
     saved_sc = get_saved_review_scenarios(date_str) or {}
     saved_mode = str(saved_sc.get("source_mode") or "")
     use_saved = saved_mode in ("custom", "ai") and bool(saved_sc.get("stage_verdict") or saved_sc.get("watch_signals"))
@@ -282,6 +336,8 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         ai_blob = "\n".join([
             str(saved_sc.get("stage_verdict") or ""),
             str(saved_sc.get("key_variables") or ""),
+            str(saved_sc.get("counter_thesis") or ""),
+            str(saved_sc.get("falsify_line") or ""),
             *[str(x) for x in (saved_sc.get("watch_signals") or [])],
         ])
         slop_chk = audit_anti_ai_slop(ai_blob)
@@ -292,8 +348,11 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         stage_verdict = str(saved_sc.get("stage_verdict") or rule_verdict).strip()
         key_variables = str(saved_sc.get("key_variables") or rule_vars).strip()
         watch_signals = [str(x).strip() for x in (saved_sc.get("watch_signals") or []) if str(x).strip()][:3] or rule_sigs
+        counter_thesis = str(saved_sc.get("counter_thesis") or rule_counter).strip()
+        falsify_line = str(saved_sc.get("falsify_line") or rule_falsify).strip()
     else:
         stage_verdict, key_variables, watch_signals = rule_verdict, rule_vars, rule_sigs
+        counter_thesis, falsify_line = rule_counter, rule_falsify
         record_review_scenarios(
             trade_date=date_str,
             total_turnover_yi=tot_yi,
@@ -302,7 +361,15 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
             key_variables=key_variables,
             watch_signals=watch_signals,
             source_mode="rule",
+            top_sector=top_ind_name,
+            counter_thesis=counter_thesis,
+            falsify_line=falsify_line,
         )
+
+    fact_trace = build_review_fact_trace({
+        **payload,
+        "ladder_structure": ladder_structure,
+    })
 
     wechat_lines = [
         f"【盘后大盘复盘｜{date_str}】",
@@ -322,6 +389,8 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         f"{next_idx + 2}. 次日关键观察与应对路标：\n"
         + "\n".join(f"   • {s}" for s in watch_signals)
     )
+    if falsify_line:
+        wechat_lines.append(f"{next_idx + 3}. {falsify_line}")
     wechat_lines.append(f"（{HUMAN_COMPLIANCE_FOOTER}）")
 
     from .compliance_guard import build_review_card_hero
@@ -341,6 +410,9 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         "catalyst_note": catalyst_note,
         "ai_pending": ai_pending,
         "ladder_structure": ladder_structure,
+        "fact_trace": fact_trace,
+        "counter_thesis": counter_thesis,
+        "falsify_line": falsify_line,
         "card_hero": card_hero,
         "client_card": {
             "subtitle": "大盘复盘 · 赚钱效应 · 阶段定调与次日关键观察",
@@ -348,6 +420,7 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
             "key_points": key_points,
             "ladder_summary": ladder_summary,
             "ladder_structure": ladder_structure,
+            "fact_trace": fact_trace,
             "money_effect": {
                 "up": up_cnt,
                 "down": down_cnt,
@@ -365,6 +438,8 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
             "stage_verdict": stage_verdict,
             "key_variables": key_variables,
             "watch_signals": watch_signals,
+            "counter_thesis": counter_thesis,
+            "falsify_line": falsify_line,
             "wechat_text": "\n".join(wechat_lines),
             "compliance_footer": HUMAN_COMPLIANCE_FOOTER,
         },
