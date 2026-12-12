@@ -154,7 +154,11 @@ def _call(name: str, fn: Callable[[], Any], push2: bool = False, retries: int = 
             msg = f"{type(e).__name__}: {e}"
             health.record(name, False, time.time() - t, msg)
             err_str = str(e)
-            if push2 and any(k in err_str for k in ("Connection aborted", "RemoteDisconnected", "限流", "RateLimit", "ProxyError", "Max retries")):
+            if push2 and any(k in err_str for k in (
+                "Connection aborted", "RemoteDisconnected", "Server disconnected",
+                "RemoteProtocolError", "ReadTimeout", "ConnectTimeout", "ConnectError",
+                "限流", "RateLimit", "ProxyError", "Max retries",
+            )):
                 health.push2_block_until = time.time() + PUSH2_COOLDOWN
                 break
             if i < retries:
@@ -511,38 +515,100 @@ class AkShareSource(DataSource):
 
     # ---------- 行业 / 概念板块 ----------
     def industry_boards(self) -> pd.DataFrame:
-        df = _call("行业板块(同花顺)", ak.stock_board_industry_summary_ths)
-        df = df.rename(columns={
-            "板块": "name", "涨跌幅": "pct", "总成交额": "amount", "净流入": "net_inflow",
-            "上涨家数": "up", "下跌家数": "down", "领涨股": "leader", "领涨股-涨跌幅": "leader_pct",
-        })
-        for c in ["pct", "leader_pct"]:
-            if c in df.columns:
-                df[c] = df[c].map(parse_cn_num)
-        # 同花顺行业总成交额/净流入单位通常为亿元
-        for c in ["amount", "net_inflow"]:
-            if c in df.columns:
-                df[c] = pd.to_numeric(df[c], errors="coerce") * 1e8
-        for c in ["up", "down"]:
-            if c in df.columns:
-                df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype(int)
         cols = ["name", "pct", "amount", "net_inflow", "up", "down", "leader", "leader_pct"]
+        try:
+            df = _call("行业板块(同花顺)", ak.stock_board_industry_summary_ths, retries=0)
+            df = df.rename(columns={
+                "板块": "name", "涨跌幅": "pct", "总成交额": "amount", "净流入": "net_inflow",
+                "上涨家数": "up", "下跌家数": "down", "领涨股": "leader", "领涨股-涨跌幅": "leader_pct",
+            })
+            for c in ["pct", "leader_pct"]:
+                if c in df.columns:
+                    df[c] = df[c].map(parse_cn_num)
+            for c in ["amount", "net_inflow"]:
+                if c in df.columns:
+                    df[c] = pd.to_numeric(df[c], errors="coerce") * 1e8
+            for c in ["up", "down"]:
+                if c in df.columns:
+                    df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype(int)
+            if df is not None and not df.empty:
+                return df[[c for c in cols if c in df.columns]].copy()
+        except SourceUnavailable:
+            pass
+
+        df = _call("行业板块(新浪)", lambda: ak.stock_sector_spot(indicator="新浪行业"), retries=1)
+        df = df.rename(columns={
+            "板块": "name", "涨跌幅": "pct", "总成交额": "amount",
+            "股票名称": "leader", "个股-涨跌幅": "leader_pct",
+        })
+        for c in ["pct", "leader_pct", "amount"]:
+            if c in df.columns:
+                df[c] = pd.to_numeric(df[c], errors="coerce")
+        df["net_inflow"] = None
+        df["up"] = 0
+        df["down"] = 0
         return df[[c for c in cols if c in df.columns]].copy()
 
     def concept_boards(self) -> pd.DataFrame:
-        df = _call("概念板块(同花顺)", lambda: ak.stock_fund_flow_concept(symbol="即时"))
-        df = df.rename(columns={
-            "行业": "name", "行业-涨跌幅": "pct", "净额": "net_inflow",
-            "公司家数": "count", "领涨股": "leader", "领涨股-涨跌幅": "leader_pct",
-        })
-        for c in ["pct", "leader_pct"]:
-            if c in df.columns:
-                df[c] = df[c].map(parse_cn_num)
-        if "net_inflow" in df.columns:
-            # 同花顺概念资金流净额单位为亿元
-            df["net_inflow"] = pd.to_numeric(df["net_inflow"], errors="coerce") * 1e8
+        """极速获取概念板块涨跌与领涨股（新浪单请求 <0.3s 优先，彻底淘汰同花顺多页 tqdm 爬虫与反爬崩溃）。"""
+        from ..db import get_setting, set_setting
+
         cols = ["name", "pct", "net_inflow", "count", "leader", "leader_pct"]
-        return df[[c for c in cols if c in df.columns]].copy()
+        cache_key = "last_valid:concept_boards_v1"
+
+        def _fetch_sina_concept() -> pd.DataFrame:
+            raw = ak.stock_sector_spot(indicator="概念")
+            if raw is None or raw.empty:
+                raise ValueError("新浪概念板块返回为空")
+            out_df = raw.rename(columns={
+                "板块": "name", "涨跌幅": "pct", "公司家数": "count",
+                "股票名称": "leader", "个股-涨跌幅": "leader_pct",
+            })
+            for c in ["pct", "leader_pct", "count"]:
+                if c in out_df.columns:
+                    out_df[c] = pd.to_numeric(out_df[c], errors="coerce")
+            out_df["net_inflow"] = None
+            return out_df[[c for c in cols if c in out_df.columns]].copy()
+
+        def _fetch_em_concept() -> pd.DataFrame:
+            raw = ak.stock_board_concept_name_em()
+            if raw is None or raw.empty:
+                raise ValueError("东财概念板块返回为空")
+            out_df = raw.rename(columns={
+                "板块名称": "name", "涨跌幅": "pct",
+                "领涨股票": "leader", "领涨股票-涨跌幅": "leader_pct",
+            })
+            for c in ["pct", "leader_pct"]:
+                if c in out_df.columns:
+                    out_df[c] = pd.to_numeric(out_df[c], errors="coerce")
+            if "上涨家数" in raw.columns and "下跌家数" in raw.columns:
+                out_df["count"] = pd.to_numeric(raw["上涨家数"], errors="coerce").fillna(0) + pd.to_numeric(raw["下跌家数"], errors="coerce").fillna(0)
+            else:
+                out_df["count"] = None
+            out_df["net_inflow"] = None
+            return out_df[[c for c in cols if c in out_df.columns]].copy()
+
+        df = pd.DataFrame()
+        try:
+            df = _call("概念板块(新浪)", _fetch_sina_concept, retries=1)
+        except SourceUnavailable:
+            try:
+                df = _call("概念板块(东财)", _fetch_em_concept, push2=True, retries=0)
+            except SourceUnavailable:
+                saved = get_setting(cache_key)
+                if isinstance(saved, list) and saved:
+                    log.info("概念板块实时通道暂不可用，已平滑回退最近有效快照(%d条)", len(saved))
+                    return pd.DataFrame(saved)[[c for c in cols if c in saved[0]]].copy()
+                raise
+
+        if len(df) >= 10:
+            try:
+                snap = df.dropna(subset=["pct"]).sort_values("pct", ascending=False)
+                keep = pd.concat([snap.head(20), snap.tail(15)]).drop_duplicates(subset=["name"])
+                set_setting(cache_key, keep.where(pd.notna(keep), None).to_dict("records"))
+            except Exception:
+                pass
+        return df
 
     # ---------- 涨跌停与短线情绪 ----------
     def limit_up_pool(self, date: str) -> pd.DataFrame:
@@ -576,8 +642,11 @@ class AkShareSource(DataSource):
         return df[[c for c in ["code", "name", "inflow", "outflow", "net", "amount", "turnover"] if c in df.columns]]
 
     def fund_flow_top(self, limit: int = 20) -> pd.DataFrame:
-        """极速获取主力净流入前 N 只个股（单次请求 0.2s，避免翻页拉取全市场 178 页阻塞 40 秒）。"""
+        """极速获取主力净流入前 N 只个股（单次请求 0.2s + 浏览器头防断连 + 本地快照平滑兜底）。"""
+        from ..db import get_setting, set_setting
+
         n = max(10, min(int(limit), 50))
+        cache_key = "last_valid:fund_flow_top_v1"
 
         def _fetch_em_top() -> pd.DataFrame:
             url = "https://push2.eastmoney.com/api/qt/clist/get"
@@ -592,7 +661,12 @@ class AkShareSource(DataSource):
                 "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
                 "fields": "f12,f14,f8,f6,f62",
             }
-            r = get_http_client().get(url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=6.0)
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+                "Referer": "https://quote.eastmoney.com/",
+                "Accept": "application/json, text/plain, */*",
+            }
+            r = get_http_client().get(url, params=params, headers=headers, timeout=4.5)
             r.raise_for_status()
             diff = ((r.json() or {}).get("data") or {}).get("diff") or []
             rows = []
@@ -611,7 +685,22 @@ class AkShareSource(DataSource):
                 raise ValueError("东财主力净流入榜返回为空")
             return pd.DataFrame(rows)
 
-        return _call("主力资金TOP(东财)", _fetch_em_top, push2=True, retries=0)
+        try:
+            df = _call("主力资金TOP(东财)", _fetch_em_top, push2=True, retries=0)
+        except SourceUnavailable as e:
+            saved = get_setting(cache_key)
+            if isinstance(saved, list) and saved:
+                log.info("主力资金TOP(东财) 暂不可用，已平滑回退最近有效快照(%d只)", len(saved))
+                return pd.DataFrame(saved)
+            log.info("主力资金TOP(东财) 暂不可用且无历史快照，降级返回空表: %s", e)
+            return pd.DataFrame(columns=["code", "name", "net", "amount", "turnover"])
+
+        if not df.empty:
+            try:
+                set_setting(cache_key, df.head(n).where(pd.notna(df), None).to_dict("records"))
+            except Exception:
+                pass
+        return df
 
     def stock_extra(self) -> pd.DataFrame:
         df = _call("千股千评(东财)", ak.stock_comment_em)
