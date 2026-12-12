@@ -20,6 +20,7 @@ from sqlalchemy import asc, select
 
 from ..db import NewsItem, SessionLocal, Setting, delete_setting, get_setting, set_setting
 from . import cache, llm
+from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK
 from .utils import extract_json_safely
 
 _review_cat_inflight: set[str] = set()
@@ -279,10 +280,11 @@ def _run_catalyst_attribution(
         "【硬性准则】：\n"
         "1. 严禁编造数据、游资黑话、具体个股代码或喊单词汇；\n"
         "2. **彻底废除涨跌平两头堵的绿/黄/红三态套话**：\n"
-        "   - `stage_verdict`（🎯 当前盘面定调）：1~2句（40~85字）鲜明钉死今日收盘后市场所处阶段与总应对基调（如普跌未见恐慌出清/缩量平衡点时明确提示处于休整观望窗口，不宜急于左侧抢反弹）；\n"
+        "   - `stage_verdict`（🎯 当前盘面定调）：1~2句（40~85字）鲜明钉死今日收盘后市场所处阶段与总应对基调（如普跌未见恐慌出清/缩量平衡点时直接提示防守控回撤，不急着左侧接飞刀）；\n"
         "   - `key_variables`（⚡ 核心变量与矛盾）：1~2句（35~75字）点出今日量能、情绪溢价或主线分化中的最大矛盾；\n"
-        "   - `watch_signals`（👀 次日关键观察与应对路标）：数组（1~3条，每条28~60字，不带序号），直接点明次日该盯哪几个企稳/续航信号及对应仓位节奏；\n"
-        "3. 严格返回 JSON 对象：\n"
+        "   - `watch_signals`（👀 次日关键观察与应对路标）：数组（1~3条，每条28~60字，不带序号），只点明次日真正有博弈价值的量能/主线验证锚点与中性仓位纪律（普跌没行情的方向直接不提，严禁机械写观察是否企稳或硬塞红利底仓）；\n"
+        + ANTI_AI_SLOP_PROMPT_BLOCK
+        + "3. 严格返回 JSON 对象：\n"
         '{"items":[{"id":123,"tag":"海外冲击|宏观政策|板块催化|流动性","sector":"受影响板块或大盘","reason_hint":"一句话讲清传导逻辑"}],'
         '"fallback_note":"若items为空，用一句话客观说明今日主要受资金轮动/技术结构驱动",'
         '"stage_verdict":"...","key_variables":"...","watch_signals":["...","..."]}'

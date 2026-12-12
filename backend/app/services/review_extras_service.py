@@ -58,8 +58,8 @@ def _build_dynamic_rule_review_verdict(
         )
         key_variables = f"全天成交 {vol_desc}{etf_hint}，{bot_ind_str} 领跌砸盘，跌停 {dt_cnt} 家。"
         watch_signals = [
-            f"止跌锚点：明天早盘先看惯性下杀后能不能缩量稳住，或者宽基 ETF 和 {top_ind_name} 放量把上涨家数拉回 2500 家以上。",
-            "应对思路：红利收息底仓拿稳不动，高弹性成长股先等右侧止跌信号走出来再动手。",
+            f"承接锚点：明天早盘先看惯性下杀后，宽基 ETF 或 {top_ind_name} 能不能带量把上涨家数拉回 2500 家以上；单边普跌没行情的板块直接跳过。",
+            "应对思路：先守住仓位纪律控回撤，高弹性方向等右侧真金白银放量承接走出来再动手。",
         ]
         return stage_verdict, key_variables, watch_signals
 
@@ -98,7 +98,7 @@ def _build_dynamic_rule_review_verdict(
     key_variables = f"两市成交 {vol_desc}{etf_hint}，{top_ind_str} 局部走强，{bot_ind_str} 拖累盘面。"
     watch_signals = [
         f"破局锚点：明天盯紧成交额能不能较 {tot_ref} 放大一成以上，同时看今天领涨的 {top_ind_name} 能不能打破一日游。",
-        "应对思路：底仓拿稳红利和业绩确定性方向，机动仓沿着政策与产业节点分歧低吸，绝不追日内脉冲高点。",
+        "应对思路：底仓只留业绩扎实或逆势抗跌的方向，机动仓沿着政策与产业节点分歧低吸，绝不追日内脉冲高点；弱势无量板块先放一边。",
     ]
     return stage_verdict, key_variables, watch_signals
 

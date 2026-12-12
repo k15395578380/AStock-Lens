@@ -11,6 +11,7 @@ import pandas as pd
 
 from ..db import Report, SessionLocal, get_setting, set_setting
 from . import cache, llm
+from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK
 from .intraday_brief_curator import curate_intraday_flash_brief
 from .utils import clean_json, safe_round
 
@@ -363,15 +364,15 @@ def _build_dynamic_rule_intraday_verdict(
 
     # 分档 1：普跌承压盘
     if up_ratio <= 36.0 or med_num <= -1.0:
-        vol_state = "放量宣泄抛压" if vd_num >= 6 else "尚未出现恐慌盘换手出清与极致缩量平衡点"
+        vol_state = "放量宣泄抛压" if vd_num >= 6 else "尚未出现恐慌盘换手出清与极致缩量"
         stage_verdict = (
             f"截至 {snap_t} 全市场中位数 {med_num:+.2f}%、上涨占比仅 {up_ratio:.0f}%，当前{vol_state}，"
-            "盘面处于调整消化期，暂不具备左侧盲目抢反弹条件，宜多看少动。"
+            "盘面处于防守控回撤窗口，弱势无行情方向先放一边，不急着左侧伸手接飞刀。"
         )
         key_variables = f"预计全天成交 {est_str}（{vol_label or '量能变化'}），{dn_sec} 领跌拖累情绪，重点看护盘资金承接力度。"
         watch_signals = [
-            f"{phase_word}企稳信号：盯紧宽基 ETF 或 {top_sec} 能否放量带动上涨家数回升、跌停家数收敛，未见止跌信号前保持观望。",
-            "仓位应对节奏：红利防御底仓稳拿不动，高波动题材方向严控机动仓位、耐心等待缩量平衡点确认。",
+            f"{phase_word}承接锚点：只盯宽基 ETF 或 {top_sec} 能否带量把上涨家数拉起来、跌停家数收敛；单边走弱没行情的板块直接跳过。",
+            "仓位纪律：先控住总仓位与回撤，高波动方向在右侧放量承接走出来之前不盲目左侧抄底。",
         ]
         return stage_verdict, key_variables, watch_signals
 
@@ -379,12 +380,12 @@ def _build_dynamic_rule_intraday_verdict(
     if up_ratio >= 64.0 or med_num >= 0.8:
         stage_verdict = (
             f"截至 {snap_t} 盘面做多情绪饱满（上涨占比 {up_ratio:.0f}%、中位数 {med_num:+.2f}%），"
-            f"处于良性进攻窗口，宜顺势持有前排核心筹码，避免日内情绪高点盲目追涨后排。"
+            f"处于良性进攻窗口，前排核心筹码顺势拿稳，日内情绪高点别追后排。"
         )
         key_variables = f"预计全天成交 {est_str}（{vol_label or '放量配合'}），资金向 {top_sec} 集中聚拢。"
         watch_signals = [
-            f"{phase_word}续航确认：观察两市量能能否稳在 {est_str} 上方且 {top_sec} 前排封单稳固、炸板率可控。",
-            "操作应对节奏：去弱留强守住逻辑硬核方向；若后半程出现放量滞涨冲高回落，不追高加仓。",
+            f"{phase_word}续航确认：盯紧两市量能能否稳在 {est_str} 上方，以及 {top_sec} 前排封单稳固、炸板率可控。",
+            "操作应对节奏：去弱留强守住逻辑硬核方向，后半程遇到放量滞涨冲高回落时管住手不追高加仓。",
         ]
         return stage_verdict, key_variables, watch_signals
 
@@ -670,8 +671,9 @@ def generate_intraday_ai_brief(cockpit_data: dict[str, Any], custom_focus: str =
         "同时输出【盘中即时战报简评】与同步至对客长卡的【黄金三段式：当前盘面定调 + 盘中核心变量 + 关键观察信号】。\n"
         "【硬性要求】：\n"
         "1. 严禁编造数据、游资黑话、具体个股代码或『空仓/满仓/做空/抄底』等喊单字眼；\n"
-        "2. **彻底废除涨跌平两头堵的绿/黄/红三态套话**：态度鲜明地钉死当前所处阶段（如普跌未出恐慌盘/未极致缩量时明确提示休整观望、不急于抢反弹），只抓核心矛盾与 2 条真正值得盯的观察及应对信号；\n"
-        "3. 严格返回 JSON 对象（无多余文字）：\n"
+        "2. **彻底废除涨跌平两头堵的绿/黄/红三态套话**：态度鲜明地钉死当前所处阶段（如普跌未出恐慌盘/未极致缩量时直接提示防守控回撤、不急着左侧接飞刀），只抓核心矛盾与 2 条真正值得盯的量能/主线锚点及中性仓位纪律（普跌没行情的板块直接跳过，严禁机械写观察是否企稳或硬塞红利底仓）；\n"
+        + ANTI_AI_SLOP_PROMPT_BLOCK
+        + "3. 严格返回 JSON 对象（无多余文字）：\n"
         '{"brief_text": "180~240字盘中简评", '
         '"stage_verdict": "🎯当前盘面定调（1~2句，35~75字）", '
         '"key_variables": "⚡盘中核心变量（1句，30~65字）", '

@@ -19,6 +19,7 @@ from sqlalchemy import desc, select
 
 from ..db import NewsItem, SessionLocal, get_setting, set_setting
 from . import cache, llm
+from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK
 from .market_calendar import is_trade_date
 from .utils import extract_json_safely
 
@@ -300,9 +301,10 @@ def _ai_curate_single_pass(
         "4. 黄金三段式：\n"
         "   - `stage_verdict`（当前盘面定调）：1~2句（35~75字），明确钉死当前水温与基调；\n"
         "   - `key_variables`（盘中核心变量）：1句（30~65字），点出量能预估、大小盘剪刀差或主线分化中的最大矛盾；\n"
-        "   - `watch_signals`（关键观察与应对路标）：数组（1~2条，每条28~58字，不带序号），点明后半程/尾盘看什么硬信号确认企稳或续航；\n"
+        "   - `watch_signals`（关键观察与应对路标）：数组（1~2条，每条28~58字，不带序号），只点明后半程/尾盘真正有博弈价值的量能/主线验证锚点与中性仓位纪律；单边普跌没行情的板块直接跳过，严禁机械写观察是否企稳或硬塞红利底仓；\n"
         "   - `polished_headline`：10~24字纯客观盘面数据与事实凝练标题。\n"
-        "严格仅输出一个 JSON 对象，不要附加任何解释文字：\n"
+        + ANTI_AI_SLOP_PROMPT_BLOCK
+        + "严格仅输出一个 JSON 对象，不要附加任何解释文字：\n"
         '{"catalysts": [{"id": 123, "title": "完整客观一句话。"}], '
         '"badge_text": "不超过14字", "badge_bg": "#d97706", '
         '"polished_headline": "10~24字客观事实标题", '
