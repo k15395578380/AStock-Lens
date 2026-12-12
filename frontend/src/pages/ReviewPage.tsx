@@ -44,7 +44,6 @@ import { ReviewAiWriter } from './review/ReviewAiWriter';
 import { ReviewNewsPool } from './review/ReviewNewsPool';
 import { ReviewWeeklyPanel } from './review/ReviewWeeklyPanel';
 import { FactTraceDrawer } from './review/FactTraceDrawer';
-import { FactTraceDrawer } from './review/FactTraceDrawer';
 
 const { Title, Text } = Typography;
 
@@ -456,12 +455,6 @@ export const ReviewPage: React.FC = () => {
               <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => loadReview(selectedDate, true)}>
                 刷新大盘数据
               </Button>
-              <FactTraceDrawer
-                factTrace={data.fact_trace || data.client_card?.fact_trace || []}
-                dateStr={data.date}
-                generatedAt={data.generated_at}
-                watchdog={data.watchdog}
-              />
               <FactTraceDrawer
                 factTrace={data.fact_trace || data.client_card?.fact_trace || []}
                 dateStr={data.date}
