@@ -28,6 +28,7 @@ from sqlalchemy import desc, select
 from ..db import NewsItem, Report, SessionLocal, get_setting, set_setting
 from ..market_store import market_store
 from . import cache, llm
+from .anti_ai_slop import AI_SLOP_PATTERNS, HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop
 from .compliance_guard import check_advisor_compliance
 from .etf_flow_service import get_etf_flow_overview
 from .fact_guard import verify_numeric_grounding
@@ -58,7 +59,7 @@ DEFAULT_PERIODIC_CONFIG: dict[str, Any] = {
     "card_title": "周期战略研报",
     "author_tag": "投研服务专席",
     "template": "classic",
-    "compliance_footer": "风险提示：以上周期回顾、宏观传导推演与配置思路均基于公开市场数据客观整理，仅供投研交流参考，不构成任何具体证券的买卖建议或收益承诺。",
+    "compliance_footer": HUMAN_COMPLIANCE_FOOTER,
 }
 
 GRANULARITY_META: dict[str, dict[str, Any]] = {
@@ -90,27 +91,6 @@ GRANULARITY_META: dict[str, dict[str, Any]] = {
         "calendar_days": 30,
     },
 }
-
-AI_SLOP_PATTERNS: list[tuple[str, str]] = [
-    (r"若[^，。；\n]{2,30}[，,]?\s*则", "禁用骑墙式「若…则…」句式"),
-    (r"整体来看", "禁用套话「整体来看」"),
-    (r"值得注意的是", "禁用套话「值得注意的是」"),
-    (r"谨慎乐观", "禁用模棱两可词「谨慎乐观」"),
-    (r"逢低布局优质标的", "禁用空话「逢低布局优质标的」"),
-    (r"把握结构性机会", "禁用空话「把握结构性机会」"),
-    (r"多看少动", "禁用敷衍套话「多看少动」"),
-    (r"我自己的|按我自己", "避免刻意强调「我自己」，改为「下周操作思路」或「我们的操作思路」"),
-]
-
-
-def audit_anti_ai_slop(text: str) -> dict[str, Any]:
-    """检测文本中是否残留 AI 骑墙套话，确保输出像真实首席/投顾执笔。"""
-    hits: list[str] = []
-    s = str(text or "")
-    for pat, label in AI_SLOP_PATTERNS:
-        if re.search(pat, s):
-            hits.append(label)
-    return {"passed": len(hits) == 0, "hits": hits}
 
 
 def get_periodic_config() -> dict[str, Any]:

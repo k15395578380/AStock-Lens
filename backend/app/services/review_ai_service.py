@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from ..db import Report, SessionLocal
 from . import llm
+from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK, HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop
 from .fact_guard import verify_numeric_grounding
 from .market_calendar import latest_trade_date
 from .scenario_tracker_service import record_review_scenarios
@@ -53,7 +54,8 @@ def _build_review_ai_messages(date_str: str, data: dict[str, Any]) -> list[dict[
         "2. **盘面结构与主线板块**：简明说明涨跌家数、涨停/炸板/连板情绪、领涨与回调板块及背后消息催化；\n"
         "3. **宽基 ETF 资金动向**：结合沪市核心宽基 ETF 份额变化说明中长期资金节奏；\n"
         "4. **阶段定调与次日关键观察（🎯当前盘面定调 / ⚡核心变量 / 👀关键观察与应对路标）**：彻底废除涨跌平两头堵的绿/黄/红三态套话，态度鲜明地钉死当前市场所处阶段与水温，只抓核心变量与 2~3 条真正值得盯的企稳/续航信号及应对节奏。\n"
-        "文末附一行合规提示：以上内容基于公开市场数据整理，仅供市场交流参考，不构成任何投资建议。"
+        + ANTI_AI_SLOP_PROMPT_BLOCK
+        + f"文末附一行合规提示：{HUMAN_COMPLIANCE_FOOTER}"
         + few_shot_block
     )
     facts_json = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
@@ -96,11 +98,12 @@ def generate_review_ai_report(
         temperature=0.35,
     )
     grounding = verify_numeric_grounding(ai_text, data)
+    style_audit = audit_anti_ai_slop(ai_text)
     if not grounding["passed"]:
         log.warning("盘后AI复盘报告(%s)检测到未核验数字/代码: %s", date_str, grounding)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     _persist_review_ai_report(date_str, data, ai_text, model_name)
-    return {"content": ai_text, "model": model_name, "grounding": grounding, "updated_at": now_str}
+    return {"content": ai_text, "model": model_name, "grounding": grounding, "style_audit": style_audit, "updated_at": now_str}
 
 
 def stream_review_ai_report(
@@ -162,7 +165,8 @@ def polish_or_generate_review_scenarios(payload: dict[str, Any]) -> dict[str, An
         "【硬性准则】：\n"
         "1. 若投顾提供了『一句话定调』，必须以其判断逻辑为核心主轴（将『空仓/满仓/抄底/做空』等个人口语转译为合规专业的机构表达）；\n"
         "2. 彻底废除涨跌平两头堵的绿/黄/红三态套话，严禁编造数据、游资黑话或具体个股代码；\n"
-        "3. 严格返回 JSON 对象（无多余解释）：\n"
+        + ANTI_AI_SLOP_PROMPT_BLOCK
+        + "3. 严格返回 JSON 对象（无多余解释）：\n"
         '{"stage_verdict": "🎯当前盘面定调（1~2句，40~85字）", "key_variables": "⚡核心变量与矛盾（1~2句，35~75字）", "watch_signals": ["次日关键观察与应对信号1（28~60字，不带序号）", "次日关键观察与应对信号2"]}'
     )
     parsed, model_name = llm.chat_json(

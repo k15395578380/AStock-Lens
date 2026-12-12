@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from .anti_ai_slop import HUMAN_COMPLIANCE_FOOTER
 from .etf_flow_service import get_etf_flow_overview
 from .review_catalyst_service import extract_market_catalysts_async
 from .scenario_tracker_service import get_saved_review_scenarios, record_review_scenarios
@@ -50,15 +51,15 @@ def _build_dynamic_rule_review_verdict(
 
     # 分档 1：普跌调整日
     if up_ratio <= 35.0 or sh_pct <= -0.8 or cy_pct <= -1.6:
-        vol_nature = "放量宣泄抛压" if vd >= 6.0 else "尚未出现恐慌盘换手出清与极致缩量平衡点"
+        vol_nature = "放量砸盘宣泄" if vd >= 6.0 else "还没跌出恐慌盘出清和极致缩量"
         stage_verdict = (
-            f"今日市场明显回调（上涨占比仅 {up_ratio:.0f}%，情绪温度降至 {temp}℃），当前{vol_nature}，"
-            "短期处于风险释放与寻底休整期，暂不具备左侧盲目抄底条件。"
+            f"今天不是良性回调，而是普跌寻底（上涨占比只有 {up_ratio:.0f}%，温度降到 {temp}℃），"
+            f"盘面{vol_nature}，短期以防守为主，先别急着左侧伸手接飞刀。"
         )
-        key_variables = f"全天成交 {vol_desc}{etf_hint}，{bot_ind_str} 领跌释放获利盘压力，跌停 {dt_cnt} 家。"
+        key_variables = f"全天成交 {vol_desc}{etf_hint}，{bot_ind_str} 领跌砸盘，跌停 {dt_cnt} 家。"
         watch_signals = [
-            f"企稳信号确认：次日观察早盘惯性分歧后能否缩量止跌，或由宽基 ETF 及 {top_ind_name} 放量带动上涨家数回到 2500 家以上。",
-            "仓位应对节奏：红利收息底仓稳健持有，高弹性成长方向耐心等待重要事件靴子落地或右侧止跌信号确认后再行布局。",
+            f"止跌锚点：明天早盘先看惯性下杀后能不能缩量稳住，或者宽基 ETF 和 {top_ind_name} 放量把上涨家数拉回 2500 家以上。",
+            "应对思路：红利收息底仓拿稳不动，高弹性成长股先等右侧止跌信号走出来再动手。",
         ]
         return stage_verdict, key_variables, watch_signals
 
@@ -66,38 +67,38 @@ def _build_dynamic_rule_review_verdict(
     seal_num = float(seal_rate) if isinstance(seal_rate, (int, float)) else 70.0
     if seal_num < 60.0 or prem < -0.5 or (vd >= 10.0 and up_ratio < 50.0):
         stage_verdict = (
-            f"今日盘面放量分歧加剧（封板率 {seal_rate}%、昨涨停溢价 {prem:+.2f}%），"
-            "处于高位获利盘兑现与高低切换窗口，宜去弱留强、严控追高冲动。"
+            f"今天表面热闹、实则分歧加大（封板率 {seal_rate}%、昨涨停溢价 {prem:+.2f}%），"
+            "高位获利盘正在借拉升兑现，节奏上只做去弱留强，管住追高的手。"
         )
-        key_variables = f"两市成交 {vol_desc}，资金在 {top_ind_str} 与 {bot_ind_str} 之间剧烈轮动切换。"
+        key_variables = f"两市成交 {vol_desc}，资金在 {top_ind_str} 和 {bot_ind_str} 之间剧烈高低切。"
         watch_signals = [
-            f"主线承接检验：次日盯紧量能能否稳在 {tot_ref} 附近且 {top_ind_name} 前排核心品种实现弱转强修复，防今日炸板股批量低开补跌。",
-            "操作应对节奏：及时兑现后排跟风脉冲品种，仅聚焦有实质政策/订单催化的低位或核心前排承接。",
+            f"承接锚点：明天盯紧成交额能不能稳在 {tot_ref} 附近、{top_ind_name} 前排核心能不能弱转强，防今天炸板股开盘直接按跌停。",
+            "应对思路：后排跟风脉冲趁冲高先兑现，只看有真实政策或订单催化的核心前排承接。",
         ]
         return stage_verdict, key_variables, watch_signals
 
     # 分档 3：放量普涨进攻日
     if up_ratio >= 65.0 and temp >= 58:
         stage_verdict = (
-            f"今日市场放量普涨共振（上涨占比 {up_ratio:.0f}%，情绪升温至 {temp}℃），"
-            "做多窗口确立，宜顺势拿稳主线核心底仓，但次日早盘一致高开时忌追后排。"
+            f"今天放量普涨（上涨占比 {up_ratio:.0f}%，温度升到 {temp}℃），做多窗口已经打开，"
+            "主线核心底仓拿稳不动，明天早盘一致高开时别去追后排。"
         )
-        key_variables = f"两市成交 {vol_desc}，昨涨停溢价 {prem:+.2f}%，资金合力聚焦 {top_ind_str}。"
+        key_variables = f"两市成交 {vol_desc}，昨涨停溢价 {prem:+.2f}%，资金合力集中在 {top_ind_str}。"
         watch_signals = [
-            f"量能与分化检验：普涨次日必有淘汰赛，观察两市量能能否维持在 {tot_ref} 上方温和换手，以及 {top_ind_name} 梯队晋级成色。",
-            "仓位应对节奏：利用次日盘中正常分歧择优关注主线前排，警惕若出现缩量滞涨或巨量长上影时的日内兑现压力。",
+            f"接力锚点：普涨次日必有淘汰赛，明天看成交额能不能稳在 {tot_ref} 上方温和换手，以及 {top_ind_name} 连板晋级成色。",
+            "应对思路：借明天盘中正常分歧低吸主线前排，遇到缩量滞涨或放巨量长上影果断先落袋一部分。",
         ]
         return stage_verdict, key_variables, watch_signals
 
     # 分档 4：存量结构轮动日
     stage_verdict = (
-        f"今日大盘呈存量震荡与结构轮动格局（涨跌比 {up_cnt}:{down_cnt}，情绪温度 {temp}℃），"
-        "指数缺乏单边趋势动能，整体宜采取『买分歧不追一致』的逆向结构策略。"
+        f"今天不是趋势单边市，而是存量电风扇轮动（涨跌比 {up_cnt}:{down_cnt}，温度 {temp}℃），"
+        "指数上下空间都有限，打法上坚持买分歧、不追日内一致拉升。"
     )
-    key_variables = f"两市成交 {vol_desc}{etf_hint}，{top_ind_str} 局部活跃而 {bot_ind_str} 相对承压。"
+    key_variables = f"两市成交 {vol_desc}{etf_hint}，{top_ind_str} 局部走强，{bot_ind_str} 拖累盘面。"
     watch_signals = [
-        f"破局量能门槛：观察次日成交较 {tot_ref} 能否有效放量超 10%，以及今日领涨的 {top_ind_name} 能否打破一日游走出持续性。",
-        "操作应对节奏：底仓以红利及业绩确定性资产压舱，机动仓围绕产业大会/政策催化节点低吸埋伏，不追日内脉冲高点。",
+        f"破局锚点：明天盯紧成交额能不能较 {tot_ref} 放大一成以上，同时看今天领涨的 {top_ind_name} 能不能打破一日游。",
+        "应对思路：底仓拿稳红利和业绩确定性方向，机动仓沿着政策与产业节点分歧低吸，绝不追日内脉冲高点。",
     ]
     return stage_verdict, key_variables, watch_signals
 
@@ -185,7 +186,31 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
     seal_rate = breadth.get("seal_rate_pct", "--")
     max_board = breadth.get("max_board", 1)
     prev_zt_prem = breadth.get("prev_zt_premium_pct")
+    prev_zt_red = breadth.get("prev_zt_red_rate_pct")
+    promo_rate = breadth.get("promotion_rate_pct")
     prem_str = f"{prev_zt_prem:+.2f}%" if prev_zt_prem is not None else "--"
+    promo_str = f"{promo_rate:.1f}%" if isinstance(promo_rate, (int, float)) else "--"
+    red_str = f"{prev_zt_red:.0f}%" if isinstance(prev_zt_red, (int, float)) else "--"
+
+    ladder_structure = payload.get("ladder_structure")
+    if not isinstance(ladder_structure, dict) and ladder:
+        present = {int(x.get("streak") or 0): int(x.get("total_count") or 0) for x in ladder}
+        missing = [b for b in range(int(max_board or 1) - 1, 1, -1) if present.get(b, 0) == 0]
+        top_cnt = present.get(int(max_board or 1), 0)
+        top_desc = f"最高{max_board}板(独苗)" if top_cnt == 1 else f"最高{max_board}板({top_cnt}家)"
+        s_label = (
+            f"{top_desc} · {'/'.join(f'{b}板' for b in missing)}断层"
+            if missing
+            else (f"{top_desc} · 梯队完整" if int(max_board or 1) >= 3 else f"{top_desc} · 高度偏低")
+        )
+        ladder_structure = {
+            "max_board": max_board,
+            "top_board_count": top_cnt,
+            "missing_tiers": missing,
+            "has_gap": len(missing) > 0,
+            "structure_label": s_label,
+        }
+    ladder_struct_label = (ladder_structure or {}).get("structure_label") or f"最高{max_board}板"
 
     ladder_summary = [
         {
@@ -220,8 +245,8 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         },
         {
             "tag": "赚钱效应",
-            "title": f"涨 {up_cnt} / 跌 {down_cnt}，涨停 {zt_cnt} / 炸板 {zb_cnt}（封板率 {seal_rate}%），昨涨停今溢价 {prem_str}",
-            "hint": f"最高 {max_board} 板 · 领涨主线：{top_ind_str}",
+            "title": f"涨 {up_cnt} / 跌 {down_cnt}，涨停 {zt_cnt} / 炸板 {zb_cnt}（封板率 {seal_rate}%），昨涨停今溢价 {prem_str}（晋级率 {promo_str}）",
+            "hint": f"{ladder_struct_label} · 领涨主线：{top_ind_str}",
         },
         {
             "tag": "资金与催化",
@@ -271,8 +296,8 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
     wechat_lines = [
         f"【盘后大盘复盘｜{date_str}】",
         f"1. 指数与量能：上证 {sh.get('pct', 0):+.2f}%（{sh.get('price', '--')}），深成 {sz.get('pct', 0):+.2f}%，创业板 {cy.get('pct', 0):+.2f}%，科创50 {kc.get('pct', 0):+.2f}%；两市成交 {vol_desc}。",
-        f"2. 情绪与赚钱效应：涨 {up_cnt} / 跌 {down_cnt}，涨停 {zt_cnt} / 跌停 {dt_cnt} / 炸板 {zb_cnt}（封板率 {seal_rate}%），昨涨停今溢价 {prem_str}，情绪温度 {sentiment.get('temperature', '--')}℃。",
-        f"3. 涨停连板阶梯：{ladder_line}。",
+        f"2. 情绪与赚钱效应：涨 {up_cnt} / 跌 {down_cnt}，涨停 {zt_cnt} / 跌停 {dt_cnt} / 炸板 {zb_cnt}（封板率 {seal_rate}%），昨涨停今溢价 {prem_str}（红盘率 {red_str} / 晋级率 {promo_str}），情绪温度 {sentiment.get('temperature', '--')}℃。",
+        f"3. 涨停连板阶梯（{ladder_struct_label}）：{ladder_line}。",
         f"4. 领涨主线：{top_ind_str}；回调方向：{bot_ind_str}。",
         f"5. 宽基ETF资金：{etf_line}。",
     ]
@@ -286,7 +311,7 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         f"{next_idx + 2}. 次日关键观察与应对路标：\n"
         + "\n".join(f"   • {s}" for s in watch_signals)
     )
-    wechat_lines.append("（以上基于公开市场数据整理，仅供交流参考，不构成投资建议。）")
+    wechat_lines.append(f"（{HUMAN_COMPLIANCE_FOOTER}）")
 
     from .compliance_guard import build_review_card_hero
 
@@ -304,12 +329,14 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         "news_catalysts": catalysts,
         "catalyst_note": catalyst_note,
         "ai_pending": ai_pending,
+        "ladder_structure": ladder_structure,
         "card_hero": card_hero,
         "client_card": {
             "subtitle": "大盘复盘 · 赚钱效应 · 阶段定调与次日关键观察",
             "card_hero": card_hero,
             "key_points": key_points,
             "ladder_summary": ladder_summary,
+            "ladder_structure": ladder_structure,
             "money_effect": {
                 "up": up_cnt,
                 "down": down_cnt,
@@ -319,6 +346,8 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
                 "seal_rate_pct": seal_rate,
                 "max_board": max_board,
                 "prev_zt_premium_pct": prev_zt_prem,
+                "prev_zt_red_rate_pct": prev_zt_red,
+                "promotion_rate_pct": promo_rate,
                 "temperature": sentiment.get("temperature"),
                 "stage": sentiment.get("stage"),
             },
@@ -326,6 +355,6 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
             "key_variables": key_variables,
             "watch_signals": watch_signals,
             "wechat_text": "\n".join(wechat_lines),
-            "compliance_footer": "风险提示：以上内容基于公开市场数据与客观资讯整理，仅作日常市场交流参考，不构成任何具体证券的投资建议或收益承诺。",
+            "compliance_footer": HUMAN_COMPLIANCE_FOOTER,
         },
     }

@@ -258,15 +258,23 @@ export const ReviewClientCard: React.FC<ReviewClientCardProps> = ({
 
   const causalSteps = buildCausalSteps(catalysts, indices, topInds, botInds, breadth, diffYi);
 
+  const ladderStruct = data.ladder_structure || card.ladder_structure || null;
+  const promoRate = breadth.promotion_rate_pct ?? sent.promotion_rate_pct;
+  const ladderRightMeta = ladderStruct?.structure_label
+    ? `${ladderStruct.structure_label} · 炸板 ${breadth.broken ?? 0} 家`
+    : `最高 ${breadth.max_board ?? 1} 板 · 炸板 ${breadth.broken ?? 0} 家`;
+
   const compactSubtitle = [
     sent.temperature !== undefined && sent.temperature !== null ? `情绪温度 ${sent.temperature}℃` : '',
     breadth.limit_up !== undefined ? `涨停 ${breadth.limit_up} 家` : '',
     breadth.seal_rate_pct !== undefined && breadth.seal_rate_pct !== null
       ? `封板率 ${breadth.seal_rate_pct}%`
       : '',
+    promoRate !== undefined && promoRate !== null ? `晋级率 ${promoRate}%` : '',
     breadth.prev_zt_premium_pct !== undefined && breadth.prev_zt_premium_pct !== null
       ? `昨涨停今溢价 ${breadth.prev_zt_premium_pct > 0 ? '+' : ''}${breadth.prev_zt_premium_pct}%`
       : '',
+    ladderStruct?.has_gap && ladderStruct?.structure_label ? ladderStruct.structure_label : '',
     priorVerif?.available && priorVerif?.hit_label ? `早盘定调回溯：${priorVerif.hit_label}` : '',
   ]
     .filter(Boolean)
@@ -376,8 +384,11 @@ export const ReviewClientCard: React.FC<ReviewClientCardProps> = ({
               >
                 情绪 <b style={{ color: pal.upText }}>{sent.temperature ?? '--'}℃</b> · 涨停{' '}
                 <b style={{ color: pal.cardText }}>{breadth.limit_up ?? 0}</b> 家（封板率{' '}
-                {breadth.seal_rate_pct ?? '--'}%）· 最高{' '}
-                <b style={{ color: pal.cardText }}>{breadth.max_board ?? 1}</b> 板
+                {breadth.seal_rate_pct ?? '--'}%
+                {promoRate !== undefined && promoRate !== null ? ` / 晋级率 ${promoRate}%` : ''}）·{' '}
+                <b style={{ color: ladderStruct?.has_gap ? pal.accentColor : pal.cardText }}>
+                  {ladderStruct?.structure_label || `最高 ${breadth.max_board ?? 1} 板`}
+                </b>
               </div>
             </div>
 
@@ -447,7 +458,7 @@ export const ReviewClientCard: React.FC<ReviewClientCardProps> = ({
             template={template}
             index="01"
             title="板块强弱对照"
-            rightMeta={`最高 ${breadth.max_board ?? 1} 板 · 炸板 ${breadth.broken ?? 0} 家`}
+            rightMeta={ladderRightMeta}
           />
           <CardButterflyRank template={template} topItems={topInds} bottomItems={botInds} maxRows={4} />
         </div>
@@ -663,9 +674,16 @@ export const ReviewClientCard: React.FC<ReviewClientCardProps> = ({
               {breadth.prev_zt_premium_pct !== null && breadth.prev_zt_premium_pct !== undefined
                 ? `${breadth.prev_zt_premium_pct > 0 ? '+' : ''}${breadth.prev_zt_premium_pct}%`
                 : '--'}
-            </b>{' '}
-            ｜ 炸板 <b style={{ color: pal.cardText }}>{breadth.broken ?? 0}</b> 家 ｜ 最高{' '}
-            <b style={{ color: pal.cardText }}>{breadth.max_board ?? 1}</b> 板
+            </b>
+            {promoRate !== undefined && promoRate !== null && (
+              <>
+                {' '}｜ 晋级率 <b style={{ color: pal.cardText }}>{promoRate}%</b>
+              </>
+            )}
+            {' '}｜ 炸板 <b style={{ color: pal.cardText }}>{breadth.broken ?? 0}</b> 家 ｜{' '}
+            <b style={{ color: ladderStruct?.has_gap ? pal.accentColor : pal.cardText }}>
+              {ladderStruct?.structure_label || `最高 ${breadth.max_board ?? 1} 板`}
+            </b>
           </div>
           {(card.ladder_summary || []).length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>

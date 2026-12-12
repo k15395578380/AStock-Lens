@@ -25,7 +25,7 @@ export interface ClientReportCanvasProps {
 }
 
 const DEFAULT_FOOTER =
-  '风险提示：以上客观市场数据与信息整理仅供交流参考，不构成任何证券投资建议。';
+  '只做客观数据复盘与风险观察锚点，不荐股、不喊单；以上基于公开市场数据整理，市场有风险，决策需独立。';
 
 export const ClientReportCanvas: React.FC<ClientReportCanvasProps> = ({
   elementId,

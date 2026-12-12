@@ -82,6 +82,58 @@ def _fmt_seal_time(val: Any) -> str:
     return str(val or "--")
 
 
+def _compute_ladder_structure(ladder_map: dict[int, list[dict[str, Any]]], max_board: int) -> dict[str, Any]:
+    """纯代码检测连板梯队断层（例如最高 5 板但缺少 4 板），零额外接口开销。"""
+    if not ladder_map or max_board <= 1:
+        return {
+            "max_board": max_board,
+            "top_board_count": len(ladder_map.get(1) or []),
+            "missing_tiers": [],
+            "has_gap": False,
+            "structure_label": "仅首板活跃 · 暂无连板高度",
+        }
+    top_cnt = len(ladder_map.get(max_board) or [])
+    missing = [b for b in range(max_board - 1, 1, -1) if len(ladder_map.get(b) or []) == 0]
+    top_desc = f"最高{max_board}板(独苗)" if top_cnt == 1 else f"最高{max_board}板({top_cnt}家)"
+    if missing:
+        gap_str = "/".join(f"{b}板" for b in missing)
+        label = f"{top_desc} · {gap_str}断层"
+    elif max_board >= 3:
+        label = f"{top_desc} · 梯队完整"
+    else:
+        label = f"{top_desc} · 高度偏低"
+    return {
+        "max_board": max_board,
+        "top_board_count": top_cnt,
+        "missing_tiers": missing,
+        "has_gap": len(missing) > 0,
+        "structure_label": label,
+    }
+
+
+def _load_prev_day_ladder_counts(date_str: str) -> dict[int, int]:
+    """读取本地 SQLite 上一交易日复盘存档的各连板梯队家数，用于计算 1进2 / 2进3 晋级率。"""
+    try:
+        with SessionLocal() as s:
+            prev_row = s.execute(
+                select(Report)
+                .where(Report.kind == "market_review", Report.ref == "daily", Report.date < date_str)
+                .order_by(desc(Report.date))
+                .limit(1)
+            ).scalar_one_or_none()
+        if not prev_row or not isinstance(prev_row.data, dict):
+            return {}
+        counts: dict[int, int] = {}
+        for tier in (prev_row.data.get("ladder") or []):
+            st = int(tier.get("streak") or 0)
+            cnt = int(tier.get("total_count") or len(tier.get("stocks") or []))
+            if st >= 1 and cnt > 0:
+                counts[st] = cnt
+        return counts
+    except Exception:
+        return {}
+
+
 def _compute_sentiment_temp(
     up_cnt: int,
     down_cnt: int,
@@ -90,19 +142,25 @@ def _compute_sentiment_temp(
     seal_rate: float,
     prev_zt_avg_pct: float | None,
     max_board: int,
+    promotion_rate_pct: float | None = None,
+    prev_zt_red_rate_pct: float | None = None,
 ) -> dict[str, Any]:
     total = max(1, up_cnt + down_cnt)
     up_ratio = up_cnt / total
 
-    s_breadth = min(30.0, max(0.0, up_ratio * 34.0))
-    s_zt = min(25.0, zt_non_st / 3.5)
+    s_breadth = min(28.0, max(0.0, up_ratio * 32.0))
+    s_zt = min(23.0, zt_non_st / 3.6)
     s_dt_penalty = min(18.0, dt_non_st * 0.9)
-    s_seal = min(15.0, max(0.0, (seal_rate - 40.0) * 0.35))
-    s_height = min(15.0, max_board * 2.5)
+    s_seal = min(14.0, max(0.0, (seal_rate - 40.0) * 0.32))
+    s_height = min(13.0, max_board * 2.2)
     prem = prev_zt_avg_pct if prev_zt_avg_pct is not None else 1.0
-    s_prem = min(15.0, max(-8.0, (prem + 2.0) * 2.5))
+    s_prem = min(14.0, max(-8.0, (prem + 2.0) * 2.3))
+    # 晋级率微调项（基准 18%，高晋级率加分、低于 10% 扣分，范围 -4 ~ +8）
+    s_promo = 0.0
+    if promotion_rate_pct is not None:
+        s_promo = min(8.0, max(-4.0, (promotion_rate_pct - 18.0) * 0.28))
 
-    raw = s_breadth + s_zt + s_seal + s_height + s_prem - s_dt_penalty
+    raw = s_breadth + s_zt + s_seal + s_height + s_prem + s_promo - s_dt_penalty
     temp = int(round(max(5.0, min(98.0, raw))))
 
     if temp >= 80:
@@ -128,6 +186,8 @@ def _compute_sentiment_temp(
         "up_ratio_pct": round(up_ratio * 100, 1),
         "seal_rate_pct": round(seal_rate, 1),
         "prev_zt_premium_pct": safe_round(prev_zt_avg_pct, 2),
+        "prev_zt_red_rate_pct": safe_round(prev_zt_red_rate_pct, 1),
+        "promotion_rate_pct": safe_round(promotion_rate_pct, 1),
         "max_board": max_board,
     }
 
@@ -313,12 +373,40 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
     seal_rate = (zt_non_st / (zt_non_st + broken_cnt) * 100.0) if (zt_non_st + broken_cnt) > 0 else 70.0
 
     prev_zt_avg_pct = None
+    prev_zt_red_rate_pct = None
+    prev_zt_count = 0
     if not pzt_df.empty:
-        c_ppct = next((c for c in pzt_df.columns if "涨跌幅" in str(c)), None)
+        c_pnm = next((c for c in pzt_df.columns if "名称" in str(c)), None)
+        pzt_valid = pzt_df[~pzt_df[c_pnm].astype(str).str.upper().str.contains("ST")] if c_pnm else pzt_df
+        prev_zt_count = len(pzt_valid)
+        c_ppct = next((c for c in pzt_valid.columns if "涨跌幅" in str(c)), None)
         if c_ppct:
-            s_vals = pd.to_numeric(pzt_df[c_ppct], errors="coerce").dropna()
+            s_vals = pd.to_numeric(pzt_valid[c_ppct], errors="coerce").dropna()
             if len(s_vals) > 0:
                 prev_zt_avg_pct = safe_round(float(s_vals.mean()), 2)
+                prev_zt_red_rate_pct = safe_round(float((s_vals > 0).sum()) / len(s_vals) * 100.0, 1)
+
+    # 纯代码计算连板晋级率（零额外接口开销）
+    prev_ladder_counts = _load_prev_day_ladder_counts(date_str)
+    if prev_zt_count == 0 and prev_ladder_counts:
+        prev_zt_count = sum(prev_ladder_counts.values())
+    continuous_zt_count = sum(len(v) for k, v in ladder_map.items() if k >= 2)
+    promotion_rate_pct = (
+        safe_round(min(100.0, continuous_zt_count / prev_zt_count * 100.0), 1)
+        if prev_zt_count > 0
+        else None
+    )
+    one_to_two_rate_pct = (
+        safe_round(min(100.0, len(ladder_map.get(2) or []) / prev_ladder_counts[1] * 100.0), 1)
+        if prev_ladder_counts.get(1)
+        else None
+    )
+    two_to_three_rate_pct = (
+        safe_round(min(100.0, len(ladder_map.get(3) or []) / prev_ladder_counts[2] * 100.0), 1)
+        if prev_ladder_counts.get(2)
+        else None
+    )
+    ladder_structure = _compute_ladder_structure(ladder_map, max_board)
 
     sentiment = _compute_sentiment_temp(
         up_cnt=up_cnt,
@@ -328,6 +416,8 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         seal_rate=seal_rate,
         prev_zt_avg_pct=prev_zt_avg_pct,
         max_board=max_board,
+        promotion_rate_pct=promotion_rate_pct,
+        prev_zt_red_rate_pct=prev_zt_red_rate_pct,
     )
 
     ladder: list[dict[str, Any]] = []
@@ -498,9 +588,16 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
             "broken": broken_cnt,
             "seal_rate_pct": round(seal_rate, 1),
             "prev_zt_premium_pct": prev_zt_avg_pct,
+            "prev_zt_red_rate_pct": prev_zt_red_rate_pct,
+            "prev_zt_count": prev_zt_count,
+            "continuous_zt_count": continuous_zt_count,
+            "promotion_rate_pct": promotion_rate_pct,
+            "one_to_two_rate_pct": one_to_two_rate_pct,
+            "two_to_three_rate_pct": two_to_three_rate_pct,
             "max_board": max_board,
         },
         "sentiment": sentiment,
+        "ladder_structure": ladder_structure,
         "main_themes": main_themes,
         "industry_top": ind_top,
         "industry_bottom": ind_bottom,

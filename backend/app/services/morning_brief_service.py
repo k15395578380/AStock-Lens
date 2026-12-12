@@ -28,6 +28,7 @@ from sqlalchemy import desc, select
 from ..datasource.akshare_source import parse_cn_num, source
 from ..db import NewsItem, SessionLocal, get_setting, set_setting
 from . import cache, llm, notifier
+from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK, HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop
 from .data_watchdog import audit_morning_brief
 from .market_calendar import is_trade_date, latest_trade_date
 from .news_service import poll_telegraph_news
@@ -50,7 +51,7 @@ DEFAULT_BRIEF_CONFIG: dict[str, Any] = {
     "author_tag": "投研服务专席",
     "auto_email_enabled": False,
     "auto_email_time": "08:25",
-    "compliance_footer": "风险提示：以上内容基于公开市场数据与客观资讯整理，仅作日常市场交流参考，不构成任何具体证券的投资建议或收益承诺。",
+    "compliance_footer": HUMAN_COMPLIANCE_FOOTER,
     "last_sent_date": "",
 }
 
@@ -802,14 +803,14 @@ def _compose_structured_client_copy(
 
     # 形态 B：分层客户 1对1 沟通话术
     dividend_talk = (
-        f"您好！早间为您同步一下今日市场背景：隔夜外盘方面（{anc_line}），国内长端利率依然处于偏低运行通道。"
-        f"对于咱们重点配置的【红利收息与银行公用底仓】而言，当前核心逻辑是赚取企业稳定现金流分红与无风险利率下行的利差安全垫，不在于跟风短线题材比拼单日弹性。"
-        f"近期盘面越是震荡轮动，低估值高股息资产的压舱石价值越突出；操作上建议安心持有收息底仓，若遇大盘情绪波动带来回调，反而是按目标股息率分批增配的舒适窗口。"
+        f"早安！同步一下今天盘前背景：隔夜外盘（{anc_line}），国内长端利率还在低位。"
+        f"咱们手里的【红利收息与银行公用底仓】，赚的不是短线题材的单日弹性，而是稳定分红现金流和低利率之间的利差安全垫。"
+        f"盘面越是来回轮动，这类资产的压舱石作用越明显——收息底仓拿稳不动，遇到大盘情绪错杀砸出坑时，再按目标股息率分批慢慢接。"
     )
     growth_talk = (
-        f"您好！跟您同步一下今天盘前重点关注的信息：隔夜海外科技与宏观表现（{anc_line}），近期市场围绕【{themes_text}】等成长方向交投较为活跃。"
-        f"对于咱们关注的【硬科技与成长进取仓位】，现阶段最关键的是区分『有真实订单/财报增速支撑的龙头』与『纯情绪跟风概念』。"
-        f"今日盘中建议重点观察两市成交量能配合度：若量能温和放大可继续持有核心品种让利润奔跑；但若局部成交过热拥挤冲高乏力，不建议在日内高点盲目追涨加仓，保持『底仓+机动仓』进退有度更稳妥。"
+        f"早安！同步一下今天盘前重点：隔夜海外科技与宏观走势（{anc_line}），场内资金近期主要绕着【{themes_text}】在做文章。"
+        f"咱们盯的【硬科技与成长进取仓】，现阶段核心不是赌指数涨跌，而是把『有真实订单和业绩增速的龙头』和『纯情绪跟风股』拆开看。"
+        f"今天开盘重点盯两市成交额能不能接上力：量能稳得住就继续拿住核心前排，冲高放巨量却涨不动的地方别在日内高点硬追，留好机动仓等盘中分歧再动手。"
     )
 
     # 形态 C：洁净晨报卡片结构（供视觉导出）
@@ -987,6 +988,7 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
         "   - `dividend_client_script`: 面向稳健红利收息型客户的 1对1 沟通话术（180~240字）；\n"
         "   - `growth_client_script`: 面向进取科技成长型客户的 1对1 沟通话术（180~240字）；\n"
         "   - `card_news`: 数组（对应勾选资讯，最多6条），每条含 `id`、`tag`、`title`、`detail`、`watchpoint`、`sector`。"
+        + ANTI_AI_SLOP_PROMPT_BLOCK
         + build_few_shot_style_prompt(scene_type="盘前早报", max_examples=2)
     )
 
@@ -1182,7 +1184,8 @@ def polish_morning_viewpoint(payload: dict[str, Any]) -> dict[str, Any]:
         "1. 忠实保留投顾原有的判断立场（若投顾只写了简短定调，请结合今日外盘与昨日快照补全核心变量与 2~3 条关键观察信号）；\n"
         "2. 将『空仓/满仓/抄底/做空』等个人口语自然转译为合规专业的机构表达，严禁出现游资黑话、具体个股代码或涨跌收益承诺；\n"
         "3. 严禁写成涨跌平两头堵的和稀泥废话，严格返回 JSON 对象：\n"
-        '{"stage_verdict": "🎯当前盘面定调（1~2句，40~85字）", "key_variables": "⚡今日核心变量（1~2句，35~80字）", "watch_signals": ["观察与应对信号1（28~60字，不带序号）", "观察与应对信号2"]}'
+        + ANTI_AI_SLOP_PROMPT_BLOCK
+        + '{"stage_verdict": "🎯当前盘面定调（1~2句，40~85字）", "key_variables": "⚡今日核心变量（1~2句，35~80字）", "watch_signals": ["观察与应对信号1（28~60字，不带序号）", "观察与应对信号2"]}'
     )
     raw_text, model_name = llm.chat(
         messages=[
