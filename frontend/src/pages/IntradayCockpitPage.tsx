@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Alert, Button, Card, Col, Row, Space, Spin, Tag, Typography, message } from 'antd';
-import { AimOutlined, CameraOutlined, ReloadOutlined, RobotOutlined } from '@ant-design/icons';
+import { AimOutlined, CameraOutlined, ReloadOutlined, RobotOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { A_UP_COLOR, apiFetch, getCachedApi } from '../api';
+import { MultiChannelCopyDrawer } from '../components/MultiChannelCopyDrawer';
 import { WatchdogBanner, WatchdogTag } from '../components/WatchdogBanner';
 import { IntradayAuctionAndEtfRadar } from './intraday/IntradayAuctionAndEtfRadar';
 import { IntradayChartsPanel } from './intraday/IntradayChartsPanel';
@@ -20,11 +21,14 @@ export const IntradayCockpitPage: React.FC = () => {
   const [aiBrief, setAiBrief] = useState<any>(null);
   const [customFocus, setCustomFocus] = useState<string>('');
   const [compareSnapTime, setCompareSnapTime] = useState<string>('');
+  const [sseStatus, setSseStatus] = useState<'connecting' | 'live' | 'fallback'>('connecting');
+  const [multiChannelOpen, setMultiChannelOpen] = useState<boolean>(false);
   const pollTimerRef = React.useRef<number | null>(null);
   const scenarioSaveTimerRef = React.useRef<number | null>(null);
   const userEditedVerdictRef = React.useRef<boolean>(false);
   const pollGenRef = React.useRef<number>(0);
   const mountedRef = React.useRef<boolean>(true);
+  const esRef = React.useRef<EventSource | null>(null);
 
   const parseSignals = (val: string | string[]): string[] => {
     if (Array.isArray(val)) return val.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 3);
@@ -148,9 +152,52 @@ export const IntradayCockpitPage: React.FC = () => {
   useEffect(() => {
     mountedRef.current = true;
     loadData(false);
+
+    // Phase 2 SSE 实时推送：后端快照/AI简评更新时毫秒级直推，替代高频盲轮询
+    if (typeof EventSource !== 'undefined') {
+      const es = new EventSource('/api/intraday/stream');
+      esRef.current = es;
+      es.onopen = () => {
+        if (mountedRef.current) setSseStatus('live');
+      };
+      es.addEventListener('snapshot', (ev: MessageEvent) => {
+        if (!mountedRef.current) return;
+        try {
+          const pushed = JSON.parse(ev.data);
+          setSseStatus('live');
+          setLoading(false);
+          clearPollTimer();
+          setData((prev: any) => {
+            if (!prev) return pushed;
+            return {
+              ...pushed,
+              ...(userEditedVerdictRef.current && prev.instant_brief
+                ? { instant_brief: prev.instant_brief }
+                : {}),
+            };
+          });
+          const snaps = pushed?.saved_snapshots || [];
+          if (snaps.length > 0) {
+            setCompareSnapTime((cur) => cur || snaps[0].snap_time);
+          }
+        } catch {
+          // 忽略异常帧
+        }
+      });
+      es.onerror = () => {
+        if (mountedRef.current) setSseStatus('fallback');
+      };
+    } else {
+      setSseStatus('fallback');
+    }
+
     return () => {
       mountedRef.current = false;
       clearPollTimer();
+      if (esRef.current) {
+        esRef.current.close();
+        esRef.current = null;
+      }
       if (scenarioSaveTimerRef.current) {
         window.clearTimeout(scenarioSaveTimerRef.current);
         scenarioSaveTimerRef.current = null;
@@ -236,6 +283,11 @@ export const IntradayCockpitPage: React.FC = () => {
               <Tag color={data?.market_status?.is_market_open ? 'processing' : 'default'}>
                 {data?.market_status?.status_label}
               </Tag>
+              {sseStatus === 'live' && (
+                <Tag color="success" bordered={false} style={{ marginInlineEnd: 0 }}>
+                  ● SSE 实时推送
+                </Tag>
+              )}
               {data?.stale && <Tag color="warning">降级快照</Tag>}
               <WatchdogTag watchdog={data?.watchdog} />
               <Text type="secondary" className="financial-num" style={{ fontSize: 12.5 }}>
@@ -247,6 +299,14 @@ export const IntradayCockpitPage: React.FC = () => {
             <Space wrap>
               <Button size="small" icon={<CameraOutlined />} loading={savingSnap} onClick={handleSaveSnapshot}>
                 定格当前快照
+              </Button>
+              <Button
+                size="small"
+                icon={<ThunderboltOutlined />}
+                disabled={!data?.instant_brief?.wechat_flash_text}
+                onClick={() => setMultiChannelOpen(true)}
+              >
+                三渠道去同质化改写
               </Button>
               <Button size="small" type="primary" ghost icon={<RobotOutlined />} loading={aiLoading} onClick={handleGenerateAiBrief}>
                 生成 AI 盘中简评
@@ -319,6 +379,13 @@ export const IntradayCockpitPage: React.FC = () => {
         onChangeCustomFocus={setCustomFocus}
         onGenerateAiBrief={handleGenerateAiBrief}
         onChangeVerdict={handleChangeIntradayVerdict}
+      />
+      <MultiChannelCopyDrawer
+        open={multiChannelOpen}
+        onClose={() => setMultiChannelOpen(false)}
+        scene="intraday"
+        sourceText={data?.instant_brief?.wechat_flash_text || ''}
+        dateStr={data?.curve_date}
       />
     </Space>
   );

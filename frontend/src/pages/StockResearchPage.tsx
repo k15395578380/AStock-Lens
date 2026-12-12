@@ -4,6 +4,7 @@ import {
   Button,
   Card,
   Col,
+  Drawer,
   Empty,
   Input,
   InputNumber,
@@ -12,17 +13,20 @@ import {
   Select,
   Space,
   Spin,
+  Table,
   Tabs,
   Tag,
   Typography,
   message,
 } from 'antd';
 import {
+  CameraOutlined,
   CopyOutlined,
   DeleteOutlined,
   ExperimentOutlined,
   FileTextOutlined,
   FolderOpenOutlined,
+  HistoryOutlined,
   QuestionCircleOutlined,
   ReloadOutlined,
   RobotOutlined,
@@ -51,6 +55,12 @@ export const StockResearchPage: React.FC = () => {
   const [watchlists, setWatchlists] = useState<any[]>([]);
   const [wlName, setWlName] = useState<string>('');
   const [savingWl, setSavingWl] = useState<boolean>(false);
+  const [followupOpen, setFollowupOpen] = useState<boolean>(false);
+  const [followupLoading, setFollowupLoading] = useState<boolean>(false);
+  const [snapshottingWl, setSnapshottingWl] = useState<boolean>(false);
+  const [followupData, setFollowupData] = useState<any>(null);
+  const [activeFollowupWlId, setActiveFollowupWlId] = useState<string>('');
+  const [followupCopyDraft, setFollowupCopyDraft] = useState<string>('');
   const [selectedCanonical, setSelectedCanonical] = useState<string>('');
   const [aiLoading, setAiLoading] = useState<boolean>(false);
   const [aiFocus, setAiFocus] = useState<string>('');
@@ -162,6 +172,42 @@ export const StockResearchPage: React.FC = () => {
       message.success('已删除该档案');
     } catch (e: any) {
       message.error(e?.message || '删除失败');
+    }
+  };
+
+  const openWatchlistFollowup = async (wlId: string) => {
+    setActiveFollowupWlId(wlId);
+    setFollowupOpen(true);
+    setFollowupLoading(true);
+    try {
+      const res = await apiFetch<any>(`/api/stock-research/watchlists/${encodeURIComponent(wlId)}/followup`);
+      setFollowupData(res);
+      setFollowupCopyDraft(res?.followup_copy || '');
+    } catch (e: any) {
+      message.error(e?.message || '拉取老客持仓回访对比失败');
+    } finally {
+      setFollowupLoading(false);
+    }
+  };
+
+  const handleRecordWatchlistSnapshot = async (wlId: string, useCurrentItems = false) => {
+    if (!wlId) return;
+    setSnapshottingWl(true);
+    try {
+      const payload = useCurrentItems && items.length > 0 ? { items } : {};
+      await apiFetch<any>(`/api/stock-research/watchlists/${encodeURIComponent(wlId)}/snapshot`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      message.success('已保存本次体检快照，下次可一键对比涨跌与逻辑证伪');
+      await loadMeta();
+      if (followupOpen && activeFollowupWlId === wlId) {
+        await openWatchlistFollowup(wlId);
+      }
+    } catch (e: any) {
+      message.error(e?.message || '保存体检快照失败');
+    } finally {
+      setSnapshottingWl(false);
     }
   };
 
@@ -310,25 +356,41 @@ export const StockResearchPage: React.FC = () => {
       >
         <Space direction="vertical" size={8} style={{ width: '100%' }}>
           {watchlists.length > 0 && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
               <Text type="secondary" style={{ fontSize: 12 }}>已存客户档案：</Text>
               {watchlists.map((w: any) => (
-                <Tag
-                  key={w.id}
-                  closable
-                  onClose={(e) => {
-                    e.preventDefault();
-                    handleDeleteWatchlist(w.id);
-                  }}
-                  style={{ cursor: 'pointer', marginInlineEnd: 0 }}
-                  onClick={() => {
-                    setRawText(w.raw_text || '');
-                    if (w.note) setAiFocus(w.note);
-                    runAnalyze(false, w.raw_text || '');
-                  }}
-                >
-                  {w.name}
-                </Tag>
+                <Space key={w.id} size={2} style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 6, padding: '1px 4px' }}>
+                  <Tag
+                    bordered={false}
+                    closable
+                    onClose={(e) => {
+                      e.preventDefault();
+                      handleDeleteWatchlist(w.id);
+                    }}
+                    style={{ cursor: 'pointer', marginInlineEnd: 0, background: 'transparent' }}
+                    onClick={() => {
+                      setRawText(w.raw_text || '');
+                      if (w.note) setAiFocus(w.note);
+                      runAnalyze(false, w.raw_text || '');
+                    }}
+                  >
+                    {w.name}
+                    {(w.snapshots || []).length > 0 && (
+                      <span style={{ marginLeft: 4, fontSize: 10.5, color: '#64748b' }}>
+                        ({(w.snapshots || []).length}期)
+                      </span>
+                    )}
+                  </Tag>
+                  <Button
+                    type="link"
+                    size="small"
+                    icon={<HistoryOutlined />}
+                    style={{ padding: '0 4px', fontSize: 11.5, height: 20 }}
+                    onClick={() => openWatchlistFollowup(w.id)}
+                  >
+                    回访
+                  </Button>
+                </Space>
               ))}
             </div>
           )}
@@ -814,6 +876,142 @@ export const StockResearchPage: React.FC = () => {
           />
         </Card>
       )}
+
+      <Drawer
+        title={
+          <Space size={8}>
+            <HistoryOutlined style={{ color: '#2563eb' }} />
+            <span>老客持仓体检回访对比{followupData?.watchlist_name ? ` · ${followupData.watchlist_name}` : ''}</span>
+          </Space>
+        }
+        width={720}
+        open={followupOpen}
+        onClose={() => setFollowupOpen(false)}
+        extra={
+          <Space size={6}>
+            <Button
+              size="small"
+              icon={<CameraOutlined />}
+              loading={snapshottingWl}
+              onClick={() => handleRecordWatchlistSnapshot(activeFollowupWlId, items.length > 0)}
+            >
+              存今日体检快照
+            </Button>
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              loading={followupLoading}
+              onClick={() => openWatchlistFollowup(activeFollowupWlId)}
+            >
+              刷新对比
+            </Button>
+          </Space>
+        }
+      >
+        {followupLoading ? (
+          <div style={{ textAlign: 'center', padding: '48px 0' }}>
+            <Spin tip="正在拉取最新实时行情与逻辑证伪账本进行回访对比..." />
+          </div>
+        ) : !followupData ? (
+          <Empty description="暂无回访数据" />
+        ) : (
+          <Space direction="vertical" size={14} style={{ width: '100%' }}>
+            <Alert
+              type={followupData.snapshot_date ? 'info' : 'warning'}
+              showIcon
+              message={
+                followupData.snapshot_date
+                  ? `对比基准：上次体检快照 ${followupData.snapshot_date}（累计已存档 ${followupData.snapshot_count} 期）`
+                  : '该档案尚未保存历史体检快照，点击右上角「存今日体检快照」即可建立基准线，下次一键算涨跌幅'
+              }
+            />
+
+            <Table
+              size="small"
+              rowKey={(r: any) => `${r.canonical}_${r.code}`}
+              pagination={false}
+              dataSource={followupData.items || []}
+              columns={[
+                {
+                  title: '标的',
+                  dataIndex: 'name',
+                  render: (_: any, r: any) => (
+                    <div>
+                      <Text strong>{r.name}</Text>
+                      <div style={{ fontSize: 11, color: '#64748b' }}>{r.code || r.canonical}</div>
+                    </div>
+                  ),
+                },
+                {
+                  title: '快照价',
+                  dataIndex: 'snapshot_price',
+                  align: 'right' as const,
+                  render: (v: any) => (v != null ? v : '--'),
+                },
+                {
+                  title: '最新价',
+                  dataIndex: 'live_price',
+                  align: 'right' as const,
+                  render: (v: any) => (v != null ? v : '--'),
+                },
+                {
+                  title: '上次至今',
+                  dataIndex: 'since_snapshot_pct',
+                  align: 'right' as const,
+                  render: (v: any) =>
+                    v != null ? (
+                      <span style={{ color: v >= 0 ? A_UP_COLOR : A_DOWN_COLOR, fontWeight: 600 }}>
+                        {fmtPct(v)}
+                      </span>
+                    ) : (
+                      '--'
+                    ),
+                },
+                {
+                  title: '异动 / 逻辑状态',
+                  dataIndex: 'flag',
+                  render: (flag: string, r: any) => {
+                    const color =
+                      r.thesis_status === 'falsify_triggered'
+                        ? 'red'
+                        : r.thesis_status === 'target_reached'
+                          ? 'green'
+                          : flag.includes('涨幅')
+                            ? 'volcano'
+                            : flag.includes('回撤')
+                              ? 'cyan'
+                              : 'default';
+                    return <Tag color={color}>{flag}</Tag>;
+                  },
+                },
+              ]}
+            />
+
+            <Card
+              size="small"
+              title="1对1 老客自然破冰回访话术（已过合规校验）"
+              extra={
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<CopyOutlined />}
+                  disabled={!followupCopyDraft}
+                  onClick={() => copyTextWithComplianceCheck(followupCopyDraft, '老客持仓回访话术')}
+                >
+                  一键复制发微信
+                </Button>
+              }
+            >
+              <Input.TextArea
+                rows={4}
+                value={followupCopyDraft}
+                onChange={(e) => setFollowupCopyDraft(e.target.value)}
+                style={{ fontSize: 13.5, lineHeight: 1.65 }}
+              />
+            </Card>
+          </Space>
+        )}
+      </Drawer>
     </Space>
   );
 };

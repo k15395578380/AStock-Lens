@@ -148,18 +148,21 @@ def test_5_intraday_curated_polished_headline_wiring() -> None:
     from app.services import intraday_brief_curator as curator
     from app.services import intraday_snapshot_service as snap_svc
 
-    # 1) 验证 curator._execute_curate_pipeline 从 _ai_final_approver 解析并写入 res["polished_headline"]
-    fake_llm_resp = (
-        '{"catalysts": [], "badge_text": "放量普涨", '
-        '"polished_headline": "沪指涨0.62%两市放量，半导体领涨", '
-        '"stage_verdict": "资金温和回流。", "key_variables": "关注午后量能。", "watch_signals": ["观察权重承接。"]}',
+    # 1) 验证 curator._execute_curate_pipeline 从 _ai_curate_single_pass 解析并写入 res["polished_headline"]
+    fake_llm_parsed = (
+        {
+            "catalysts": [],
+            "badge_text": "放量普涨",
+            "polished_headline": "沪指涨0.62%两市放量，半导体领涨",
+            "stage_verdict": "资金温和回流。",
+            "key_variables": "关注午后量能。",
+            "watch_signals": ["观察权重承接。"],
+        },
         {},
     )
     with patch.object(curator.llm, "available", return_value=True), patch.object(
-        curator.llm, "chat", return_value=fake_llm_resp
-    ), patch.object(curator, "_ai_curate_catalysts", return_value=[]), patch.object(
-        curator, "_ai_risk_inspector", return_value=None
-    ):
+        curator.llm, "chat_json", return_value=fake_llm_parsed
+    ), patch.object(curator, "set_setting"):
         pipe_res = curator._execute_curate_pipeline(
             curve_date="2026-12-09",
             snapshot_time="10:30",

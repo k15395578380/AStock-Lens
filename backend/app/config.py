@@ -9,6 +9,7 @@ LOG_DIR = DATA_DIR / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 SQLITE_PATH = DATA_DIR / "app.db"
+MARKET_DB_PATH = DATA_DIR / "market.db"
 DUCKDB_PATH = DATA_DIR / "market.duckdb"
 CACHE_DIR_DEFAULT = DATA_DIR / "cache"
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"

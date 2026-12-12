@@ -51,12 +51,11 @@ export const IpoWeeklyClientCard: React.FC<IpoWeeklyClientCardProps> = ({
 
   const aApply = Number(counts.week_a_apply || 0);
   const kzzApply = Number(counts.week_kzz_apply || 0);
-  const hkApply = Number(counts.week_hk_apply || 0);
   const aPay = Number(counts.week_a_pay || 0);
 
   const headline =
     counts.week_total_events > 0
-      ? `${ws?.week_label || '本周'}打新日历：A股${aApply}只 · 转债${kzzApply}只 · 港股${hkApply}只`
+      ? `${ws?.week_label || '本周'}打新日历：A股${aApply}只 · 可转债${kzzApply}只`
       : `${ws?.week_label || '本周'}暂无新股与转债申购排期`;
 
   const heroStats: CardHeroStat[] = [
@@ -66,9 +65,9 @@ export const IpoWeeklyClientCard: React.FC<IpoWeeklyClientCardProps> = ({
       tone: aApply > 0 ? 'up' : 'neutral',
     },
     {
-      label: '可转债 + 港股',
-      value: `${kzzApply} 债 / ${hkApply} 港股`,
-      tone: kzzApply + hkApply > 0 ? 'up' : 'neutral',
+      label: '可转债信用申购',
+      value: `${kzzApply} 只`,
+      tone: kzzApply > 0 ? 'up' : 'neutral',
     },
     {
       label: '近30日A股破发率',
@@ -164,11 +163,11 @@ export const IpoWeeklyClientCard: React.FC<IpoWeeklyClientCardProps> = ({
         elementId="ipo-weekly-client-card"
         template={template}
         viewMode="full"
-        eyebrow={dk ? 'PRIVATE WEALTH · 每周打新雷达' : '每周打新雷达 · 跨市场白盒日历'}
+        eyebrow={dk ? 'PRIVATE WEALTH · 每周打新雷达' : '每周打新雷达 · A股白盒日历'}
         wechatEyebrow="每周打新雷达 · 3秒速览卡"
         metaRight={`${ws?.week_start || ''} ~ ${ws?.week_end || ''}`}
         headline={headline}
-        subtitle="A 股新股（含北交所） · 可转债 · 港股打新 · 白盒估值与资金门槛对照"
+        subtitle="沪深新股 · 北交所 · 可转债 · 白盒估值与资金门槛对照"
         heroStats={heroStats}
         complianceFooter={ws?.compliance_footer}
         bodyGap={template === 'wechat' ? 11 : 14}
@@ -252,7 +251,7 @@ export const IpoWeeklyClientCard: React.FC<IpoWeeklyClientCardProps> = ({
                 fontSize: 12.5,
               }}
             >
-              该周暂未查询到 A 股新股、可转债或港股招股排期，如有临时新增将在盘前速递自动提醒。
+              该周暂未查询到 A 股新股或可转债申购排期，如有临时新增将在盘前速递自动提醒。
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -403,7 +402,7 @@ export const IpoWeeklyClientCard: React.FC<IpoWeeklyClientCardProps> = ({
         >
           <b style={{ color: pal.highlightTitle }}>操作纪律备忘：</b>
           ① 沪深主板/科创/创业按 T-2 日前 20 日日均市值配售，中签后须在 T+2 日 16:00 前留足资金防弃购（12 个月累计弃购 3 次暂停打新半年）；
-          ② 北交所新股须在申购日全额预缴现金；③ 可转债零市值零资金信用申购，港股新股首日无涨跌幅限制。
+          ② 北交所新股须在申购日全额预缴现金；③ 可转债零市值零资金信用申购（中签后缴款 ¥1000/签）。
         </div>
       </ClientReportCanvas>
     </div>

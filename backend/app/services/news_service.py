@@ -276,15 +276,106 @@ def _format_3s_scannable_p1_email(item: NewsItem, p1_reason: str) -> tuple[str, 
     return subj, body
 
 
+PENDING_P2_DIGEST_KEY = "pending_p2_alert_digest_v1"
+RECENT_P1_TITLES_KEY = "recent_p1_pushed_titles_v1"
+
+
+def _title_bigrams_set(txt: str) -> set[str]:
+    clean = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", str(txt or ""))
+    if len(clean) < 2:
+        return {clean} if clean else set()
+    return {clean[i: i + 2] for i in range(len(clean) - 1)}
+
+
+def _is_semantic_dup_p1(title: str, now_ts: float, window_sec: float = 6 * 3600) -> bool:
+    """6 小时内语义相似度去重（bigram Jaccard >= 0.50），防止同一重磅事件被多家机构转述后连发多封邮件。"""
+    stored = get_setting(RECENT_P1_TITLES_KEY, []) or []
+    if not isinstance(stored, list):
+        stored = []
+    fresh = [x for x in stored if isinstance(x, dict) and (now_ts - float(x.get("ts") or 0)) < window_sec]
+    cur_bg = _title_bigrams_set(title)
+    if cur_bg:
+        for prev in fresh:
+            prev_bg = _title_bigrams_set(str(prev.get("title") or ""))
+            if not prev_bg:
+                continue
+            inter = len(cur_bg & prev_bg)
+            union = len(cur_bg | prev_bg)
+            if union > 0 and (inter / union) >= 0.50:
+                return True
+    fresh.append({"ts": now_ts, "title": str(title or "")[:120]})
+    set_setting(RECENT_P1_TITLES_KEY, fresh[-60:])
+    return False
+
+
+def _enqueue_p2_digest(item: NewsItem, rule_name: str, level: str, channels: str) -> None:
+    """将 P2/P3 规则命中写入待发汇总队列，在 08:25 / 11:35 / 15:35 统一合并为 1 封高信噪比摘要。"""
+    buf = get_setting(PENDING_P2_DIGEST_KEY, []) or []
+    if not isinstance(buf, list):
+        buf = []
+    if any(isinstance(x, dict) and x.get("uid") == item.uid for x in buf):
+        return
+    buf.append({
+        "uid": item.uid,
+        "pub_time": item.pub_time,
+        "level": level or "P2",
+        "rule": rule_name,
+        "stock": item.stock_name or "",
+        "sentiment": item.sentiment or "中性",
+        "title": (item.title or "")[:90],
+        "snippet": (item.content or item.title or "")[:160],
+        "channels": channels or "feishu",
+    })
+    set_setting(PENDING_P2_DIGEST_KEY, buf[-40:])
+
+
+def flush_p2_alert_digest(slot_label: str = "定时汇总") -> dict[str, Any]:
+    """将累积的 P2 关注快讯合并为 1 封精炼摘要发送并清空队列（日均 34 封 -> 1~3 封）。"""
+    buf = get_setting(PENDING_P2_DIGEST_KEY, []) or []
+    if not isinstance(buf, list) or not buf:
+        return {"sent": False, "count": 0}
+
+    deduped: list[dict[str, Any]] = []
+    seen_bgs: list[set[str]] = []
+    for it in buf:
+        t = str(it.get("title") or "")
+        bg = _title_bigrams_set(t)
+        if bg and any((len(bg & p) / max(1, len(bg | p))) >= 0.50 for p in seen_bgs):
+            continue
+        if bg:
+            seen_bgs.append(bg)
+        deduped.append(it)
+        if len(deduped) >= 12:
+            break
+
+    lines = [f"**本时段共命中 {len(buf)} 条重点关注快讯（语义去重后精选 {len(deduped)} 条）：**\n"]
+    for idx, it in enumerate(deduped, 1):
+        prefix = f"[{it.get('stock')}] " if it.get("stock") else ""
+        lines.append(
+            f"{idx}. **{prefix}{it.get('title')}**（{str(it.get('pub_time') or '')[5:16]} · `{it.get('sentiment')}`）\n"
+            f"   > {it.get('snippet')}"
+        )
+
+    res = dispatch_notification(
+        title=f"[P2·{slot_label}] 重点赛道快讯精选汇总（{len(deduped)}条）",
+        body="\n\n".join(lines),
+        level="P2",
+        channels="auto",
+    )
+    set_setting(PENDING_P2_DIGEST_KEY, [])
+    return {"sent": bool(res.get("sent")), "count": len(deduped)}
+
+
 def _dispatch_new_items(new_items: list[tuple[NewsItem, str]]) -> int:
-    """精准推送引擎：
-    1) 凡是被白盒漏斗定为 P1 的真重磅，按单条事件指纹独立去重、直通用户所有已开启通道（无全局冷却锁误杀！）
-    2) 对于非 P1 消息，继续按用户启用的自定义规则评估。
+    """Phase 1 高信噪比精准推送引擎：
+    1) 真 P1 直通车：单事件指纹去重 + 6 小时语义相似度去重（Jaccard >= 0.50），杜绝同事件多源连发；
+    2) P2 / P3 自定义关键词规则：归入三档定时汇总队列（08:25 / 11:35 / 15:35），彻底终结日均 34 封邮件轰炸。
     """
     if not new_items:
         return 0
     pushed = 0
     now = datetime.now()
+    now_ts = now.timestamp()
 
     with SessionLocal() as s:
         custom_rules = s.execute(
@@ -298,8 +389,10 @@ def _dispatch_new_items(new_items: list[tuple[NewsItem, str]]) -> int:
             if _already_pushed_uid(item.uid):
                 continue
 
-            # 通道 A：真 P1 直通车（单事件独立指纹，互不阻塞）
             if item.level == "P1":
+                if _is_semantic_dup_p1(item.title or "", now_ts):
+                    _mark_pushed_uid(item.uid)
+                    continue
                 subj, body = _format_3s_scannable_p1_email(item, p1_reason)
                 res = dispatch_notification(
                     title=subj,
@@ -313,7 +406,6 @@ def _dispatch_new_items(new_items: list[tuple[NewsItem, str]]) -> int:
                     pushed += 1
                 continue
 
-            # 通道 B：P2 / P3 自定义关键词规则
             text_blob = f"{item.stock_name} {item.title} {item.content}"
             for rule in custom_rules:
                 if rule.rule_type == "announcement" and item.kind != "announcement":
@@ -322,32 +414,13 @@ def _dispatch_new_items(new_items: list[tuple[NewsItem, str]]) -> int:
                     continue
                 if rule.scope == "stock" and rule.target and item.code != str(rule.target).zfill(6):
                     continue
-                if rule.last_triggered_at:
-                    elapsed_min = (now - rule.last_triggered_at).total_seconds() / 60.0
-                    if elapsed_min < (rule.cooldown_min or 30):
-                        continue
                 kws = [k.strip() for k in (rule.keywords or "").replace("，", ",").split(",") if k.strip()]
                 if kws and not any(k in text_blob for k in kws):
                     continue
 
-                prefix = f"[{rule.level}·{item.stock_name}] " if item.stock_name else f"[{rule.level}·快讯] "
-                res = dispatch_notification(
-                    title=f"{prefix}{item.title[:44]}",
-                    body=(
-                        f"**命中规则**：{rule.name}\n"
-                        f"**发布时间**：{item.pub_time} | 情绪：`{item.sentiment}`\n\n"
-                        f"{(item.content or item.title)[:380]}"
-                    ),
-                    level=rule.level or "P2",
-                    channels=rule.channels or "feishu",
-                )
-                # 只有真正发送成功才更新该规则冷却时间，避免通道未开时白白锁死规则！
-                if res.get("sent"):
-                    rule.last_triggered_at = now
-                    s.commit()
-                    _mark_pushed_uid(item.uid)
-                    pushed += 1
-                    break
+                _enqueue_p2_digest(item, rule.name, rule.level or "P2", rule.channels or "feishu")
+                _mark_pushed_uid(item.uid)
+                break
         s.commit()
     return pushed
 

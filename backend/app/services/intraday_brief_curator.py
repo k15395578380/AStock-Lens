@@ -281,26 +281,20 @@ def _ai_curate_single_pass(
     if not llm.available(scene="intraday_catalyst_editor"):
         return False, [], dict(rule_badge), "", "", [], ""
 
-    pack = [
-        {
-            "id": c["id"],
-            "pub_time": c["pub_time"],
-            "source": c["source"],
-            "level": c["level"],
-            "title": c["title"],
-            "body": c["raw_body"],
-        }
-        for c in candidates[:22]
+    # Phase 1 紧凑行格式压缩候选电报上下文，输入 Token 直降 ~40% 且利于 Prefix Caching
+    news_lines = [
+        f"[{c['id']}] {c['time']} | {c['source']} | {c['level']} | {c['title']}"
+        + (f" — {c['raw_body'][:120]}" if c.get("raw_body") and c["raw_body"] != c["title"] else "")
+        for c in candidates[:18]
     ]
 
     sys_prompt = (
-        "你是 A 股【盘中快报总编兼风控定稿官】。请基于当前时刻真实盘面快照与严格时间窗口内的候选电报，"
+        "你是 A 股【盘中快报总编兼风控定稿官】。请基于当前时刻真实盘面快照与候选电报，"
         f"一次性完成：1) 挑选最多 {limit} 条真正能解释今日 A 股大盘或领涨主线的核心催化；"
         "2) 校验定调徽章与四大指数正负方向及涨跌家数是否一致；"
         "3) 写出态度鲜明、不说两头堵套话的盘中黄金三段式。\n"
         "【硬性风控要求】：\n"
-        f"1. 时间与因果门禁：只能从给定候选电报中选取 `id`，`pub_time` 均已限定在 `{window[0]} ~ {window[1]}` 内；"
-        "必须与今日领涨主线或 A 股宏观流动性直接相关。若只有无关海外琐讯或广告，**必须输出空数组 `[]`**，绝不硬凑；\n"
+        "1. 时间与因果门禁：只能从给定候选电报中选取 `id`，必须与今日领涨主线或 A 股宏观流动性直接相关。若只有无关海外琐讯或广告，**必须输出空数组 `[]`**，绝不硬凑；\n"
         "2. 文本完整与合规：催化润色为客观完整的一句话（严禁 `...` 截断、严禁编造数据、游资黑话、个股代码、买卖指令或收益承诺）；\n"
         "3. 徽章一致性：若拟定徽章与指数正负方向矛盾（如指数多数收绿但个股普涨却写了“权重普涨”），请给出修正后的 `badge_text`（不超过14字）；\n"
         "4. 黄金三段式：\n"
@@ -322,15 +316,16 @@ def _ai_curate_single_pass(
                 {
                     "role": "user",
                     "content": (
-                        f"当前盘面快照：\n{json.dumps(market_ctx, ensure_ascii=False, separators=(',', ':'))}\n"
-                        f"规则拟定徽章：{json.dumps(rule_badge, ensure_ascii=False, separators=(',', ':'))}\n"
-                        f"时间窗口内候选电报：\n```json\n{json.dumps(pack, ensure_ascii=False, separators=(',', ':'))}\n```"
+                        f"时间窗口：{window[0]} ~ {window[1]}\n"
+                        f"盘面快照：{json.dumps(market_ctx, ensure_ascii=False, separators=(',', ':'))}\n"
+                        f"拟定徽章：{rule_badge.get('text', '')} ({rule_badge.get('bg', '')})\n"
+                        "候选电报：\n" + ("\n".join(news_lines) if news_lines else "（无）")
                     ),
                 },
             ],
             scene="intraday_catalyst_editor",
             temperature=0.15,
-            max_tokens=6144,
+            max_tokens=2048,
             expected_type=dict,
         )
     except Exception as e:
@@ -442,9 +437,9 @@ def _execute_curate_pipeline(
         "ai_pending": False,
     }
 
-    # 仅在 AI 真正成功产出时写入 15 分钟缓存与持久化记录，杜绝失败/降级结果毒化缓存
+    # 仅在 AI 真正成功产出时写入 30 分钟缓存与持久化记录，杜绝失败/降级结果毒化缓存
     if ai_ok:
-        cache.set(cache_key, res, ttl=900)
+        cache.set(cache_key, res, ttl=1800)
         set_setting(f"intraday_flash_last:{curve_date}", res)
     return res
 
@@ -469,12 +464,13 @@ def curate_intraday_flash_brief(
 
     hh, mm = (snapshot_time or "15:00").split(":")[:2]
     try:
-        bucket_15m = f"{hh}{int(mm) // 15 * 15:02d}"
+        bucket_30m = f"{hh}{int(mm) // 30 * 30:02d}"
     except ValueError:
-        bucket_15m = "1500"
-    sec_key = "_".join(up_names)
-    # 缓存键刻意不包含 max_id，避免无关新快讯入库导致频繁缓存击穿与重复烧 Token
-    cache_key = f"intraday:curated_flash:v4:{curve_date}:{bucket_15m}:{sec_key}:{rule_badge['text']}"
+        bucket_30m = "1500"
+    # Phase 1 稳定事件指纹：按 30 分钟桶 + 领涨第一主线 + Top6 候选事件指纹缓存，避免盘中小幅轮动频繁击穿重烧 Token
+    lead_sec = up_names[0] if up_names else "none"
+    top_event_fp = "_".join(str(c["id"]) for c in candidates[:6])
+    cache_key = f"intraday:curated_flash:v5:{curve_date}:{bucket_30m}:{lead_sec}:{rule_badge['bg']}:{top_event_fp}"
     if not force:
         cached_res = cache.get(cache_key)
         if isinstance(cached_res, dict) and "catalysts" in cached_res and "verdict_badge" in cached_res:

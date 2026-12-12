@@ -25,11 +25,15 @@ import {
   HistoryOutlined,
   ReloadOutlined,
   RobotOutlined,
+  SafetyCertificateOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons';
 import ReactEChart from '../components/ReactEChart';
 import { A_DOWN_COLOR, A_UP_COLOR, apiFetch, apiStreamPost, getCachedApi, pctColor } from '../api';
 import { EtfFlowPanel } from '../components/EtfFlowPanel';
+import { MultiChannelCopyDrawer } from '../components/MultiChannelCopyDrawer';
 import { StyleSampleActions } from '../components/StyleSampleActions';
+import { VerificationLedgerPanel } from '../components/VerificationLedgerPanel';
 import { WatchdogBanner, WatchdogTag } from '../components/WatchdogBanner';
 import { copyTextWithComplianceCheck, exportCardElementToPng } from '../utils/cardExport';
 import { ReviewIndexPanel } from './review/ReviewIndexPanel';
@@ -60,6 +64,8 @@ export const ReviewPage: React.FC = () => {
   const [scenarioFocus, setScenarioFocus] = useState<string>('');
   const [polishingScenarios, setPolishingScenarios] = useState<boolean>(false);
   const [refreshingCatalysts, setRefreshingCatalysts] = useState<boolean>(false);
+  const [triggeredTheses, setTriggeredTheses] = useState<any[]>([]);
+  const [multiChannelOpen, setMultiChannelOpen] = useState<boolean>(false);
   const cfgLoadedRef = React.useRef<boolean>(false);
   const pollTimerRef = React.useRef<number | null>(null);
   const scenarioSaveTimerRef = React.useRef<number | null>(null);
@@ -176,6 +182,9 @@ export const ReviewPage: React.FC = () => {
   useEffect(() => {
     loadHistory();
     loadReview();
+    apiFetch<any>('/api/theses/triggers')
+      .then((r) => setTriggeredTheses(r?.items || []))
+      .catch(() => {});
     return () => {
       if (pollTimerRef.current) window.clearTimeout(pollTimerRef.current);
     };
@@ -447,6 +456,14 @@ export const ReviewPage: React.FC = () => {
               </Button>
               <Button
                 size="small"
+                icon={<ThunderboltOutlined />}
+                disabled={!wechatDraft}
+                onClick={() => setMultiChannelOpen(true)}
+              >
+                三渠道去同质化改写
+              </Button>
+              <Button
+                size="small"
                 type="primary"
                 icon={<RobotOutlined />}
                 loading={aiLoading}
@@ -458,6 +475,28 @@ export const ReviewPage: React.FC = () => {
           </Col>
         </Row>
       </Card>
+
+      {triggeredTheses.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          message={`今日逻辑证伪账本触发 ${triggeredTheses.length} 项提醒`}
+          description={
+            <Space wrap size={8}>
+              {triggeredTheses.map((t: any) => (
+                <Tag
+                  key={t.code}
+                  color={t.trigger_status === 'falsify_triggered' ? 'error' : 'success'}
+                >
+                  {t.trigger_status === 'falsify_triggered' ? '⚠️ 触及证伪价' : '🎯 触及目标价'}：
+                  {t.name}({t.code}) 现价 {t.live_price} / 阈值{' '}
+                  {t.trigger_status === 'falsify_triggered' ? t.falsify_price : t.target_price}
+                </Tag>
+              ))}
+            </Space>
+          }
+        />
+      )}
 
       <WatchdogBanner watchdog={data.watchdog} />
 
@@ -599,6 +638,9 @@ export const ReviewPage: React.FC = () => {
                                 message="已自动汇总大盘指数、较昨日放缩量、情绪涨跌停、主线板块与宽基 ETF 数据，可直接微调后复制"
                                 action={
                                   <Space size={6}>
+                                    <Button size="small" icon={<ThunderboltOutlined />} onClick={() => setMultiChannelOpen(true)}>
+                                      三渠道改写
+                                    </Button>
                                     <StyleSampleActions sceneType={cardTitle || '盘后大盘复盘'} currentContent={wechatDraft} />
                                     <Button size="small" type="primary" icon={<CopyOutlined />} onClick={() => copyText(wechatDraft, '文字版复盘')}>
                                       一键复制
@@ -649,6 +691,15 @@ export const ReviewPage: React.FC = () => {
             children: <EtfFlowPanel />,
           },
           {
+            key: 'ledger',
+            label: (
+              <span>
+                <SafetyCertificateOutlined /> 投研印证台账
+              </span>
+            ),
+            children: <VerificationLedgerPanel />,
+          },
+          {
             key: 'news',
             label: (
               <span>
@@ -658,6 +709,13 @@ export const ReviewPage: React.FC = () => {
             children: <ReviewNewsPool />,
           },
         ]}
+      />
+      <MultiChannelCopyDrawer
+        open={multiChannelOpen}
+        onClose={() => setMultiChannelOpen(false)}
+        scene="review"
+        sourceText={wechatDraft}
+        dateStr={data.date}
       />
     </Space>
   );

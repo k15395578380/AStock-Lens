@@ -297,32 +297,29 @@ def resolve_natural_period_bounds(
 
 
 def _fetch_next_week_ipo_digest(forecast_start: str, forecast_end: str) -> dict[str, Any]:
-    """周报专属联动：拉取下周打新雷达（A股/可转债/港股 IPO）摘要，零额外成本。"""
-    cache_key = f"periodic:ipo_digest:{forecast_start}"
+    """周报专属联动：拉取下周打新雷达（A股新股/可转债）摘要，零额外成本。"""
+    cache_key = f"periodic:ipo_digest_v2:{forecast_start}"
 
     def _load() -> dict[str, Any]:
         try:
             from .ipo_radar_service import get_ipo_radar_workspace
 
             today_s = datetime.now().strftime("%Y-%m-%d")
-            week_arg = "next" if forecast_start > today_s else "current"
-            ws = get_ipo_radar_workspace(week=week_arg, force=False)
-            a_list = ws.get("a_shares") or []
-            cb_list = ws.get("convertible_bonds") or []
-            hk_list = ws.get("hk_ipos") or []
+            offset = 1 if forecast_start > today_s else 0
+            ws = get_ipo_radar_workspace(week_offset=offset, force=False)
+            counts = ws.get("summary_counts") or {}
+            a_cnt = int(counts.get("week_a_apply") or 0)
+            cb_cnt = int(counts.get("week_kzz_apply") or 0)
             items: list[str] = []
-            for x in a_list[:3]:
-                items.append(f"A股新股 {x.get('name')}（申购日 {x.get('sub_date') or '--'}）")
-            for x in cb_list[:2]:
-                items.append(f"可转债 {x.get('name')}（申购日 {x.get('sub_date') or '--'}）")
-            for x in hk_list[:2]:
-                items.append(f"港股IPO {x.get('name')}")
+            for day in ws.get("week_timeline") or []:
+                for ev in day.get("events") or []:
+                    if ev.get("event_type") == "apply":
+                        items.append(f"{ev.get('event_label')} {ev.get('name')}（{day.get('label')}）")
             return {
                 "available": True,
-                "a_count": len(a_list),
-                "cb_count": len(cb_list),
-                "hk_count": len(hk_list),
-                "summary": f"A股新股 {len(a_list)} 只 · 可转债 {len(cb_list)} 只 · 港股IPO {len(hk_list)} 只",
+                "a_count": a_cnt,
+                "cb_count": cb_cnt,
+                "summary": f"A股新股 {a_cnt} 只 · 可转债 {cb_cnt} 只",
                 "highlights": items[:5],
             }
         except Exception as e:  # noqa: BLE001

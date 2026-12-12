@@ -143,3 +143,80 @@ def build_theses_prompt_context(limit: int = 6) -> list[dict[str, Any]]:
         }
         for it in items
     ]
+
+
+def get_today_triggered_theses(with_quotes: bool = True) -> list[dict[str, Any]]:
+    """返回当前触发『逻辑证伪价』或『目标观察价』的标的列表（证伪预警排前）。"""
+    items = list_theses(with_quotes=with_quotes)
+    triggered = [
+        it for it in items
+        if it.get("trigger_status") in ("falsify_triggered", "target_reached")
+    ]
+    triggered.sort(key=lambda x: (0 if x.get("trigger_status") == "falsify_triggered" else 1, x.get("code") or ""))
+    return triggered
+
+
+def check_and_alert_thesis_triggers(notify: bool = True) -> dict[str, Any]:
+    """盘中/定时扫描逻辑证伪账本，对新触发证伪价或目标价的标的执行每日去重 P1 告警。"""
+    from . import cache, notifier
+
+    triggered = get_today_triggered_theses(with_quotes=True)
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    newly_alerted: list[dict[str, Any]] = []
+
+    for it in triggered:
+        code = str(it.get("code") or "")
+        status = str(it.get("trigger_status") or "")
+        dedup_key = f"thesis:alert:{today_str}:{code}:{status}"
+        if cache.get(dedup_key):
+            continue
+
+        is_falsify = status == "falsify_triggered"
+        badge = "⚠️ 逻辑证伪价触发" if is_falsify else "🎯 目标观察价触达"
+        threshold_val = it.get("falsify_price") if is_falsify else it.get("target_price")
+        title = f"{badge}：{it.get('name')}({code}) 现价 {it.get('live_price')}"
+        body_lines = [
+            f"- **标的**：{it.get('name')}（`{code}`）· 立场：{it.get('stance')}",
+            f"- **实时价**：`{it.get('live_price')}`（当日 `{it.get('live_pct'):+.2f}%`）"
+            if it.get("live_pct") is not None
+            else f"- **实时价**：`{it.get('live_price')}`",
+            f"- **触发线**：{'证伪价 ≤ ' if is_falsify else '目标价 ≥ '}`{threshold_val}`",
+        ]
+        if it.get("core_thesis"):
+            body_lines.append(f"- **核心逻辑**：{it['core_thesis']}")
+        if is_falsify and it.get("falsify_triggers"):
+            body_lines.append(f"- **预设证伪条件**：{it['falsify_triggers']}")
+        elif not is_falsify and it.get("verify_signposts"):
+            body_lines.append(f"- **预设验证路标**：{it['verify_signposts']}")
+        body_lines.append("- **建议动作**：请按既定投研纪律复核基本面与仓位，避免情绪化漂移。")
+
+        dispatch_res: dict[str, Any] = {"sent": False, "muted": False, "results": {}}
+        if notify:
+            try:
+                dispatch_res = notifier.dispatch_notification(
+                    title=title,
+                    body="\n".join(body_lines),
+                    level="P1",
+                    channels="auto",
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning("逻辑证伪告警推送异常(%s): %s", code, e)
+
+        cache.set(dedup_key, {"ts": datetime.now().strftime("%H:%M:%S"), "status": status}, ttl_seconds=86400)
+        newly_alerted.append({
+            "code": code,
+            "name": it.get("name"),
+            "trigger_status": status,
+            "live_price": it.get("live_price"),
+            "threshold_price": threshold_val,
+            "dispatch": dispatch_res,
+        })
+
+    return clean_json({
+        "date": today_str,
+        "triggered_count": len(triggered),
+        "newly_alerted_count": len(newly_alerted),
+        "triggered": triggered,
+        "newly_alerted": newly_alerted,
+    })
+

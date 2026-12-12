@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Button,
   Card,
+  Checkbox,
   Col,
   Empty,
   Input,
@@ -141,6 +142,10 @@ export const SimPortfolioPage: React.FC = () => {
   const [price, setPrice] = useState<number | null>(null);
   const [shares, setShares] = useState<number>(1000);
   const [reason, setReason] = useState('');
+  const [syncThesis, setSyncThesis] = useState<boolean>(true);
+  const [falsifyPrice, setFalsifyPrice] = useState<number | null>(null);
+  const [targetPrice, setTargetPrice] = useState<number | null>(null);
+  const [falsifyTriggers, setFalsifyTriggers] = useState<string>('');
 
   // 策略宣言编辑弹窗
   const [editOpen, setEditOpen] = useState(false);
@@ -205,11 +210,28 @@ export const SimPortfolioPage: React.FC = () => {
           price,
           shares,
           reason: reason.trim(),
+          ...(side === 'BUY'
+            ? {
+                sync_thesis: syncThesis,
+                falsify_price: falsifyPrice,
+                target_price: targetPrice,
+                falsify_triggers: falsifyTriggers.trim(),
+              }
+            : {}),
         }),
       });
       setData(res);
       setReason('');
-      message.success(`${side === 'BUY' ? '买入' : '卖出'}成交记录已入账`);
+      if (side === 'BUY') {
+        setFalsifyPrice(null);
+        setTargetPrice(null);
+        setFalsifyTriggers('');
+      }
+      message.success(
+        side === 'BUY' && syncThesis
+          ? '买入已入账，并已同步写入逻辑证伪账本（盘中自动盯价告警）'
+          : `${side === 'BUY' ? '买入' : '卖出'}成交记录已入账`,
+      );
     } catch (e: any) {
       message.error(e.message || '下单失败');
     } finally {
@@ -451,6 +473,48 @@ export const SimPortfolioPage: React.FC = () => {
                 />
               </div>
 
+              {side === 'BUY' && (
+                <div style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 8, padding: '8px 10px' }}>
+                  <Checkbox checked={syncThesis} onChange={(e) => setSyncThesis(e.target.checked)} style={{ fontSize: 12, fontWeight: 600 }}>
+                    同步写入「逻辑证伪账本」（盘中自动 P1 盯价预警）
+                  </Checkbox>
+                  {syncThesis && (
+                    <Space direction="vertical" size={6} style={{ width: '100%', marginTop: 8 }}>
+                      <Row gutter={8}>
+                        <Col span={12}>
+                          <InputNumber
+                            size="small"
+                            style={{ width: '100%' }}
+                            min={0.01}
+                            step={0.1}
+                            value={falsifyPrice}
+                            onChange={(v) => setFalsifyPrice(v)}
+                            placeholder="证伪观察价（选填）"
+                          />
+                        </Col>
+                        <Col span={12}>
+                          <InputNumber
+                            size="small"
+                            style={{ width: '100%' }}
+                            min={0.01}
+                            step={0.1}
+                            value={targetPrice}
+                            onChange={(v) => setTargetPrice(v)}
+                            placeholder="目标观察价（选填）"
+                          />
+                        </Col>
+                      </Row>
+                      <Input
+                        size="small"
+                        value={falsifyTriggers}
+                        onChange={(e) => setFalsifyTriggers(e.target.value)}
+                        placeholder="硬性基本面证伪条件（选填，如：季报增速跌破10%）"
+                      />
+                    </Space>
+                  )}
+                </div>
+              )}
+
               <Button
                 type="primary"
                 danger={side === 'BUY'}
@@ -510,7 +574,21 @@ export const SimPortfolioPage: React.FC = () => {
                     title: '标的',
                     render: (_: any, r: any) => (
                       <div>
-                        <b>{r.name}</b> <span style={{ color: '#64748B', fontSize: 11 }}>{r.code}</span>
+                        <Space size={4} wrap>
+                          <b>{r.name}</b>
+                          <span style={{ color: '#64748B', fontSize: 11 }}>{r.code}</span>
+                          {r.thesis_status === 'falsify_triggered' && (
+                            <Tag color="error" bordered={false} style={{ fontSize: 10.5, marginInlineEnd: 0 }}>⚠️ 触发证伪</Tag>
+                          )}
+                          {r.thesis_status === 'target_reached' && (
+                            <Tag color="success" bordered={false} style={{ fontSize: 10.5, marginInlineEnd: 0 }}>🎯 触及目标</Tag>
+                          )}
+                          {r.thesis_status === 'tracking' && (r.falsify_price || r.target_price) && (
+                            <Tag color="blue" bordered={false} style={{ fontSize: 10.5, marginInlineEnd: 0 }}>
+                              盯价 {r.falsify_price ?? '--'}/{r.target_price ?? '--'}
+                            </Tag>
+                          )}
+                        </Space>
                         {r.thesis && <div style={{ fontSize: 11, color: '#64748B' }}>{r.thesis}</div>}
                       </div>
                     ),

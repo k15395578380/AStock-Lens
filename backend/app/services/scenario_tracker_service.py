@@ -248,3 +248,191 @@ def build_review_verification(review_data: dict[str, Any]) -> dict[str, Any] | N
         "prior_signals": prior_signals,
         "actual_summary": actual_summary,
     }
+
+
+def build_verification_ledger(days: int = 30) -> dict[str, Any]:
+    """Phase 3 模块 B：聚合近 N 日投研阶段定调与客观收盘印证台账 + DeclarativeCardEngine 透明度卡片数据。"""
+    import json
+    from sqlalchemy import select
+    from ..db import Report, SessionLocal
+    from .utils import clean_json
+
+    days = max(5, min(60, int(days or 30)))
+    arch = _load_archive()
+    all_dates = sorted(arch.keys(), reverse=True)[:days]
+
+    review_map: dict[str, dict[str, Any]] = {}
+    if all_dates:
+        try:
+            with SessionLocal() as s:
+                rows = (
+                    s.execute(
+                        select(Report).where(
+                            Report.kind == "market_review",
+                            Report.date.in_(all_dates),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for r in rows:
+                    if isinstance(r.data, dict):
+                        review_map[str(r.date)] = r.data
+                    elif isinstance(r.data, str) and r.data.strip():
+                        try:
+                            review_map[str(r.date)] = json.loads(r.data)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+    morning_days = 0
+    review_days = 0
+    verified_days = 0
+    regime_counts = {"optimistic": 0, "base": 0, "cautious": 0}
+    source_mode_counts = {"custom": 0, "ai": 0, "rule": 0}
+    timeline: list[dict[str, Any]] = []
+
+    for dt in all_dates:
+        node = arch.get(dt) or {}
+        m_node = node.get("morning") if isinstance(node.get("morning"), dict) else None
+        r_node = node.get("review") if isinstance(node.get("review"), dict) else None
+        if m_node and (m_node.get("stage_verdict") or m_node.get("watch_signals")):
+            morning_days += 1
+        if r_node and (r_node.get("stage_verdict") or r_node.get("watch_signals")):
+            review_days += 1
+
+        prior_node = m_node if (m_node and (m_node.get("stage_verdict") or m_node.get("watch_signals"))) else r_node
+        if not prior_node:
+            continue
+
+        s_mode = str(prior_node.get("source_mode") or "rule")
+        if s_mode in source_mode_counts:
+            source_mode_counts[s_mode] += 1
+
+        prior_verdict = str(prior_node.get("stage_verdict") or prior_node.get("interpretation") or "").strip()
+        prior_signals = _normalize_signals(prior_node.get("watch_signals"))
+
+        rev_payload = review_map.get(dt)
+        actual_regime = ""
+        actual_color = "#64748b"
+        actual_branch = ""
+        sh_pct: float | None = None
+        turnover_yi: float | None = None
+        actual_summary = "待当日收盘数据入库后自动回溯"
+
+        if isinstance(rev_payload, dict):
+            indices = rev_payload.get("indices") or []
+            sh = next((x for x in indices if "上证" in str(x.get("name"))), {})
+            cy = next((x for x in indices if "创业板" in str(x.get("name"))), {})
+            breadth = rev_payload.get("breadth") or {}
+            up_cnt = int(breadth.get("up") or 0)
+            down_cnt = int(breadth.get("down") or 0)
+            sh_pct = sh.get("pct")
+            turnover_yi = rev_payload.get("total_turnover_yi")
+            branch_key, regime_label, regime_color = _judge_actual_regime(
+                sh_pct=sh_pct,
+                cy_pct=cy.get("pct"),
+                vol_diff_pct=rev_payload.get("turnover_diff_pct"),
+                up_cnt=up_cnt,
+                down_cnt=down_cnt,
+            )
+            actual_branch = branch_key
+            actual_regime = regime_label
+            actual_color = regime_color
+            regime_counts[branch_key] = regime_counts.get(branch_key, 0) + 1
+            verified_days += 1
+            vol_txt = f"成交{turnover_yi}亿" if turnover_yi else ""
+            actual_summary = f"上证 {float(sh_pct or 0):+.2f}% · {vol_txt} · 涨跌 {up_cnt}:{down_cnt}".strip(" ·")
+        elif r_node and (r_node.get("ref_sh_pct") is not None or r_node.get("ref_turnover_yi") is not None):
+            sh_pct = r_node.get("ref_sh_pct")
+            turnover_yi = r_node.get("ref_turnover_yi")
+            actual_regime = "📌 已存档收盘锚"
+            actual_summary = (
+                f"上证 {float(sh_pct):+.2f}%" if sh_pct is not None else ""
+            ) + (f" · 成交 {turnover_yi}亿" if turnover_yi else "")
+
+        timeline.append({
+            "date": dt,
+            "source_type": "morning" if prior_node is m_node else "review",
+            "source_label": "盘前定调" if prior_node is m_node else "盘后定调",
+            "source_mode": s_mode,
+            "prior_verdict": prior_verdict,
+            "watch_signals": prior_signals,
+            "actual_branch": actual_branch,
+            "actual_regime": actual_regime or "待收盘回溯",
+            "actual_color": actual_color,
+            "sh_pct": sh_pct,
+            "turnover_yi": turnover_yi,
+            "actual_summary": actual_summary,
+        })
+
+    tracked_days = len(timeline)
+    manual_or_ai_ratio = round(
+        ((source_mode_counts["custom"] + source_mode_counts["ai"]) / tracked_days * 100.0) if tracked_days else 0.0,
+        1,
+    )
+
+    table_rows = [
+        [
+            it["date"][5:],
+            it["source_label"],
+            (it["prior_verdict"][:22] + ("…" if len(it["prior_verdict"]) > 22 else "")) or "--",
+            it["actual_regime"],
+            f"{float(it['sh_pct']):+.2f}%" if it.get("sh_pct") is not None else "--",
+        ]
+        for it in timeline[:8]
+    ]
+    transparency_card = {
+        "title": f"投研定调客观印证台账（近 {days} 日）",
+        "subtitle": f"累计留痕 {tracked_days} 个交易日 · 客观收盘印证 {verified_days} 日 · 坚持事前定调、事后不删改",
+        "badge": "透明印证",
+        "blocks": [
+            {
+                "type": "kpi_grid",
+                "items": [
+                    {"label": "留痕交易日", "value": f"{tracked_days} 天", "tone": "neutral"},
+                    {"label": "客观收盘印证", "value": f"{verified_days} 天", "tone": "up" if verified_days > 0 else "neutral"},
+                    {"label": "投顾精修/AI占比", "value": f"{manual_or_ai_ratio:.0f}%", "tone": "neutral"},
+                    {
+                        "label": "盘面状态分布",
+                        "value": f"涨{regime_counts['optimistic']} / 轮{regime_counts['base']} / 调{regime_counts['cautious']}",
+                        "tone": "neutral",
+                    },
+                ],
+            },
+            {
+                "type": "verdict_box",
+                "title": "投研纪律承诺",
+                "text": "每个交易日盘前/盘后先写下客观阶段定调与观察信号，收盘后由系统自动对照真实指数涨跌、两市成交量与涨跌家数留痕，不搞事后诸葛亮。",
+            },
+            {
+                "type": "metric_table",
+                "title": "近期定调 vs 实际收盘回溯",
+                "columns": ["日期", "来源", "事前定调", "实际状态", "上证"],
+                "rows": table_rows if table_rows else [["--", "--", "暂无留痕记录", "--", "--"]],
+            },
+            {
+                "type": "callout",
+                "tone": "info",
+                "text": "以上数据均来自本地数据库自动留痕，仅供投研交流与过程复盘参考，不构成任何收益承诺或买卖建议。",
+            },
+        ],
+    }
+
+    return clean_json({
+        "ok": True,
+        "days": days,
+        "stats": {
+            "tracked_days": tracked_days,
+            "morning_days": morning_days,
+            "review_days": review_days,
+            "verified_days": verified_days,
+            "manual_or_ai_ratio": manual_or_ai_ratio,
+            "regime_counts": regime_counts,
+            "source_mode_counts": source_mode_counts,
+        },
+        "timeline": timeline,
+        "transparency_card": transparency_card,
+    })
+

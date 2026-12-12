@@ -13,8 +13,9 @@ import {
   Typography,
   message,
 } from 'antd';
-import { MailOutlined, ReloadOutlined, SaveOutlined, SendOutlined, SoundOutlined } from '@ant-design/icons';
+import { MailOutlined, ReloadOutlined, SaveOutlined, SendOutlined, SoundOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { apiFetch, getCachedApi } from '../api';
+import { MultiChannelCopyDrawer } from '../components/MultiChannelCopyDrawer';
 import { WatchdogBanner, WatchdogTag } from '../components/WatchdogBanner';
 import { MorningClientCard } from './morning/MorningClientCard';
 import { MorningNewsPool } from './morning/MorningNewsPool';
@@ -45,6 +46,7 @@ export const MorningBriefPage: React.FC = () => {
   const [keyVariables, setKeyVariables] = useState<string>('');
   const [watchSignalsText, setWatchSignalsText] = useState<string>('');
   const [polishingViewpoint, setPolishingViewpoint] = useState<boolean>(false);
+  const [multiChannelOpen, setMultiChannelOpen] = useState<boolean>(false);
   const pollTimerRef = React.useRef<number | null>(null);
   const scenarioSaveTimerRef = React.useRef<number | null>(null);
 
@@ -316,6 +318,14 @@ export const MorningBriefPage: React.FC = () => {
               <Button icon={<ReloadOutlined />} loading={loading} onClick={() => loadWorkspace(true)}>
                 刷新外盘分时与要闻
               </Button>
+              <Button
+                type="primary"
+                icon={<ThunderboltOutlined />}
+                disabled={!wechatCopy}
+                onClick={() => setMultiChannelOpen(true)}
+              >
+                三渠道去同质化改写
+              </Button>
               <Button type="primary" ghost icon={<SendOutlined />} loading={emailSending} onClick={handleSendEmailNow}>
                 立即发一份到我邮箱
               </Button>
@@ -366,6 +376,13 @@ export const MorningBriefPage: React.FC = () => {
           />
         </Col>
       </Row>
+      <MultiChannelCopyDrawer
+        open={multiChannelOpen}
+        onClose={() => setMultiChannelOpen(false)}
+        scene="morning"
+        sourceText={wechatCopy}
+        dateStr={ws?.today_date}
+      />
     </Space>
   );
 };

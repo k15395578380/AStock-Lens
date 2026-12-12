@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
-import { ConfigProvider, Layout, Menu, Space, Spin, Tag, Typography } from 'antd';
+import { ConfigProvider, Layout, Menu, Segmented, Space, Spin, Tag, Typography } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import {
   AimOutlined,
@@ -47,17 +47,114 @@ const PREFETCH_MAP: Record<string, () => Promise<any>> = {
   '/settings': loadSettings,
 };
 
-const ROUTE_META: Record<string, { title: string; subtitle: string }> = {
-  '/morning-brief': { title: '盘前速递（对客）', subtitle: '隔夜外盘 · 精选催化 · 微信长卡' },
-  '/intraday-cockpit': { title: '盘中看盘驾驶舱', subtitle: '实时分时 · 五维情绪 · 盘中快评' },
-  '/review': { title: '盘后复盘与辅助写作', subtitle: '量能情绪 · 梯队催化 · 宽基ETF' },
-  '/periodic-reports': { title: '周期战略研报（周/月/年）', subtitle: '谁涨谁跌 · 为什么 · 看什么 · 操作思路' },
-  '/sim-portfolio': { title: '知行合一 · 公开模拟盘', subtitle: '实时净值曲线 · A股T+1撮合 · 调仓理由留痕' },
-  '/sector-lens': { title: '行业与主题透视镜', subtitle: '多篮子 PK · 单行业深潜 · 多模板长图' },
-  '/stock-research': { title: '跨市场个股与估值透视', subtitle: 'A+H 名单解析 · 分行业估值范式 · 历史分位水位' },
-  '/ipo-radar': { title: '每周打新雷达', subtitle: 'A股/北交所 · 可转债 · 港股IPO · 周日20:00自动推送' },
-  '/settings': { title: '系统设置与监控', subtitle: '多模型路由 · 代理分流 · 费用审计' },
-};
+interface WorkbenchTab {
+  path: string;
+  label: string;
+  icon: React.ReactNode;
+  title: string;
+  subtitle: string;
+}
+
+interface WorkbenchGroup {
+  key: 'daily' | 'research' | 'ops';
+  label: string;
+  icon: React.ReactNode;
+  defaultPath: string;
+  tabs: WorkbenchTab[];
+}
+
+// Phase 2：9 页收口为 3 大高频工作台，100% 兼容原有 9 条路由与全部功能
+const WORKBENCHES: WorkbenchGroup[] = [
+  {
+    key: 'daily',
+    label: '每日实战台',
+    icon: <DashboardOutlined />,
+    defaultPath: '/review',
+    tabs: [
+      {
+        path: '/morning-brief',
+        label: '盘前速递',
+        icon: <SoundOutlined />,
+        title: '盘前速递（对客）',
+        subtitle: '隔夜外盘 · 精选催化 · 微信长卡',
+      },
+      {
+        path: '/intraday-cockpit',
+        label: '盘中看盘',
+        icon: <AimOutlined />,
+        title: '盘中看盘驾驶舱',
+        subtitle: 'SSE 实时推送 · 五维情绪 · 盘中快评',
+      },
+      {
+        path: '/review',
+        label: '盘后复盘',
+        icon: <DashboardOutlined />,
+        title: '盘后复盘与辅助写作',
+        subtitle: '量能情绪 · 梯队催化 · 宽基ETF',
+      },
+    ],
+  },
+  {
+    key: 'research',
+    label: '深度投研台',
+    icon: <FundProjectionScreenOutlined />,
+    defaultPath: '/stock-research',
+    tabs: [
+      {
+        path: '/stock-research',
+        label: '个股估值',
+        icon: <RadarChartOutlined />,
+        title: '跨市场个股与估值透视',
+        subtitle: 'A+H 名单解析 · 分行业估值范式 · 历史分位水位',
+      },
+      {
+        path: '/sector-lens',
+        label: '行业透视',
+        icon: <FundProjectionScreenOutlined />,
+        title: '行业与主题透视镜',
+        subtitle: '多篮子 PK · 单行业深潜 · 多模板长图',
+      },
+      {
+        path: '/periodic-reports',
+        label: '周期研报',
+        icon: <CompassOutlined />,
+        title: '周期战略研报（周/月/年）',
+        subtitle: '谁涨谁跌 · 为什么 · 看什么 · 操作思路',
+      },
+    ],
+  },
+  {
+    key: 'ops',
+    label: '资产与系统',
+    icon: <CalendarOutlined />,
+    defaultPath: '/ipo-radar',
+    tabs: [
+      {
+        path: '/ipo-radar',
+        label: '打新雷达',
+        icon: <CalendarOutlined />,
+        title: '每周打新雷达',
+        subtitle: 'A股/北交所 · 可转债 · 港股IPO · 自动推送',
+      },
+      {
+        path: '/sim-portfolio',
+        label: '模拟盘',
+        icon: <LineChartOutlined />,
+        title: '知行合一 · 公开模拟盘',
+        subtitle: '实时净值曲线 · A股T+1撮合 · 调仓理由留痕',
+      },
+      {
+        path: '/settings',
+        label: '系统设置',
+        icon: <SettingOutlined />,
+        title: '系统设置与监控',
+        subtitle: '多模型路由 · 代理分流 · 费用审计',
+      },
+    ],
+  },
+];
+
+const ALL_TABS: WorkbenchTab[] = WORKBENCHES.flatMap((w) => w.tabs);
 
 const { Header, Sider, Content, Footer } = Layout;
 const { Text } = Typography;
@@ -80,13 +177,13 @@ const MainShell: React.FC = () => {
     return () => window.clearInterval(timer);
   }, []);
 
-  const routePrefixes = ['/morning-brief', '/intraday-cockpit', '/review', '/periodic-reports', '/sim-portfolio', '/sector-lens', '/stock-research', '/ipo-radar', '/settings'];
-  const activeKey = routePrefixes.find((p) => location.pathname.startsWith(p)) || '/review';
-  const meta = ROUTE_META[activeKey] || ROUTE_META['/review'];
+  const activeTab = ALL_TABS.find((t) => location.pathname.startsWith(t.path)) || ALL_TABS[2];
+  const activeWorkbench =
+    WORKBENCHES.find((w) => w.tabs.some((t) => t.path === activeTab.path)) || WORKBENCHES[0];
 
-  const makeMenuLabel = (key: string, text: string) => (
-    <span onMouseEnter={() => PREFETCH_MAP[key]?.().catch(() => {})}>{text}</span>
-  );
+  const prefetchWorkbench = (wb: WorkbenchGroup) => {
+    wb.tabs.forEach((t) => PREFETCH_MAP[t.path]?.().catch(() => {}));
+  };
 
   return (
     <Layout style={{ minHeight: '100vh', background: '#F4F6FA' }}>
@@ -95,7 +192,7 @@ const MainShell: React.FC = () => {
         collapsible
         collapsed={collapsed}
         onCollapse={setCollapsed}
-        width={220}
+        width={208}
       >
         <div
           style={{
@@ -127,7 +224,7 @@ const MainShell: React.FC = () => {
                 AStock Lens
               </span>
               <span style={{ color: 'rgba(212, 180, 106, 0.8)', fontSize: 10.5, letterSpacing: 1.1, marginTop: 2 }}>
-                投研工作台 · PRO
+                三工作台 · PRO
               </span>
             </div>
           )}
@@ -136,20 +233,50 @@ const MainShell: React.FC = () => {
         <Menu
           theme="dark"
           mode="inline"
-          selectedKeys={[activeKey]}
-          onClick={({ key }) => navigate(key)}
-          items={[
-            { key: '/morning-brief', icon: <SoundOutlined />, label: makeMenuLabel('/morning-brief', '盘前速递') },
-            { key: '/intraday-cockpit', icon: <AimOutlined />, label: makeMenuLabel('/intraday-cockpit', '盘中看盘') },
-            { key: '/review', icon: <DashboardOutlined />, label: makeMenuLabel('/review', '盘后复盘与写作') },
-            { key: '/periodic-reports', icon: <CompassOutlined />, label: makeMenuLabel('/periodic-reports', '周期战略研报') },
-            { key: '/sim-portfolio', icon: <LineChartOutlined />, label: makeMenuLabel('/sim-portfolio', '模拟盘(知行合一)') },
-            { key: '/sector-lens', icon: <FundProjectionScreenOutlined />, label: makeMenuLabel('/sector-lens', '行业与主题透视') },
-            { key: '/stock-research', icon: <RadarChartOutlined />, label: makeMenuLabel('/stock-research', '个股与估值透视') },
-            { key: '/ipo-radar', icon: <CalendarOutlined />, label: makeMenuLabel('/ipo-radar', '打新雷达') },
-            { key: '/settings', icon: <SettingOutlined />, label: makeMenuLabel('/settings', '系统设置') },
-          ]}
+          selectedKeys={[activeWorkbench.key]}
+          onClick={({ key }) => {
+            const target = WORKBENCHES.find((w) => w.key === key);
+            if (target) {
+              navigate(target.tabs.some((t) => t.path === activeTab.path) ? activeTab.path : target.defaultPath);
+            }
+          }}
+          items={WORKBENCHES.map((wb) => ({
+            key: wb.key,
+            icon: wb.icon,
+            label: <span onMouseEnter={() => prefetchWorkbench(wb)}>{wb.label}</span>,
+          }))}
         />
+
+        {!collapsed && (
+          <div style={{ padding: '14px 16px', marginTop: 'auto', opacity: 0.72 }}>
+            <div style={{ fontSize: 11, color: 'rgba(248,250,252,0.55)', marginBottom: 6 }}>
+              当前工作台直达
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {activeWorkbench.tabs.map((t) => {
+                const isCur = t.path === activeTab.path;
+                return (
+                  <div
+                    key={t.path}
+                    onMouseEnter={() => PREFETCH_MAP[t.path]?.().catch(() => {})}
+                    onClick={() => navigate(t.path)}
+                    style={{
+                      fontSize: 12.5,
+                      padding: '5px 10px',
+                      borderRadius: 6,
+                      cursor: 'pointer',
+                      color: isCur ? '#F8FAFC' : 'rgba(248,250,252,0.72)',
+                      background: isCur ? 'rgba(212,180,106,0.18)' : 'transparent',
+                      fontWeight: isCur ? 600 : 400,
+                    }}
+                  >
+                    {t.label}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </Sider>
 
       <Layout style={{ background: '#F4F6FA' }}>
@@ -161,14 +288,24 @@ const MainShell: React.FC = () => {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            gap: 12,
           }}
         >
-          <Space size={10} align="baseline">
-            <Text strong style={{ fontSize: 15.5, color: '#0F172A', letterSpacing: 0.2 }}>
-              {meta.title}
-            </Text>
+          <Space size={14} align="center" wrap={false}>
+            <Segmented
+              value={activeTab.path}
+              onChange={(val) => navigate(String(val))}
+              options={activeWorkbench.tabs.map((t) => ({
+                value: t.path,
+                label: (
+                  <span onMouseEnter={() => PREFETCH_MAP[t.path]?.().catch(() => {})}>
+                    {t.icon} <span style={{ marginLeft: 4 }}>{t.label}</span>
+                  </span>
+                ),
+              }))}
+            />
             <Text type="secondary" style={{ fontSize: 12, color: '#64748B' }}>
-              {meta.subtitle}
+              {activeTab.subtitle}
             </Text>
           </Space>
 
@@ -224,7 +361,7 @@ const MainShell: React.FC = () => {
         </Header>
 
         <Content style={{ margin: '18px 22px 0', minHeight: 360 }}>
-          <div key={activeKey} className="astock-page-stage">
+          <div key={activeTab.path} className="astock-page-stage">
             <Suspense
               fallback={
                 <div style={{ textAlign: 'center', padding: '90px 0' }}>

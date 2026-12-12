@@ -45,7 +45,7 @@ fi
   sleep 1
   for _ in {1..60}; do
     if curl --noproxy '*' -fsS --max-time 2 "${URL}/api/health" >/dev/null 2>&1; then
-      open "${URL}"
+      open "${URL}/?v=$(date +%s)"
       break
     fi
     sleep 0.5

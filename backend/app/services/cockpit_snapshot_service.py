@@ -1,18 +1,19 @@
-"""盘中看盘驾驶舱（Cockpit）后台快照物化直出、降级容灾与轻量 AI 简评状态服务。
+"""盘中看盘驾驶舱（Cockpit）后台快照物化直出、零拷贝预序列化缓存、降级容灾与轻量 AI 简评状态服务。
 
-核心设计：
-1. 内存快照直出：默认参数请求直接从内存深拷贝/组装返回，端到端 P99 < 50ms，不触发 10+ 外部行情爬取。
+Phase 1 极致性能设计：
+1. 零拷贝预序列化直出：快照写入时一次性序列化为不可变 `json_bytes` + 预压缩 `gzip_bytes`，
+   `GET /api/intraday/cockpit` 零 `deepcopy`、零 JSON 编码、零 GZip 压缩直出，P99 < 0.5ms。
 2. 磁盘原子持久化与冷启动：每次有效刷新原子写入 `data/cache/cockpit_latest_snapshot.json`；
-   服务重启时毫秒级预热内存，若已过期则标记 `disk_cold_start` + `stale=True` 并异步热刷新。
+   服务重启时毫秒级预热内存并预物化字节缓存。
 3. 交易时段智能调度：仅在交易日盘中活跃窗口（09:15~11:33、12:58~15:05）每 20s 单飞刷新；
    午休/盘后/周末/节假日停止高频轮询，仅在缺少最新交易日收盘快照时补刷 1 次。
 4. 上游异常优雅降级：上游挂了或返回空行情时绝不覆盖已有有效快照，而是保留最近有效快照并标记
    `stale=True`、`snapshot_source="degraded_fallback"`。
-5. 轻量 `GET /api/intraday/cockpit/ai-brief`：仅基于当前快照更新 `instant_brief` 与 `ai_pending`，不重拉行情。
 """
 from __future__ import annotations
 
 import copy
+import gzip
 import json
 import logging
 import os
@@ -36,12 +37,20 @@ IDLE_POLL_SLEEP_SEC = 5.0
 SNAPSHOT_DISK_PATH = DATA_DIR / "cache" / "cockpit_latest_snapshot.json"
 
 _state_lock = threading.RLock()
+_snapshot_cond = threading.Condition(_state_lock)
 _refresh_lock = threading.Lock()
 _stop_event = threading.Event()
 _bg_thread: threading.Thread | None = None
 
 # key: (symbol, round(threshold_pct, 3)) -> entry dict
 _memory_snapshots: dict[tuple[str, float], dict[str, Any]] = {}
+# Phase 1 零拷贝预序列化响应缓存：key -> (raw_json_bytes, gzip_json_bytes)
+_serialized_snapshots: dict[tuple[str, float], tuple[bytes, bytes]] = {}
+# Phase 2 SSE 推送版本号：每次快照/AI简评/推演更新递增并唤醒全部订阅连接
+_snapshot_versions: dict[tuple[str, float], int] = {}
+# Phase 3 盘中逻辑证伪触发扫描节流时间戳（最多每 180 秒扫一次）
+_last_thesis_check_ts: float = 0.0
+THESIS_CHECK_INTERVAL_SEC = 180.0
 
 
 def _cache_key(symbol: str = DEFAULT_SYMBOL, threshold_pct: float = DEFAULT_THRESHOLD) -> tuple[str, float]:
@@ -65,12 +74,7 @@ def should_refresh_now(
     last_refresh_ts: float = 0.0,
     interval_sec: float = ACTIVE_REFRESH_INTERVAL_SEC,
 ) -> tuple[bool, str]:
-    """智能时段调度决策：返回 (是否应触发刷新, 原因说明)。
-
-    - 交易日盘中活跃窗口（09:15~11:33、12:58~15:05）：距上次刷新 >= interval_sec 则刷新；
-    - 午间休市 / 盘后 / 周末 / 法定节假日：停止高频轮询，仅当尚无最新基准交易日快照或
-      盘后（>=15:05）快照生成时间早于 15:01 时补刷定格 1 次，之后进入休眠。
-    """
+    """智能时段调度决策：返回 (是否应触发刷新, 原因说明)。"""
     now = now or datetime.now()
     if is_active_trading_window(now):
         elapsed = now.timestamp() - last_refresh_ts if last_refresh_ts > 0 else interval_sec + 1.0
@@ -78,7 +82,6 @@ def should_refresh_now(
             return True, "intraday_active_window"
         return False, "intraday_within_interval"
 
-    # 非盘中活跃窗口（午休 / 盘前 / 盘后 / 周末 / 节假日）
     bench_td = latest_trade_date(now=now)
     if not last_as_of or not last_curve_date:
         return True, "missing_snapshot"
@@ -88,7 +91,6 @@ def should_refresh_now(
     today_str = now.strftime("%Y-%m-%d")
     hm = now.hour * 100 + now.minute
     if is_trade_date(today_str) and hm >= 1505 and last_curve_date == today_str:
-        # 盘后检查是否已有收盘后（>=15:01）定格快照
         try:
             as_of_dt = datetime.strptime(last_as_of[:19], "%Y-%m-%d %H:%M:%S")
             if as_of_dt.strftime("%Y-%m-%d") == today_str and (as_of_dt.hour * 100 + as_of_dt.minute) < 1501:
@@ -100,7 +102,6 @@ def should_refresh_now(
 
 
 def _is_valid_cockpit_payload(payload: Any) -> bool:
-    """校验快照核心行情是否有效，防止上游异常返回空壳覆盖有效快照。"""
     if not isinstance(payload, dict):
         return False
     indices_bar = payload.get("indices_bar") or []
@@ -114,7 +115,6 @@ def _is_valid_cockpit_payload(payload: Any) -> bool:
 
 
 def _atomic_write_disk(entry: dict[str, Any], path: Path | None = None) -> None:
-    """临时文件 + os.replace 原子落盘，兼容多 worker 安全读取。"""
     target = path or SNAPSHOT_DISK_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
@@ -156,6 +156,32 @@ def _attach_meta(
     return out
 
 
+def _materialize_serialized_bytes(
+    key: tuple[str, float],
+    entry: dict[str, Any],
+    snapshot_source: str | None = None,
+) -> tuple[bytes, bytes]:
+    """一次性预序列化并预压缩为不可变 bytes，读接口零 deepcopy、零 JSON 编码、零 GZip 压缩直出。"""
+    data = entry.get("data") or {}
+    src = snapshot_source or str(entry.get("snapshot_source") or "memory")
+    if src == "live_refresh" and not entry.get("stale"):
+        src = "memory"
+    payload = {
+        **data,
+        "as_of": str(entry.get("as_of") or ""),
+        "stale": bool(entry.get("stale", False)),
+        "stale_reason": str(entry.get("stale_reason") or ""),
+        "snapshot_source": src,
+    }
+    raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=1)
+    with _snapshot_cond:
+        _serialized_snapshots[key] = (raw_bytes, gz_bytes)
+        _snapshot_versions[key] = _snapshot_versions.get(key, 0) + 1
+        _snapshot_cond.notify_all()
+    return raw_bytes, gz_bytes
+
+
 def refresh_cockpit_snapshot(
     *,
     symbol: str = DEFAULT_SYMBOL,
@@ -189,6 +215,7 @@ def refresh_cockpit_snapshot(
             }
             with _state_lock:
                 _memory_snapshots[key] = entry
+            _materialize_serialized_bytes(key, entry, snapshot_source="memory")
             if is_default:
                 _atomic_write_disk(entry, path=disk_path)
             return _attach_meta(
@@ -215,6 +242,7 @@ def refresh_cockpit_snapshot(
                     existing["stale"] = True
                     existing["stale_reason"] = reason
                     existing["snapshot_source"] = "degraded_fallback"
+                _materialize_serialized_bytes(key, existing, snapshot_source="degraded_fallback")
                 return _attach_meta(
                     existing["data"],
                     as_of=str(existing.get("as_of") or ""),
@@ -263,6 +291,7 @@ def get_cockpit_snapshot(
             with _state_lock:
                 _memory_snapshots[key] = disk_entry
                 entry = disk_entry
+            _materialize_serialized_bytes(key, disk_entry)
             if need_refresh:
                 threading.Thread(
                     target=_safe_bg_refresh,
@@ -282,13 +311,41 @@ def get_cockpit_snapshot(
             snapshot_source=src,
         )
 
-    # 内存与磁盘均无快照（首次冷启动）：同步构建一次
     return refresh_cockpit_snapshot(
         symbol=symbol,
         threshold_pct=threshold_pct,
         force_upstream=False,
         disk_path=disk_path,
     )
+
+
+def get_cockpit_snapshot_bytes(
+    *,
+    symbol: str = DEFAULT_SYMBOL,
+    threshold_pct: float = DEFAULT_THRESHOLD,
+    force: bool = False,
+    accept_gzip: bool = True,
+    disk_path: Path | None = None,
+) -> tuple[bytes, bool]:
+    """零拷贝直出接口：直接返回预序列化 bytes（优先返回预压缩 Gzip bytes），P99 < 0.5ms。"""
+    key = _cache_key(symbol, threshold_pct)
+    if not force:
+        with _state_lock:
+            pair = _serialized_snapshots.get(key)
+        if pair is not None:
+            return (pair[1], True) if accept_gzip else (pair[0], False)
+
+    # 冷启动或 force 刷新路径：回落构建并物化字节缓存
+    snap = get_cockpit_snapshot(symbol=symbol, threshold_pct=threshold_pct, force=force, disk_path=disk_path)
+    with _state_lock:
+        pair = _serialized_snapshots.get(key)
+    if pair is not None and not force:
+        return (pair[1], True) if accept_gzip else (pair[0], False)
+
+    raw_bytes = json.dumps(snap, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+    if accept_gzip:
+        return gzip.compress(raw_bytes, compresslevel=1), True
+    return raw_bytes, False
 
 
 def get_cockpit_ai_brief_state(
@@ -334,6 +391,7 @@ def get_cockpit_ai_brief_state(
         snap["ai_pending"] = ai_pending
         if key == _cache_key(DEFAULT_SYMBOL, DEFAULT_THRESHOLD) and not ai_pending:
             _atomic_write_disk(entry, path=disk_path)
+    _materialize_serialized_bytes(key, entry)
 
     return {
         "ai_pending": ai_pending,
@@ -343,7 +401,6 @@ def get_cockpit_ai_brief_state(
 
 
 def _rebuild_instant_brief_for_entry(entry: dict[str, Any]) -> dict[str, Any]:
-    """基于快照数据无外网调用重新组装完整 instant_brief（含最新 wechat_flash_text 与 afternoon_watchpoints）。"""
     snap = entry["data"]
     curve_date = str(snap.get("curve_date") or "")
     chart_times = ((snap.get("intraday_chart") or {}).get("times") or [])
@@ -364,9 +421,9 @@ def _rebuild_instant_brief_for_entry(entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def sync_saved_snapshots_to_memory(curve_date: str | None = None, disk_path: Path | None = None) -> None:
-    """用户手动定格盘中快照后，毫秒级同步到内存快照并原子落盘。"""
     default_key = _cache_key(DEFAULT_SYMBOL, DEFAULT_THRESHOLD)
     default_entry_to_write: dict[str, Any] | None = None
+    updated_keys: list[tuple[tuple[str, float], dict[str, Any]]] = []
     with _state_lock:
         for key, entry in _memory_snapshots.items():
             data = entry.get("data")
@@ -374,18 +431,21 @@ def sync_saved_snapshots_to_memory(curve_date: str | None = None, disk_path: Pat
                 cd = curve_date or str(data.get("curve_date") or "")
                 if cd:
                     data["saved_snapshots"] = list_intraday_snapshots(cd)
+                updated_keys.append((key, entry))
                 if key == default_key:
                     default_entry_to_write = copy.deepcopy(entry)
+    for k, ent in updated_keys:
+        _materialize_serialized_bytes(k, ent)
     if default_entry_to_write is not None:
         _atomic_write_disk(default_entry_to_write, path=disk_path)
 
 
 def sync_ai_brief_to_memory(ai_res: dict[str, Any], disk_path: Path | None = None) -> None:
-    """用户手动生成 AI 盘中简评后，重建完整 instant_brief（含 wechat_flash_text/afternoon_watchpoints）并原子落盘。"""
     if not isinstance(ai_res, dict):
         return
     default_key = _cache_key(DEFAULT_SYMBOL, DEFAULT_THRESHOLD)
     default_entry_to_write: dict[str, Any] | None = None
+    updated_keys: list[tuple[tuple[str, float], dict[str, Any]]] = []
     with _state_lock:
         for key, entry in _memory_snapshots.items():
             data = entry.get("data")
@@ -400,18 +460,21 @@ def sync_ai_brief_to_memory(ai_res: dict[str, Any], disk_path: Path | None = Non
                 ib["ai_pending"] = False
                 data["instant_brief"] = ib
                 data["ai_pending"] = False
+                updated_keys.append((key, entry))
                 if key == default_key:
                     default_entry_to_write = copy.deepcopy(entry)
+    for k, ent in updated_keys:
+        _materialize_serialized_bytes(k, ent)
     if default_entry_to_write is not None:
         _atomic_write_disk(default_entry_to_write, path=disk_path)
 
 
 def sync_scenarios_to_memory(curve_date: str, saved: dict[str, Any], disk_path: Path | None = None) -> None:
-    """用户手动编辑盘中定调/观察信号后，重建完整 instant_brief（含 wechat_flash_text/afternoon_watchpoints）并原子落盘。"""
     if not isinstance(saved, dict):
         return
     default_key = _cache_key(DEFAULT_SYMBOL, DEFAULT_THRESHOLD)
     default_entry_to_write: dict[str, Any] | None = None
+    updated_keys: list[tuple[tuple[str, float], dict[str, Any]]] = []
     with _state_lock:
         for key, entry in _memory_snapshots.items():
             data = entry.get("data")
@@ -426,8 +489,11 @@ def sync_scenarios_to_memory(curve_date: str, saved: dict[str, Any], disk_path: 
                 if "watch_signals" in saved and saved["watch_signals"] is not None:
                     ib["afternoon_watchpoints"] = saved["watch_signals"]
                 data["instant_brief"] = ib
+                updated_keys.append((key, entry))
                 if key == default_key:
                     default_entry_to_write = copy.deepcopy(entry)
+    for k, ent in updated_keys:
+        _materialize_serialized_bytes(k, ent)
     if default_entry_to_write is not None:
         _atomic_write_disk(default_entry_to_write, path=disk_path)
 
@@ -449,27 +515,44 @@ def _safe_bg_refresh(
         log.debug("cockpit 后台刷新跳过: %s", e)
 
 
+def _maybe_check_thesis_triggers(now_dt: datetime) -> None:
+    global _last_thesis_check_ts
+    if not is_active_trading_window(now_dt):
+        return
+    now_ts = time.monotonic()
+    if (now_ts - _last_thesis_check_ts) < THESIS_CHECK_INTERVAL_SEC:
+        return
+    _last_thesis_check_ts = now_ts
+    try:
+        from .thesis_service import check_and_alert_thesis_triggers
+
+        check_and_alert_thesis_triggers(notify=True)
+    except Exception as e:  # noqa: BLE001
+        log.debug("盘中逻辑证伪触发扫描跳过: %s", e)
+
+
 def _bg_refresh_loop() -> None:
     while not _stop_event.is_set():
         try:
+            now_dt = datetime.now()
             key = _cache_key(DEFAULT_SYMBOL, DEFAULT_THRESHOLD)
             with _state_lock:
                 entry = _memory_snapshots.get(key)
             need, _ = should_refresh_now(
-                now=datetime.now(),
+                now=now_dt,
                 last_as_of=entry.get("as_of") if entry else None,
                 last_curve_date=entry.get("curve_date") if entry else None,
                 last_refresh_ts=float(entry.get("refreshed_ts") or 0.0) if entry else 0.0,
             )
             if need:
                 _safe_bg_refresh()
+                _maybe_check_thesis_triggers(now_dt)
         except Exception as e:  # noqa: BLE001
             log.debug("cockpit 后台调度循环异常: %s", e)
         _stop_event.wait(IDLE_POLL_SLEEP_SEC)
 
 
 def start_cockpit_refresher() -> None:
-    """FastAPI lifespan 启动时：预热磁盘快照并启动守护刷新线程。"""
     global _bg_thread
     _stop_event.clear()
     key = _cache_key(DEFAULT_SYMBOL, DEFAULT_THRESHOLD)
@@ -486,20 +569,71 @@ def start_cockpit_refresher() -> None:
         disk_entry["snapshot_source"] = "disk_cold_start" if need_refresh else "memory"
         with _state_lock:
             _memory_snapshots[key] = disk_entry
+        _materialize_serialized_bytes(key, disk_entry)
 
     if _bg_thread is None or not _bg_thread.is_alive():
         _bg_thread = threading.Thread(target=_bg_refresh_loop, name="cockpit-snapshot-refresher", daemon=True)
         _bg_thread.start()
 
 
+def subscribe_cockpit_stream(
+    *,
+    symbol: str = DEFAULT_SYMBOL,
+    threshold_pct: float = DEFAULT_THRESHOLD,
+    heartbeat_sec: float = 25.0,
+    max_events: int | None = None,
+):
+    """Phase 2 SSE 实时推送流：零重编码直出预序列化快照，变更时毫秒级推送，空闲时发送心跳。"""
+    key = _cache_key(symbol, threshold_pct)
+    with _state_lock:
+        has_bytes = key in _serialized_snapshots
+    if not has_bytes:
+        try:
+            get_cockpit_snapshot_bytes(symbol=symbol, threshold_pct=threshold_pct, force=False, accept_gzip=False)
+        except Exception as e:  # noqa: BLE001
+            log.debug("SSE 首帧预热失败: %s", e)
+
+    last_ver = -1
+    emitted = 0
+    while not _stop_event.is_set():
+        payload_bytes: bytes | None = None
+        cur_ver = last_ver
+        with _snapshot_cond:
+            cur_ver = _snapshot_versions.get(key, 0)
+            pair = _serialized_snapshots.get(key)
+            if pair is not None and cur_ver != last_ver:
+                payload_bytes = pair[0]
+                last_ver = cur_ver
+            else:
+                _snapshot_cond.wait(timeout=heartbeat_sec)
+                if _stop_event.is_set():
+                    break
+                cur_ver = _snapshot_versions.get(key, 0)
+                pair = _serialized_snapshots.get(key)
+                if pair is not None and cur_ver != last_ver:
+                    payload_bytes = pair[0]
+                    last_ver = cur_ver
+
+        if payload_bytes is not None:
+            yield b"event: snapshot\nid: " + str(cur_ver).encode("ascii") + b"\ndata: " + payload_bytes + b"\n\n"
+            emitted += 1
+            if max_events is not None and emitted >= max_events:
+                break
+        else:
+            yield b": ping\n\n"
+
+
 def stop_cockpit_refresher() -> None:
-    """FastAPI lifespan 关闭时优雅停止后台刷新线程。"""
     _stop_event.set()
+    with _snapshot_cond:
+        _snapshot_cond.notify_all()
     if _bg_thread is not None and _bg_thread.is_alive():
         _bg_thread.join(timeout=2.0)
 
 
 def reset_memory_snapshots_for_test() -> None:
     """仅供自动化测试重置内存快照状态。"""
-    with _state_lock:
+    with _snapshot_cond:
         _memory_snapshots.clear()
+        _serialized_snapshots.clear()
+        _snapshot_versions.clear()

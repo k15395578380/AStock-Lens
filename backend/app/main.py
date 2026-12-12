@@ -24,8 +24,10 @@ from .services import cache, llm, notifier
 from .services.cockpit_snapshot_service import (
     get_cockpit_ai_brief_state,
     get_cockpit_snapshot,
+    get_cockpit_snapshot_bytes,
     start_cockpit_refresher,
     stop_cockpit_refresher,
+    subscribe_cockpit_stream,
     sync_ai_brief_to_memory,
     sync_saved_snapshots_to_memory,
     sync_scenarios_to_memory,
@@ -273,14 +275,40 @@ def api_search_morning_news(payload: dict[str, Any]) -> dict[str, Any]:
 # ---------- 盘中看盘驾驶舱 ----------
 @app.get("/api/intraday/cockpit")
 def api_get_intraday_cockpit(
+    request: Request,
     symbol: str = Query(default="sh000001"),
     threshold_pct: float = Query(default=0.25, ge=0.1, le=1.5),
     force: bool = Query(default=False),
-) -> dict[str, Any]:
+) -> Response:
     try:
-        return get_cockpit_snapshot(symbol=symbol, threshold_pct=threshold_pct, force=force)
+        accept_gz = "gzip" in (request.headers.get("accept-encoding") or "").lower()
+        payload_bytes, is_gz = get_cockpit_snapshot_bytes(
+            symbol=symbol,
+            threshold_pct=threshold_pct,
+            force=force,
+            accept_gzip=accept_gz,
+        )
+        headers = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"} if is_gz else {}
+        return Response(content=payload_bytes, media_type="application/json; charset=utf-8", headers=headers)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"加载盘中看盘驾驶舱失败：{e}") from e
+
+
+@app.get("/api/intraday/stream")
+def api_stream_intraday_cockpit(
+    symbol: str = Query(default="sh000001"),
+    threshold_pct: float = Query(default=0.25, ge=0.1, le=1.5),
+):
+    gen = subscribe_cockpit_stream(symbol=symbol, threshold_pct=threshold_pct)
+    return StreamingResponse(
+        gen,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 @app.get("/api/intraday/cockpit/ai-brief")
@@ -1015,12 +1043,67 @@ def api_delete_stock_watchlist(watchlist_id: str) -> dict[str, Any]:
     return {"ok": True, "items": delete_client_watchlist(watchlist_id)}
 
 
+@app.post("/api/stock-research/watchlists/{watchlist_id}/snapshot")
+def api_record_watchlist_snapshot(watchlist_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.client_followup_service import record_watchlist_snapshot
+
+    try:
+        items = (payload or {}).get("items")
+        return record_watchlist_snapshot(watchlist_id=watchlist_id, items=items)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@app.get("/api/stock-research/watchlists/{watchlist_id}/followup")
+def api_get_watchlist_followup(watchlist_id: str) -> dict[str, Any]:
+    from .services.client_followup_service import compute_watchlist_followup
+
+    try:
+        return compute_watchlist_followup(watchlist_id=watchlist_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+
+
+@app.post("/api/client-copy/multi-channel")
+def api_rewrite_multi_channel_copy(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.client_followup_service import rewrite_brief_multi_channel
+
+    p = payload or {}
+    try:
+        return rewrite_brief_multi_channel(
+            scene=str(p.get("scene") or "review"),
+            source_text=str(p.get("source_text") or ""),
+            date_str=str(p.get("date") or ""),
+            client_hint=str(p.get("client_hint") or ""),
+            use_ai=bool(p.get("use_ai", True)),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"三渠道去同质化改写失败：{e}") from e
+
+
+@app.get("/api/review/verification-ledger")
+def api_get_review_verification_ledger(days: int = Query(default=30, ge=5, le=60)) -> dict[str, Any]:
+    from .services.scenario_tracker_service import build_verification_ledger
+
+    return build_verification_ledger(days=days)
+
+
 # ---------- 投研逻辑假设与硬性证伪账本 ----------
 @app.get("/api/theses")
 def api_list_theses(with_quotes: bool = Query(default=True)) -> dict[str, Any]:
     from .services.thesis_service import list_theses
 
     items = list_theses(with_quotes=with_quotes)
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.get("/api/theses/triggers")
+def api_get_triggered_theses(with_quotes: bool = Query(default=True)) -> dict[str, Any]:
+    from .services.thesis_service import get_today_triggered_theses
+
+    items = get_today_triggered_theses(with_quotes=with_quotes)
     return {"ok": True, "count": len(items), "items": items}
 
 
@@ -1154,5 +1237,12 @@ def serve_spa(full_path: str):
         return FileResponse(str(target))
     index_file = FRONTEND_DIST / "index.html"
     if index_file.exists():
-        return FileResponse(str(index_file))
+        return FileResponse(
+            str(index_file),
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
     return {"message": "AStock Lens 后端已运行，前端尚未编译（请执行 npm run build）。"}

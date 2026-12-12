@@ -23,7 +23,7 @@ from .intraday_markers_service import sample_intraday_markers_silent
 from .ipo_radar_service import get_ipo_radar_config, send_weekly_ipo_push
 from .market_calendar import is_trade_date, latest_trade_date
 from .morning_brief_service import get_morning_brief_config, send_morning_brief_email
-from .news_service import poll_telegraph_news
+from .news_service import flush_p2_alert_digest, poll_telegraph_news
 from .review_service import build_market_review_data, generate_review_ai_report
 
 log = logging.getLogger(__name__)
@@ -134,6 +134,21 @@ def morning_brief_push_job() -> None:
             _log_instant("盘前速递自动邮件(08:25)", "success", f"已发送 {res.get('date')} 盘前对客晨报草稿至邮箱")
     except Exception as e:
         log.warning("盘前速递自动邮件任务异常: %s", e)
+    try:
+        d_res = flush_p2_alert_digest(slot_label="盘前08:25")
+        if d_res.get("sent"):
+            _log_instant("P2快讯汇总(08:25)", "success", f"已合并推送 {d_res.get('count')} 条重点快讯")
+    except Exception as e:
+        log.debug("盘前 P2 汇总跳过: %s", e)
+
+
+def midday_p2_digest_job() -> None:
+    try:
+        d_res = flush_p2_alert_digest(slot_label="午间11:35")
+        if d_res.get("sent"):
+            _log_instant("P2快讯汇总(11:35)", "success", f"已合并推送 {d_res.get('count')} 条重点快讯")
+    except Exception as e:
+        log.debug("午间 P2 汇总跳过: %s", e)
 
 
 def weekly_ipo_push_job() -> None:
@@ -234,6 +249,13 @@ def sync_after_market_job(manual: bool = False) -> dict[str, Any]:
             except Exception as e:
                 steps_done.append(f"AI复盘跳过({e})")
 
+        try:
+            d_res = flush_p2_alert_digest(slot_label="盘后15:35")
+            if d_res.get("sent"):
+                steps_done.append(f"P2汇总({d_res.get('count')}条)")
+        except Exception as e:
+            log.debug("盘后 P2 汇总跳过: %s", e)
+
         cleaned = cache.cleanup(max_age_days=3, max_files=400)
         if cleaned:
             steps_done.append(f"清理过期/冗余缓存({cleaned}个)")
@@ -300,6 +322,15 @@ def start_scheduler() -> None:
         hour=8,
         minute=25,
         id="morning_client_brief_0825",
+        replace_existing=True,
+    )
+    _scheduler.add_job(
+        midday_p2_digest_job,
+        trigger="cron",
+        day_of_week="mon-fri",
+        hour=11,
+        minute=35,
+        id="midday_p2_digest_1135",
         replace_existing=True,
     )
     _scheduler.add_job(

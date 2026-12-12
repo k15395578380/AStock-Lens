@@ -1,17 +1,16 @@
-"""跨市场每周打新监控引擎（A 股新股 + 可转债 + 港股打新）：
+"""A股每周打新监控引擎（沪深新股 + 北交所 + 可转债）：
 
 核心设计（白盒、零幻觉、零新增付费源）：
-1. 统一东财数据源 + 严格主键去重与融合：
+1. 统一东财三通道数据源 + 严格主键去重与融合：
    - 沪深新股：datacenter-web.eastmoney.com (`RPTA_APP_IPOAPPLY`)
    - 北交所新股：datacenter-web.eastmoney.com (`RPT_NEEQ_ISSUEINFO_LIST`)，按证券代码与沪深表合并去重，杜绝北交所重复/错归类
    - 可转债打新：datacenter-web.eastmoney.com (`RPT_BOND_CB_LIST`)
-   - 港股打新：hk.eastmoney.com/ipolist.html 结构化表格解析（失败/为空自动降级同花顺港股新股表）
 2. 白盒破发排雷、行业赛道归类与门槛翻译：
    - 以证券代码前缀为铁律判定板块（688/689科创、300/301创业、920/8/4北交、60沪主、00深主）
    - 所属行业板块 + 官方主营业务简介全量透传展示
    - 精确生命周期状态机（今日申购 / 今日缴款 / 今日上市 / 待申购 / 待缴款 / 待上市 / 待上市(待定) / 已上市）
    - 估值折溢价灯（发行 PE ÷ 行业平均 PE）+ 近 30 日实证破发温度计
-   - 账户与资金门槛大白话翻译（沪深市值配售 / 科创创业权限 / 北交所现金全额预缴 / 港股认购提示）
+   - 账户与资金门槛大白话翻译（沪深市值配售 / 科创创业权限 / 北交所现金全额预缴 / 可转债信用申购）
 3. 自动化闭环：
    - 周日晚 20:00 定时汇总下周打新清单，复用 notifier 通道推送邮件/飞书
    - 交易日 08:25 盘前速递联动：当日有申购/中签缴款/上市时自动输出 1 行提醒，无事静默隐藏
@@ -42,7 +41,7 @@ HK_IPO_THS_URL = "https://data.10jqka.com.cn/ipo/xgsgyzq/hkstock/"
 WEEKDAY_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 
 DEFAULT_IPO_COMPLIANCE_FOOTER = (
-    "风险提示：以上新股、可转债及港股招股信息均整理自公开市场数据，估值对比与破发风险等级仅作客观参考，"
+    "风险提示：以上 A 股新股与可转债申购信息均整理自公开市场数据，估值对比与破发风险等级仅作客观参考，"
     "不构成任何申购建议或收益承诺；新股上市首日存在破发可能，请结合自身风险承受能力审慎决策。"
 )
 
@@ -712,21 +711,19 @@ def _enrich_hk_ipo(item: dict[str, Any], today: date) -> dict[str, Any]:
 
 def _load_raw_bundle(force: bool = False) -> dict[str, Any]:
     day_key = datetime.now().strftime("%Y-%m-%d")
-    cache_key = f"ipo_radar:raw_bundle_v2:{day_key}"
+    cache_key = f"ipo_radar:raw_bundle_v3:{day_key}"
     if not force:
         hit = cache.get(cache_key)
         if isinstance(hit, dict) and hit.get("a_raw") is not None:
             return hit
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         f_hs = pool.submit(_fetch_a_hs_ipos)
         f_bj = pool.submit(_fetch_a_bj_ipos)
         f_kzz = pool.submit(_fetch_kzz_list)
-        f_hk = pool.submit(_fetch_hk_ipos)
         hs_rows, hs_st = f_hs.result()
         bj_rows, bj_st = f_bj.result()
         kzz_rows, kzz_st = f_kzz.result()
-        hk_rows, hk_st = f_hk.result()
 
     a_merged = _merge_a_ipos(hs_rows, bj_rows)
 
@@ -734,15 +731,13 @@ def _load_raw_bundle(force: bool = False) -> dict[str, Any]:
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "a_raw": a_merged,
         "kzz_raw": kzz_rows,
-        "hk_raw": hk_rows,
         "sources_status": {
             "a_hs": hs_st,
             "a_bj": bj_st,
             "kzz": kzz_st,
-            "hk": hk_st,
         },
     }
-    has_any = bool(bundle["a_raw"] or bundle["kzz_raw"] or bundle["hk_raw"])
+    has_any = bool(bundle["a_raw"] or bundle["kzz_raw"])
     cache.set(cache_key, bundle, ttl=7200 if has_any else 120)
     return bundle
 
@@ -765,12 +760,10 @@ def get_ipo_radar_workspace(
     bundle = bundle_override if bundle_override is not None else _load_raw_bundle(force=force)
     a_raw = bundle.get("a_raw") or []
     kzz_raw = bundle.get("kzz_raw") or []
-    hk_raw = bundle.get("hk_raw") or []
 
     thermo = _build_thermometer_30d(a_raw, today)
     a_enriched = [_enrich_a_ipo(r, thermo, today) for r in a_raw]
     kzz_enriched = [_enrich_kzz(r, today) for r in kzz_raw]
-    hk_enriched = [_enrich_hk_ipo(r, today) for r in hk_raw]
 
     timeline_map: dict[str, list[dict[str, Any]]] = {}
     for i in range(5):
@@ -784,7 +777,6 @@ def get_ipo_radar_workspace(
     week_a_apply = 0
     week_a_pay = 0
     week_kzz_apply = 0
-    week_hk_apply = 0
 
     for it in a_enriched:
         if w_start_s <= (it.get("apply_date") or "") <= w_end_s:
@@ -861,43 +853,6 @@ def get_ipo_radar_workspace(
                 "account_rule": it["account_rule"],
             })
 
-    for it in hk_enriched:
-        if w_start_s <= (it.get("apply_date") or "") <= w_end_s:
-            week_hk_apply += 1
-            _add_ev(it["apply_date"], {
-                "event_type": "apply",
-                "event_label": "港股招股",
-                "asset_type": "HK_IPO",
-                "board": "港股主板",
-                "industry": "港股新股",
-                "main_business": "",
-                "code": it["code"],
-                "apply_code": it["code"],
-                "name": it["name"],
-                "price_text": f"HK${it['price_range_hkd']}",
-                "risk_level": "medium",
-                "risk_label": f"募资 {it['raise_hkd']}",
-                "val_label": f"上市日 {it['listing_date'] or '待定'}",
-                "account_rule": it["account_rule"],
-            })
-        elif w_start_s <= (it.get("listing_date") or "") <= w_end_s:
-            _add_ev(it["listing_date"], {
-                "event_type": "listing",
-                "event_label": "港股上市",
-                "asset_type": "HK_IPO",
-                "board": "港股主板",
-                "industry": "港股新股",
-                "main_business": "",
-                "code": it["code"],
-                "apply_code": it["code"],
-                "name": it["name"],
-                "price_text": f"HK${it['price_range_hkd']}",
-                "risk_level": "low",
-                "risk_label": f"募资 {it['raise_hkd']}",
-                "val_label": "首日无涨跌幅限制",
-                "account_rule": it["account_rule"],
-            })
-
     week_timeline = [
         {
             "date": d_s,
@@ -943,15 +898,6 @@ def get_ipo_radar_workspace(
                 "code": it["apply_code"] or it["code"],
                 "detail": f"评级{it['rating']} · 零市值信用申购（顶格100万）",
             })
-    for it in hk_enriched:
-        if it.get("apply_date") == today_s:
-            today_alerts.append({
-                "kind": "apply",
-                "tag": "今日港股招股",
-                "name": it["name"],
-                "code": f"HK:{it['code']}",
-                "detail": f"招股价 HK${it['price_range_hkd']} · 募资 {it['raise_hkd']}",
-            })
 
     week_tag = "本周" if week_offset == 0 else ("下周" if week_offset == 1 else f"偏移{week_offset}周")
     week_total_events = sum(len(d["events"]) for d in week_timeline)
@@ -968,7 +914,6 @@ def get_ipo_radar_workspace(
             "week_a_apply": week_a_apply,
             "week_a_pay": week_a_pay,
             "week_kzz_apply": week_kzz_apply,
-            "week_hk_apply": week_hk_apply,
             "week_total_events": week_total_events,
             "today_alert_count": len(today_alerts),
         },
@@ -977,7 +922,6 @@ def get_ipo_radar_workspace(
         "week_timeline": week_timeline,
         "a_ipos": a_enriched[:25],
         "kzz_items": kzz_enriched[:20],
-        "hk_ipos": hk_enriched[:20],
         "sources_status": bundle.get("sources_status") or {},
         "config": get_ipo_radar_config(),
         "ai_available": llm.available(),
@@ -1089,17 +1033,17 @@ def generate_ipo_weekly_ai_digest(week_offset: int | None = None, custom_focus: 
 def build_weekly_ipo_push_markdown(ws: dict[str, Any]) -> tuple[str, str]:
     counts = ws.get("summary_counts") or {}
     thermo = ws.get("thermometer") or {}
-    title = f"每周打新雷达｜{ws['week_label']}（A股{counts.get('week_a_apply', 0)} · 转债{counts.get('week_kzz_apply', 0)} · 港股{counts.get('week_hk_apply', 0)}）"
+    title = f"每周打新雷达｜{ws['week_label']}（A股{counts.get('week_a_apply', 0)} · 转债{counts.get('week_kzz_apply', 0)}）"
 
     lines = [
-        f"**{ws['week_label']} 跨市场打新监控汇总**",
+        f"**{ws['week_label']} A股打新监控汇总**",
         f"- 近30日A股打新水温：**{thermo.get('temp_label', '待补充')}**（样本 {thermo.get('sample_count', 0)} 只，破发率 {thermo.get('break_rate_pct') if thermo.get('break_rate_pct') is not None else '--'}%，首日涨幅中位数 {thermo.get('median_first_day_pct') if thermo.get('median_first_day_pct') is not None else '--'}%）",
         "",
     ]
 
     total_ev = int(counts.get("week_total_events") or 0)
     if total_ev == 0:
-        lines.append("下周暂未查询到 A 股新股、可转债或港股新股招股排期，后续如有新增排期将在每日 08:25 盘前速递中自动提醒。")
+        lines.append("下周暂未查询到 A 股新股或可转债申购排期，后续如有新增排期将在每日 08:25 盘前速递中自动提醒。")
     else:
         for day in ws.get("week_timeline") or []:
             evs = day.get("events") or []

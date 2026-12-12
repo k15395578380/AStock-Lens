@@ -27,9 +27,12 @@ from .utils import extract_json_safely
 
 log = logging.getLogger(__name__)
 
-# 通道级轻量熔断器（线程安全）：连续 2 次瞬断/繁忙即熔断 60 秒，冷却期内 0ms 瞬切备用通道
+# Phase 1 通道级分级熔断器（线程安全）：
+# - 连续 2 次瞬断/繁忙 -> 熔断 5 分钟（300s）
+# - 连续 3+ 次失败或触发 :free 静默降级 -> 熔断 30 分钟（1800s），彻底杜绝向劣化中转站空转烧钱
 CIRCUIT_FAILURE_THRESHOLD = 2
-CIRCUIT_COOLDOWN_SEC = 60.0
+CIRCUIT_COOLDOWN_SEC = 300.0
+CIRCUIT_LONG_COOLDOWN_SEC = 1800.0
 _CIRCUIT_LOCK = threading.Lock()
 _CIRCUIT_STATE: dict[str, dict[str, Any]] = {}
 
@@ -49,19 +52,20 @@ def _record_circuit_success(prov_key: str) -> None:
             _CIRCUIT_STATE.pop(prov_key, None)
 
 
-def _record_circuit_failure(prov_key: str, reason: str) -> None:
+def _record_circuit_failure(prov_key: str, reason: str, severe: bool = False) -> None:
     now = time.monotonic()
     with _CIRCUIT_LOCK:
         st = _CIRCUIT_STATE.setdefault(prov_key, {"fails": 0, "open_until": 0.0, "reason": ""})
-        st["fails"] = int(st.get("fails", 0)) + 1
+        st["fails"] = int(st.get("fails", 0)) + (2 if severe else 1)
         st["reason"] = reason[:120]
         if st["fails"] >= CIRCUIT_FAILURE_THRESHOLD:
-            st["open_until"] = now + CIRCUIT_COOLDOWN_SEC
+            cooldown = CIRCUIT_LONG_COOLDOWN_SEC if (severe or st["fails"] >= 3) else CIRCUIT_COOLDOWN_SEC
+            st["open_until"] = now + cooldown
             log.warning(
-                "通道 %s 连续失败 %d 次，已触发熔断冷却 %.0fs（冷却期内将 0ms 直切备用通道）: %s",
+                "通道 %s 累计异常权重 %d，已触发熔断冷却 %.0fs（冷却期内将 0ms 直切备用通道）: %s",
                 prov_key,
                 st["fails"],
-                CIRCUIT_COOLDOWN_SEC,
+                cooldown,
                 st["reason"],
             )
 
@@ -850,7 +854,8 @@ def chat(
                 ) / 1e6
 
                 if auto_fb_on_free and has_next and is_downgraded_free_model(actual_model):
-                    err_msg = f"通道 {prov_key} 被静默降级至免费模型 {actual_model}，已自动切换备用通道 {candidates[idx + 1]}"
+                    err_msg = f"通道 {prov_key} 被静默降级至免费模型 {actual_model}，已熔断 30 分钟并切换备用通道 {candidates[idx + 1]}"
+                    _record_circuit_failure(prov_key, err_msg, severe=True)
                     usage.ok = 0
                     usage.error = err_msg[:500]
                     _record_usage(usage)
@@ -1210,11 +1215,12 @@ def chat_stream(
                     return
                 except _DowngradedFreeModelError as e:
                     last_err = str(e)
+                    _record_circuit_failure(prov_key, last_err, severe=True)
                     usage.model = e.actual_model
-                    usage.ok, usage.error = 0, f"{last_err}，已自动切换备用通道"[:500]
+                    usage.ok, usage.error = 0, f"{last_err}，已熔断 30 分钟并切换备用通道"[:500]
                     _record_usage(usage)
                     if not yielded_any and has_next:
-                        log.warning("流式通道 %s 被降级至 %s，自动切换备用通道 %s", prov_key, e.actual_model, candidates[idx + 1])
+                        log.warning("流式通道 %s 被降级至 %s，已熔断 30 分钟并自动切换备用通道 %s", prov_key, e.actual_model, candidates[idx + 1])
                         break
                     yield _sse({"type": "error", "message": last_err})
                     return

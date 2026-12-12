@@ -317,58 +317,6 @@ export const IpoRadarPage: React.FC = () => {
     },
   ];
 
-  const hkColumns = [
-    {
-      title: '港股新股',
-      key: 'name',
-      width: 180,
-      render: (_: any, r: any) => (
-        <div>
-          <b>{r.name}</b>
-          <div style={{ fontSize: 12, color: '#64748B' }}>{r.canonical}</div>
-        </div>
-      ),
-    },
-    {
-      title: '状态',
-      key: 'stage',
-      width: 110,
-      render: (_: any, r: any) => stageTag(r.stage, r.stage_label),
-    },
-    {
-      title: '招股价 (HK$)',
-      dataIndex: 'price_range_hkd',
-      width: 130,
-      render: (v: string) => <b>{v}</b>,
-    },
-    {
-      title: '招股数 (股)',
-      dataIndex: 'offer_shares',
-      width: 130,
-    },
-    {
-      title: '募资额 (港元)',
-      dataIndex: 'raise_hkd',
-      width: 130,
-    },
-    {
-      title: '招股日 / 上市日',
-      key: 'dates',
-      width: 160,
-      render: (_: any, r: any) => (
-        <div style={{ fontSize: 12, lineHeight: 1.55 }}>
-          <div>招股：{r.apply_date || '--'}</div>
-          <div style={{ color: '#64748B' }}>上市：{r.listing_date || '待定'}</div>
-        </div>
-      ),
-    },
-    {
-      title: '参与提示',
-      dataIndex: 'account_rule',
-      render: (v: string) => <span style={{ fontSize: 12 }}>{v}</span>,
-    },
-  ];
-
   const sourceDot = (label: string, st: string) => {
     const ok = st === 'ok';
     return (
@@ -380,7 +328,7 @@ export const IpoRadarPage: React.FC = () => {
   };
 
   return (
-    <Spin spinning={loading && !ws} tip="正在并发拉取 A股/北交所/可转债/港股 打新数据...">
+    <Spin spinning={loading && !ws} tip="正在并发拉取 A股/北交所/可转债 打新数据...">
       <Space direction="vertical" size={14} style={{ width: '100%' }}>
         {/* 顶部控制栏 */}
         <Card bodyStyle={{ padding: '12px 16px' }}>
@@ -476,7 +424,7 @@ export const IpoRadarPage: React.FC = () => {
             <Card size="small">
               <Text type="secondary" style={{ fontSize: 12 }}>目标周排期统计</Text>
               <div style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}>
-                A股 {counts.week_a_apply ?? 0} · 转债 {counts.week_kzz_apply ?? 0} · 港股 {counts.week_hk_apply ?? 0}
+                A股 {counts.week_a_apply ?? 0} · 转债 {counts.week_kzz_apply ?? 0}
               </div>
               <Text type="secondary" style={{ fontSize: 11.5 }}>
                 中签缴款节点：{counts.week_a_pay ?? 0} 项
@@ -524,12 +472,11 @@ export const IpoRadarPage: React.FC = () => {
           </Col>
           <Col xs={12} md={6}>
             <Card size="small">
-              <Text type="secondary" style={{ fontSize: 12 }}>东财四通道数据源健康度</Text>
+              <Text type="secondary" style={{ fontSize: 12 }}>东财三通道数据源健康度</Text>
               <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 10 }}>
                 {sourceDot('沪深新股', sourcesStatus.a_hs)}
                 {sourceDot('北交所', sourcesStatus.a_bj)}
                 {sourceDot('可转债', sourcesStatus.kzz)}
-                {sourceDot('港股IPO', sourcesStatus.hk)}
               </div>
               <Text type="secondary" style={{ fontSize: 11, display: 'block', marginTop: 4 }}>
                 更新：{ws?.updated_at || '--'}
@@ -663,20 +610,6 @@ export const IpoRadarPage: React.FC = () => {
                     scroll={{ x: 960 }}
                     columns={kzzColumns}
                     dataSource={ws?.kzz_items || []}
-                  />
-                ),
-              },
-              {
-                key: 'hk_ipos',
-                label: `④ 港股打新（${(ws?.hk_ipos || []).length}）`,
-                children: (
-                  <Table
-                    rowKey="code"
-                    size="small"
-                    pagination={{ pageSize: 12 }}
-                    scroll={{ x: 960 }}
-                    columns={hkColumns}
-                    dataSource={ws?.hk_ipos || []}
                   />
                 ),
               },

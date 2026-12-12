@@ -13,7 +13,7 @@ from typing import Any
 from sqlalchemy import asc, desc, select
 
 from ..datasource.akshare_source import is_etf_code, source
-from ..db import SessionLocal, SimAccount, SimNavHistory, SimPosition, SimTrade
+from ..db import InvestmentThesis, SessionLocal, SimAccount, SimNavHistory, SimPosition, SimTrade
 from .utils import clean_json
 
 log = logging.getLogger(__name__)
@@ -200,6 +200,13 @@ def get_portfolio_dashboard() -> dict[str, Any]:
         quotes = _fetch_live_quotes(codes)
         bench_px, bench_day_pct = _fetch_benchmark_point(acc.benchmark_code or "000300")
 
+        thesis_map: dict[str, InvestmentThesis] = {}
+        if codes:
+            t_rows = s.execute(
+                select(InvestmentThesis).where(InvestmentThesis.user_id == 1, InvestmentThesis.code.in_(codes))
+            ).scalars().all()
+            thesis_map = {str(r.code).zfill(6): r for r in t_rows}
+
         pos_list: list[dict[str, Any]] = []
         total_mv = 0.0
         total_cost_val = 0.0
@@ -219,6 +226,17 @@ def get_portfolio_dashboard() -> dict[str, Any]:
             total_cost_val += cost_val
             today_float_pnl += day_pnl
 
+            t_row = thesis_map.get(str(p.code).zfill(6))
+            t_status = "none"
+            f_px = round(float(t_row.falsify_price), 2) if (t_row and t_row.falsify_price is not None) else None
+            tgt_px = round(float(t_row.target_price), 2) if (t_row and t_row.target_price is not None) else None
+            if t_row is not None:
+                t_status = "tracking"
+                if f_px is not None and cur_px > 0 and cur_px <= f_px:
+                    t_status = "falsify_triggered"
+                elif tgt_px is not None and cur_px > 0 and cur_px >= tgt_px:
+                    t_status = "target_reached"
+
             pos_list.append({
                 "id": p.id,
                 "code": p.code,
@@ -235,6 +253,11 @@ def get_portfolio_dashboard() -> dict[str, Any]:
                 "day_pnl": day_pnl,
                 "weight_pct": 0.0,  # below
                 "thesis": p.thesis or "",
+                "falsify_price": f_px,
+                "target_price": tgt_px,
+                "falsify_triggers": (t_row.falsify_triggers or "") if t_row else "",
+                "verify_signposts": (t_row.verify_signposts or "") if t_row else "",
+                "thesis_status": t_status,
             })
 
         cash = round(float(acc.cash or 0.0), 2)
@@ -463,6 +486,29 @@ def execute_sim_trade(payload: dict[str, Any]) -> dict[str, Any]:
         )
         s.add(trade)
         s.commit()
+
+    has_thesis_fields = any(
+        payload.get(k) not in (None, "")
+        for k in ("falsify_price", "target_price", "falsify_triggers", "verify_signposts")
+    )
+    sync_thesis = payload.get("sync_thesis")
+    should_sync = (side == "BUY") and (bool(sync_thesis) if sync_thesis is not None else has_thesis_fields)
+    if should_sync:
+        try:
+            from .thesis_service import upsert_thesis
+
+            upsert_thesis({
+                "code": code,
+                "name": sec_name,
+                "stance": str(payload.get("stance") or "看多跟踪"),
+                "core_thesis": reason,
+                "verify_signposts": str(payload.get("verify_signposts") or ""),
+                "falsify_triggers": str(payload.get("falsify_triggers") or ""),
+                "falsify_price": payload.get("falsify_price"),
+                "target_price": payload.get("target_price"),
+            })
+        except Exception as e:  # noqa: BLE001
+            log.warning("模拟盘买入同步逻辑证伪账本跳过(%s): %s", code, e)
 
     return get_portfolio_dashboard()
 

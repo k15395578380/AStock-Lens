@@ -27,11 +27,12 @@ if DATABASE_URL.startswith("sqlite"):
                 pass
         cursor.execute("PRAGMA synchronous=NORMAL;")
         cursor.execute("PRAGMA busy_timeout=30000;")
-        # P0 读速调优：64MB 页缓存 + 内存临时表 + 256MB mmap 内存映射
+        # Phase 1 读速与 WAL 调优：64MB 页缓存 + 内存临时表 + 512MB mmap + 64MB WAL 封顶
         cursor.execute("PRAGMA cache_size=-64000;")
         cursor.execute("PRAGMA temp_store=MEMORY;")
+        cursor.execute("PRAGMA journal_size_limit=67108864;")
         try:
-            cursor.execute("PRAGMA mmap_size=268435456;")
+            cursor.execute("PRAGMA mmap_size=536870912;")
         except Exception:
             pass
         cursor.close()
@@ -420,16 +421,6 @@ def set_setting(key: str, value: Any) -> None:
         else:
             row.value = data
         s.commit()
-
-
-def delete_setting(key: str) -> bool:
-    with SessionLocal() as s:
-        row = s.get(Setting, key)
-        if row is None:
-            return False
-        s.delete(row)
-        s.commit()
-        return True
 
 
 def delete_setting(key: str) -> bool:
