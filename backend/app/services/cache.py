@@ -239,10 +239,11 @@ def cached(
     fn: Callable[[], Any],
     stale_on_error: bool = True,
     force_refresh: bool = False,
+    valid: Callable[[Any], bool] | None = None,
 ) -> Any:
     if not force_refresh:
         v = get(key)
-        if v is not None:
+        if v is not None and (valid is None or valid(v)):
             return v
     with _glock:
         if len(_locks) > 256:
@@ -253,7 +254,7 @@ def cached(
     with lock:
         if not force_refresh:
             v = get(key)
-            if v is not None:
+            if v is not None and (valid is None or valid(v)):
                 return v
         try:
             v = fn()
@@ -263,7 +264,7 @@ def cached(
                 if old is not None:
                     return old
             raise
-        if v is not None:
+        if v is not None and (valid is None or valid(v)):
             set(key, v, ttl)
         return v
 

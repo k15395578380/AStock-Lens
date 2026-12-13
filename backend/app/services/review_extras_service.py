@@ -331,6 +331,48 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         top_ind_name=top_ind_name,
     )
 
+    # 白盒次日硬防线 + 龙虎榜主力画像 + 四级盘面传导图谱（0 LLM 延迟）
+    try:
+        from .hard_defense_service import compute_next_day_hard_defenses
+        broken_rate = round(float(zb_cnt or 0) / max(1, int(zt_cnt or 0) + int(zb_cnt or 0)) * 100.0, 1)
+        hard_defenses = compute_next_day_hard_defenses(
+            date_str=date_str,
+            today_turnover_yi=tot_yi,
+            sentiment_temp=int(sentiment.get("temperature") or 50),
+            broken_rate=broken_rate,
+            prev_lu_avg_pct=prev_zt_prem,
+            top_sector=top_ind_name,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("计算次日硬防线跳过: %s", e)
+        hard_defenses = {"date": date_str, "indices": [], "volume": {}, "signposts": [], "numeric_anchors": {}}
+
+    try:
+        from .lhb_service import get_daily_lhb_summary
+        lhb_summary = get_daily_lhb_summary(date_str, force=False)
+    except Exception as e:  # noqa: BLE001
+        log.debug("拉取龙虎榜摘要跳过: %s", e)
+        lhb_summary = {"available": False, "date": date_str, "status_note": ""}
+
+    try:
+        from .market_transmission_service import build_daily_transmission_graph
+        broken_rate = round(float(zb_cnt or 0) / max(1, int(zt_cnt or 0) + int(zb_cnt or 0)) * 100.0, 1)
+        transmission_graph = build_daily_transmission_graph(
+            date_str=date_str,
+            indices=indices,
+            total_turnover_yi=tot_yi,
+            turnover_diff_pct=diff_pct,
+            breadth=breadth,
+            industry_top=ind_top,
+            industry_bottom=ind_bottom,
+            sentiment_temp=int(sentiment.get("temperature") or 50),
+            broken_rate=broken_rate,
+            lhb_summary=lhb_summary,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("构建盘面传导图谱跳过: %s", e)
+        transmission_graph = {"date": date_str, "summary": "", "chain": []}
+
     saved_sc = get_saved_review_scenarios(date_str) or {}
     saved_mode = str(saved_sc.get("source_mode") or "")
     use_saved = saved_mode in ("custom", "ai") and bool(saved_sc.get("stage_verdict") or saved_sc.get("watch_signals"))
@@ -366,6 +408,7 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
             top_sector=top_ind_name,
             counter_thesis=counter_thesis,
             falsify_line=falsify_line,
+            hard_defenses=hard_defenses,
         )
 
     fact_trace = build_review_fact_trace({
@@ -382,8 +425,14 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         f"5. 宽基ETF资金：{etf_line}。",
     ]
     next_idx = 6
+    if lhb_summary.get("available") and lhb_summary.get("conclusion"):
+        wechat_lines.append(f"{next_idx}. 龙虎榜主力动向：{lhb_summary['conclusion']}")
+        next_idx += 1
     if catalysts:
         wechat_lines.append(f"{next_idx}. 市场消息催化：" + "；".join(f"[{c['source']}] {c['title']}" for c in catalysts[:3]))
+        next_idx += 1
+    if transmission_graph.get("summary"):
+        wechat_lines.append(f"{next_idx}. 盘面传导脉络：{transmission_graph['summary']}")
         next_idx += 1
     wechat_lines.append(f"{next_idx}. 当前盘面定调：{stage_verdict}")
     wechat_lines.append(f"{next_idx + 1}. 核心变量：{key_variables}")
@@ -391,6 +440,10 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         f"{next_idx + 2}. 次日关键观察与应对路标：\n"
         + "\n".join(f"   • {s}" for s in watch_signals)
     )
+    if hard_defenses.get("signposts"):
+        hd_txt = "；".join(f"{x['axis']}：{x['trigger']}" for x in hard_defenses["signposts"][:2])
+        wechat_lines.append(f"{next_idx + 3}. 次日硬防线：{hd_txt}")
+        next_idx += 1
     if falsify_line:
         wechat_lines.append(f"{next_idx + 3}. {falsify_line}")
     wechat_lines.append(f"（{HUMAN_COMPLIANCE_FOOTER}）")
@@ -408,6 +461,9 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
 
     return {
         "etf_flow_summary": etf_summary,
+        "lhb_summary": lhb_summary,
+        "hard_defenses": hard_defenses,
+        "transmission_graph": transmission_graph,
         "news_catalysts": catalysts,
         "catalyst_note": catalyst_note,
         "ai_pending": ai_pending,

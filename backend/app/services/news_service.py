@@ -17,6 +17,7 @@ from sqlalchemy import desc, func, or_, select
 from ..datasource.akshare_source import source
 from ..db import AlertRule, KVCache, NewsItem, Report, SessionLocal, WatchItem, get_setting, set_setting
 from . import llm
+from .news_similarity import TitleIndex, bigrams as _title_bigrams_set
 from .data_watchdog import audit_news_feed
 from .notifier import dispatch_notification
 from .utils import clean_json
@@ -278,13 +279,6 @@ def _format_3s_scannable_p1_email(item: NewsItem, p1_reason: str) -> tuple[str, 
 
 PENDING_P2_DIGEST_KEY = "pending_p2_alert_digest_v1"
 RECENT_P1_TITLES_KEY = "recent_p1_pushed_titles_v1"
-
-
-def _title_bigrams_set(txt: str) -> set[str]:
-    clean = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", str(txt or ""))
-    if len(clean) < 2:
-        return {clean} if clean else set()
-    return {clean[i: i + 2] for i in range(len(clean) - 1)}
 
 
 def _is_semantic_dup_p1(title: str, now_ts: float, window_sec: float = 6 * 3600) -> bool:
@@ -694,28 +688,6 @@ def poll_watchlist_announcements(days: int = 14) -> dict[str, Any]:
     return {"stocks": len(watch_map), "inserted": len(all_new), "pushed": pushed, "cold_boot": is_cold_boot}
 
 
-def _feed_bigrams(txt: str) -> set[str]:
-    clean = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", str(txt or ""))
-    if len(clean) < 2:
-        return {clean} if clean else set()
-    return {clean[i: i + 2] for i in range(len(clean) - 1)}
-
-
-def _is_dup_feed_title(title: str, seen_bgs: list[set[str]], threshold: float = 0.55) -> bool:
-    bg = _feed_bigrams(title)
-    if not bg:
-        return False
-    for prev_bg in seen_bgs:
-        if not prev_bg:
-            continue
-        inter = len(bg & prev_bg)
-        union = len(bg | prev_bg)
-        if union > 0 and (inter / union) >= threshold:
-            return True
-    seen_bgs.append(bg)
-    return False
-
-
 def query_news_feed(
     kind: str = "all",
     level: str = "all",
@@ -744,13 +716,13 @@ def query_news_feed(
         rows = s.execute(stmt.order_by(desc(NewsItem.pub_time), desc(NewsItem.id)).limit(target_limit * 5)).scalars().all()
 
         items = []
-        seen_bgs: list[set[str]] = []
+        titles = TitleIndex()
         for r in rows:
             t_list = r.tags or []
             if tag and tag not in t_list:
                 continue
             title_clean = re.sub(r"^【[^】]{4,60}】\s*", "", str(r.title or "")).strip()
-            if _is_dup_feed_title(title_clean, seen_bgs, threshold=0.55):
+            if titles.is_duplicate_or_add(title_clean):
                 continue
             items.append({
                 "id": r.id,

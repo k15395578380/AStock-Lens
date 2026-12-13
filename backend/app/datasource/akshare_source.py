@@ -18,6 +18,9 @@ import pandas as pd
 
 from ..services.http_pool import get_http_client
 from .base import DataSource
+from .inflight import FrameReads
+
+_frame_reads = FrameReads()
 
 log = logging.getLogger(__name__)
 
@@ -287,7 +290,10 @@ class AkShareSource(DataSource):
                     })
             return pd.DataFrame(rows)
 
-        return _call("批量快照(腾讯)", _fetch, retries=1)
+        return _frame_reads.read(
+            (self, "tx.spot", tuple(norm_codes)),
+            lambda: _call("批量快照(腾讯)", _fetch, retries=1),
+        )
 
     # ---------- 全市场行情 ----------
     def spot_all(self) -> pd.DataFrame:
@@ -455,6 +461,7 @@ class AkShareSource(DataSource):
                 "最低": "low", "成交量": "volume", "成交额": "amount",
             })
             target_syms = [x[0] for x in core_indices]
+            df.attrs["fallback"] = "sina"
             return df[df["symbol"].isin(target_syms)].reset_index(drop=True)
 
     # ---------- 日线与分钟线 ----------
@@ -544,6 +551,7 @@ class AkShareSource(DataSource):
         for c in ["pct", "leader_pct", "amount"]:
             if c in df.columns:
                 df[c] = pd.to_numeric(df[c], errors="coerce")
+        df.attrs["fallback"] = "sina"
         df["net_inflow"] = None
         df["up"] = 0
         df["down"] = 0
@@ -594,11 +602,14 @@ class AkShareSource(DataSource):
         except SourceUnavailable:
             try:
                 df = _call("概念板块(东财)", _fetch_em_concept, push2=True, retries=0)
+                df.attrs["fallback"] = "eastmoney"
             except SourceUnavailable:
                 saved = get_setting(cache_key)
                 if isinstance(saved, list) and saved:
                     log.info("概念板块实时通道暂不可用，已平滑回退最近有效快照(%d条)", len(saved))
-                    return pd.DataFrame(saved)[[c for c in cols if c in saved[0]]].copy()
+                    restored = pd.DataFrame(saved)[[c for c in cols if c in saved[0]]].copy()
+                    restored.attrs["fallback"] = "last_valid"
+                    return restored
                 raise
 
         if len(df) >= 10:
@@ -775,7 +786,10 @@ class AkShareSource(DataSource):
 
     def financial_abstract(self, code: str) -> pd.DataFrame:
         c = str(code).zfill(6)
-        return _call("财务摘要(同花顺)", lambda: ak.stock_financial_abstract_ths(symbol=c, indicator="按报告期"))
+        return _frame_reads.read(
+            (self, "ths.abstract", c),
+            lambda: _call("财务摘要(同花顺)", lambda: ak.stock_financial_abstract_ths(symbol=c, indicator="按报告期")),
+        )
 
     def valuation_history(self, code: str) -> pd.DataFrame:
         c = str(code).zfill(6)
@@ -1138,10 +1152,13 @@ class AkShareSource(DataSource):
     def consensus_eps_forecast(self, code: str) -> pd.DataFrame:
         """获取未来 3 年券商研报盈利预测一致预期 EPS（最小值/均值/最大值/预测机构数）。"""
         c = str(code).zfill(6)
-        return _call(
-            "机构一致预期EPS(同花顺)",
-            lambda: ak.stock_profit_forecast_ths(symbol=c, indicator="预测年报每股收益"),
-            retries=1,
+        return _frame_reads.read(
+            (self, "ths.eps", c),
+            lambda: _call(
+                "机构一致预期EPS(同花顺)",
+                lambda: ak.stock_profit_forecast_ths(symbol=c, indicator="预测年报每股收益"),
+                retries=1,
+            ),
         )
 
     def balance_sheet_ths(self, code: str) -> pd.DataFrame:

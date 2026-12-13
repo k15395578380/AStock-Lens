@@ -185,28 +185,59 @@ def _fetch_upcoming_macro_calendar(days_ahead: int = 8) -> list[dict[str, Any]]:
 
 
 def get_weekly_review_and_calendar(force: bool = False) -> dict[str, Any]:
-    """构建近 5 个交易日周度复盘与未来 7 天重磅日历数据。"""
+    """构建近 5 个交易日周度复盘与四维合一《下周作战日历》（统一消费 market.db，彻底淘汰 37 次实时爬虫）。"""
     ref_td = latest_trade_date()
-    cache_key = f"review:weekly_overview:{ref_td}"
+    cache_key = f"review:weekly_overview:v2:{ref_td}"
     if force:
         cache.invalidate(cache_key)
 
     def _build() -> dict[str, Any]:
+        from .hard_defense_service import compute_next_day_hard_defenses
+        from .lhb_service import get_period_lhb_rollup
+        from .periodic_data_ledger import (
+            backfill_daily_facts_from_reports,
+            get_index_period_performance,
+            get_industry_period_ranking,
+        )
+        from .unified_calendar_service import get_unified_combat_calendar
+
+        backfill_daily_facts_from_reports()
         tds_10 = recent_trade_dates(10)
         win5_dates = tds_10[-5:] if len(tds_10) >= 5 else tds_10
         prev5_dates = tds_10[-10:-5] if len(tds_10) >= 10 else []
         start_s = win5_dates[0] if win5_dates else ref_td
 
-        # 1. 核心宽基 5 日表现
+        # 1. 核心宽基 5 日表现（优先直接从 market.db 零网络读取）
         idx_results: list[dict[str, Any]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-            futs = [pool.submit(_fetch_index_weekly_perf, sym, nm, start_s, ref_td) for sym, nm in WEEKLY_CORE_INDICES]
-            for fut in futs:
-                r = fut.result()
-                if r:
-                    idx_results.append(r)
+        try:
+            idx_pack = get_index_period_performance(start_s, ref_td)
+            for item in idx_pack.get("indices") or []:
+                idx_results.append({
+                    "symbol": item.get("symbol"),
+                    "name": item.get("name"),
+                    "close": item.get("end_close"),
+                    "week_pct": item.get("period_pct"),
+                    "high": item.get("high"),
+                    "low": item.get("low"),
+                    "max_drawdown_pct": item.get("max_drawdown_pct"),
+                    "days": item.get("days") or [],
+                })
+        except Exception as e:
+            log.debug("market.db 宽基周度读取降级: %s", e)
 
-        # 2. 从本地已归档复盘报告提取近 5 日两市成交额、情绪温度与高频领涨行业
+        if not idx_results:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [pool.submit(_fetch_index_weekly_perf, sym, nm, start_s, ref_td) for sym, nm in WEEKLY_CORE_INDICES]
+                for fut in futs:
+                    r = fut.result()
+                    if r:
+                        idx_results.append(r)
+
+        # 2. 近 5 日两市成交额与情绪温度（统一从 market.db + reports 补齐）
+        from ..market_store import market_store
+
+        facts_10 = market_store.get_market_daily_facts(tds_10[0] if tds_10 else start_s, ref_td)
+        facts_by_date = {str(f.get("date") or "")[:10]: f for f in facts_10}
         archived_by_date: dict[str, dict[str, Any]] = {}
         with SessionLocal() as s:
             rows = s.execute(
@@ -219,14 +250,15 @@ def get_weekly_review_and_calendar(force: bool = False) -> dict[str, Any]:
         daily_turnovers: list[dict[str, Any]] = []
         prev_turnovers: list[float] = []
         for d in prev5_dates:
-            tv = (archived_by_date.get(d) or {}).get("total_turnover_yi")
+            tv = (facts_by_date.get(d) or {}).get("total_turnover_yi") or (archived_by_date.get(d) or {}).get("total_turnover_yi")
             if tv:
                 prev_turnovers.append(float(tv))
 
         for d in win5_dates:
+            fnode = facts_by_date.get(d) or {}
             node = archived_by_date.get(d) or {}
-            tv = node.get("total_turnover_yi")
-            temp = (node.get("sentiment") or {}).get("temperature")
+            tv = fnode.get("total_turnover_yi") or node.get("total_turnover_yi")
+            temp = fnode.get("sentiment_temp") if fnode.get("sentiment_temp") is not None else (node.get("sentiment") or {}).get("temperature")
             top1 = ((node.get("industry_top") or [{}])[0]).get("name") if node.get("industry_top") else ""
             daily_turnovers.append({
                 "date": d,
@@ -244,39 +276,31 @@ def get_weekly_review_and_calendar(force: bool = False) -> dict[str, Any]:
             else None
         )
 
-        # 3. 同花顺全行业选取代表性活跃板块计算 5 日区间累计涨跌幅排行
+        # 3. 行业 5 日排行（统一消费 market.db industry_daily_facts，彻底淘汰 22 次实时爬虫）
         ind_5d_top: list[dict[str, Any]] = []
         ind_5d_bot: list[dict[str, Any]] = []
         try:
-            ind_df = cache.cached("review:industry_boards", ttl=600, fn=source.industry_boards)
-            if ind_df is not None and not ind_df.empty:
-                # 选取今日涨幅前 12 + 跌幅前 10 的同花顺行业拉取 5 日指数算真实周度累计表现
-                cand_names = list(dict.fromkeys(
-                    ind_df.head(12)["name"].astype(str).tolist() + ind_df.tail(10)["name"].astype(str).tolist()
-                ))
-                from .ths_industry_service import _fetch_single_ths_board_5d
-
-                board_5d_rows: list[dict[str, Any]] = []
-                with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-                    bfuts = {nm: pool.submit(_fetch_single_ths_board_5d, nm, ref_td) for nm in cand_names}
-                    for nm, bf in bfuts.items():
-                        days = bf.result() or []
-                        if days:
-                            cum = round(sum(float(x.get("pct") or 0.0) for x in days), 2)
-                            up_days = sum(1 for x in days if float(x.get("pct") or 0.0) > 0)
-                            board_5d_rows.append({
-                                "name": nm,
-                                "week_pct": cum,
-                                "up_days": up_days,
-                                "days": days,
-                            })
-                board_5d_rows.sort(key=lambda x: x["week_pct"], reverse=True)
-                ind_5d_top = board_5d_rows[:5]
-                ind_5d_bot = sorted(board_5d_rows, key=lambda x: x["week_pct"])[:5]
+            ind_pack = get_industry_period_ranking(start_s, ref_td, expected_days=5)
+            for row in (ind_pack.get("top") or [])[:5]:
+                ind_5d_top.append({
+                    "name": row.get("name"),
+                    "week_pct": row.get("period_pct"),
+                    "up_days": row.get("up_days"),
+                    "avg_crowding_pct": row.get("avg_crowding_pct"),
+                    "days": [],
+                })
+            for row in (ind_pack.get("bottom") or [])[:5]:
+                ind_5d_bot.append({
+                    "name": row.get("name"),
+                    "week_pct": row.get("period_pct"),
+                    "up_days": row.get("up_days"),
+                    "avg_crowding_pct": row.get("avg_crowding_pct"),
+                    "days": [],
+                })
         except Exception as e:
-            log.debug("周度同花顺行业排行计算跳过: %s", e)
+            log.debug("周度行业台账读取跳过: %s", e)
 
-        # 4. 宽基 ETF 近 5 次披露份额净变动
+        # 4. 宽基 ETF 近 5 次披露份额净变动 + 周度龙虎榜主力上卷 + 下周硬防线
         etf_week_note = "暂无近5日宽基ETF份额变动数据"
         try:
             etf_ov = get_etf_flow_overview(window="3m", force=False)
@@ -293,16 +317,24 @@ def get_weekly_review_and_calendar(force: bool = False) -> dict[str, Any]:
         except Exception:
             pass
 
-        # 5. 下周（未来 8 天）重磅宏观日历
-        upcoming_events = cache.cached("weekly:upcoming_cal", ttl=1800, fn=_fetch_upcoming_macro_calendar)
+        lhb_weekly = get_period_lhb_rollup(start_s, ref_td)
+        top_sec_name = str(ind_5d_top[0]["name"]) if ind_5d_top else ""
+        hard_defenses = compute_next_day_hard_defenses(
+            date_str=ref_td,
+            today_turnover_yi=avg_5d_yi,
+            top_sector=top_sec_name,
+        )
+
+        # 5. 四维合一《下周作战日历》（SQLite WAL 6h 持久化缓存）
+        combat_cal = get_unified_combat_calendar(days_ahead=10, force=force)
+        upcoming_events = combat_cal.get("events") or []
 
         # 6. 组装对客周报纯文字一键复制稿
-        idx_txt = "、".join(f"{x['name']} {x['week_pct']:+.2f}%（收于 {x['close']}）" for x in idx_results[:6]) or "--"
-        top_txt = "、".join(f"{x['name']}({x['week_pct']:+.2f}%)" for x in ind_5d_top[:4]) or "--"
-        bot_txt = "、".join(f"{x['name']}({x['week_pct']:+.2f}%)" for x in ind_5d_bot[:3]) or "--"
+        idx_txt = "、".join(f"{x['name']} {x['week_pct']:+.2f}%（收于 {x['close']}）" for x in idx_results[:6] if x.get("week_pct") is not None) or "--"
+        top_txt = "、".join(f"{x['name']}({x['week_pct']:+.2f}%)" for x in ind_5d_top[:4] if x.get("week_pct") is not None) or "--"
+        bot_txt = "、".join(f"{x['name']}({x['week_pct']:+.2f}%)" for x in ind_5d_bot[:3] if x.get("week_pct") is not None) or "--"
         cal_lines = [
-            f"• {e['date'][5:]}(周{e['weekday']}) {e['region']}{e['event']}"
-            + (f"（预期 {e['expected']} / 前值 {e['previous']}）" if (e["expected"] or e["previous"]) else "")
+            f"• {e['date'][5:]}({e.get('weekday', '')}) [{e.get('category', '宏观')}] {e['event']}"
             for e in upcoming_events[:6]
         ] or ["• 下周暂无已披露的重磅一级宏观数据节点，重点关注国内产业政策与资金面变化。"]
 
@@ -310,18 +342,32 @@ def get_weekly_review_and_calendar(force: bool = False) -> dict[str, Any]:
         if avg_diff_pct is not None:
             vol_line += f"（较前一周均值 {avg_diff_pct:+.1f}%）"
 
+        lhb_line = ""
+        if lhb_weekly.get("available"):
+            lhb_top = "、".join(f"{x['industry']}({x['net_yi']:+.2f}亿)" for x in (lhb_weekly.get("top_industries") or [])[:3] if x.get("net_yi", 0) > 0)
+            lhb_line = (
+                f"\n▸ 龙虎榜主力动向（近{lhb_weekly['days']}日）：整体净{'买' if lhb_weekly['total_net_yi'] >= 0 else '卖'} "
+                f"{abs(lhb_weekly['total_net_yi']):.2f} 亿、机构净{'买' if lhb_weekly['jg_net_yi'] >= 0 else '卖'} {abs(lhb_weekly['jg_net_yi']):.2f} 亿"
+                + (f"，主力集中流入 {lhb_top}" if lhb_top else "")
+                + "。"
+            )
+
+        hd_lines = [f"• {s['axis']}：{s['trigger']} → {s['action']}" for s in (hard_defenses.get("signposts") or [])[:2]]
+        hd_block = ("\n\n🛡️ 四、下周初关键硬防线与应对路标\n" + "\n".join(hd_lines)) if hd_lines else ""
+
         weekly_wechat = (
-            f"【周度市场复盘与下周日历｜{start_s} ~ {ref_td}】\n"
+            f"【周度市场复盘与下周作战日历｜{start_s} ~ {ref_td}】\n"
             f"━━━━━━━━━━━━━━\n"
             f"📈 一、近 5 个交易日核心宽基表现\n"
             f"▸ 指数周度定格：{idx_txt}。\n"
             f"▸ 量能中枢：{vol_line}。\n\n"
-            f"🔥 二、周度板块持续性与资金结构（同花顺口径）\n"
+            f"🔥 二、周度板块持续性与主力结构\n"
             f"▸ 5日累计领涨方向：{top_txt}；\n"
             f"▸ 5日相对回调方向：{bot_txt}；\n"
-            f"▸ 宽基ETF观察：{etf_week_note}\n\n"
-            f"📅 三、下周重点关注宏观与财经日历\n"
+            f"▸ 宽基ETF观察：{etf_week_note}{lhb_line}\n\n"
+            f"📅 三、下周四维作战日历（宏观 / 制度 / 打新）\n"
             + "\n".join(cal_lines)
+            + hd_block
             + "\n\n💡 风险提示：以上内容基于公开市场数据与官方日历整理，仅供日常交流参考，不构成任何投资建议。"
         )
 
@@ -336,6 +382,9 @@ def get_weekly_review_and_calendar(force: bool = False) -> dict[str, Any]:
             "industry_5d_top": ind_5d_top,
             "industry_5d_bottom": ind_5d_bot,
             "etf_week_note": etf_week_note,
+            "lhb_weekly": lhb_weekly,
+            "hard_defenses": hard_defenses,
+            "combat_calendar": combat_cal,
             "upcoming_calendar": upcoming_events,
             "weekly_wechat_copy": weekly_wechat,
         })

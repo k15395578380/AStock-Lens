@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from ..datasource.akshare_source import source
+from . import market_facts
 from . import cache
 from .data_watchdog import audit_intraday_cockpit
 from .hot_aggregator_service import get_hot_aggregation
@@ -237,20 +238,21 @@ def get_intraday_cockpit(
             s: pool.submit(lambda sym=s: cache.cached(f"intraday:curve:{sym}", ttl=ttl_sec, fn=lambda: source.index_intraday_curve(sym)))
             for s in COCKPIT_INDICES
         }
-        f_idx_spot = pool.submit(lambda: cache.cached("cockpit:idx_spot", ttl=ttl_sec, fn=source.index_spot))
-        f_ind = pool.submit(lambda: cache.cached("cockpit:ind_boards", ttl=60, fn=source.industry_boards))
-        f_con = pool.submit(lambda: cache.cached("cockpit:con_boards", ttl=60, fn=source.concept_boards))
-        f_quotes = pool.submit(lambda: cache.cached("cockpit:all_quotes", ttl=ttl_sec, fn=lambda: source.spot_quotes(all_basket_codes)))
+        bench_d = phase["benchmark_date"]
+        facts = market_facts.snapshot_facts(bench_d)
+        f_idx_spot = pool.submit(facts["idx"].read, ttl_sec, force)
+        f_ind = pool.submit(facts["ind"].read, 60, force)
+        f_con = pool.submit(facts["con"].read, 60, force)
+        f_quotes = pool.submit(market_facts.basket, all_basket_codes, ttl_sec, force)
         f_hot_agg = pool.submit(lambda: get_hot_aggregation(limit=10, force=force))
         f_breadth = pool.submit(_build_breadth_distribution, ttl_sec, force)
         f_overseas = pool.submit(_fetch_overseas_intraday)
         f_ext_env = pool.submit(fetch_external_asia_us_env)
         f_fx = pool.submit(lambda: cache.cached("morning:fx_usdcny", ttl=900, fn=source.macro_fx_usdcny))
-        bench_d = phase["benchmark_date"]
-        f_zt = pool.submit(lambda: cache.cached(f"cockpit:zt:{bench_d}", ttl=max(45, ttl_sec), fn=lambda: source.limit_up_pool(bench_d)))
-        f_dt = pool.submit(lambda: cache.cached(f"cockpit:dt:{bench_d}", ttl=max(45, ttl_sec), fn=lambda: source.limit_down_pool(bench_d)))
-        f_zb = pool.submit(lambda: cache.cached(f"cockpit:zb:{bench_d}", ttl=max(45, ttl_sec), fn=lambda: source.broken_pool(bench_d)))
-        f_prev_zt = pool.submit(lambda: cache.cached(f"cockpit:prev_zt:{bench_d}", ttl=max(90, ttl_sec), fn=lambda: source.prev_limit_up_pool(bench_d)))
+        f_zt = pool.submit(facts["zt"].read, max(45, ttl_sec), force)
+        f_dt = pool.submit(facts["dt"].read, max(45, ttl_sec), force)
+        f_zb = pool.submit(facts["zb"].read, max(45, ttl_sec), force)
+        f_prev_zt = pool.submit(facts["pzt"].read, max(90, ttl_sec), force)
         f_etf_radar = pool.submit(build_broad_etf_pulse_radar, max(45, ttl_sec))
 
         curves_map: dict[str, dict[str, Any]] = {}

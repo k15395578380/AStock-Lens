@@ -57,16 +57,38 @@ def extract_verifiable_propositions(
     ref_turnover_yi: float | None = None,
     top_sector: str = "",
     falsify_line: str = "",
+    hard_defenses: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """从当日定调、观察路标与基准量能中确定性提炼 2~4 条次日可自动打分的核对命题。"""
+    """从硬防线数字锚点、当日定调与观察路标中确定性提炼 2~4 条次日可自动打分的核对命题。"""
     verdict = str(stage_verdict or "").strip()
     sigs = [str(x).strip() for x in (watch_signals or []) if str(x or "").strip()]
     joined = "\n".join([verdict, *sigs, str(falsify_line or "")])
     props: list[dict[str, Any]] = []
+    anchors = (hard_defenses or {}).get("numeric_anchors") if isinstance(hard_defenses, dict) else None
 
-    # 1. 量能命题：优先抓明确亿级阈值，其次抓“放大一成/放量/稳在”
+    # 0. 指数硬防线命题（优先使用白盒计算的精确点位，100% 确定性验真）
+    if isinstance(anchors, dict) and anchors.get("sh_defense_line"):
+        sh_line = float(anchors["sh_defense_line"])
+        props.append({
+            "id": "sh_defense",
+            "label": f"指数硬防线：上证综指收盘守住 {sh_line:.2f} 点上方",
+            "metric": "sh_close",
+            "operator": ">=",
+            "target": sh_line,
+        })
+
+    # 1. 量能命题：优先硬防线量能锚点，其次抓文本亿级阈值，再退回相对基准量能
     m_yi = re.search(r"(?:稳在|站上|放大至|超过|高于)[^\d]{0,6}(\d{4,5}(?:\.\d+)?)\s*亿", joined)
-    if m_yi:
+    if isinstance(anchors, dict) and anchors.get("vol_defense_yi"):
+        v_def = float(anchors["vol_defense_yi"])
+        props.append({
+            "id": "turnover",
+            "label": f"量能硬防线：两市成交额守住 {v_def:,.0f} 亿上方",
+            "metric": "turnover_yi",
+            "operator": ">=",
+            "target": v_def,
+        })
+    elif m_yi:
         thr = float(m_yi.group(1))
         props.append({
             "id": "turnover",
@@ -172,6 +194,9 @@ def grade_propositions(
     down_cnt = int(breadth.get("down") or 0)
     top_inds = [str(x.get("name") or "") for x in (review_data.get("industry_top") or [])[:6]]
     bot_inds = [str(x.get("name") or "") for x in (review_data.get("industry_bottom") or [])[:5]]
+    idx_map = {str(x.get("symbol") or ""): x for x in (review_data.get("indices") or []) if isinstance(x, dict)}
+    sh_close = idx_map.get("sh000001", {}).get("close")
+    cy_close = idx_map.get("sz399006", {}).get("close")
 
     graded: list[dict[str, Any]] = []
     hit_n = 0
@@ -183,7 +208,13 @@ def grade_propositions(
         status = "neutral"
         actual_val = "--"
 
-        if metric == "turnover_yi" and tot_yi is not None and target is not None:
+        if metric == "sh_close" and sh_close is not None and target is not None:
+            actual_val = f"上证收 {float(sh_close):.2f} 点"
+            status = "hit" if float(sh_close) >= float(target) else "miss"
+        elif metric == "cy_close" and cy_close is not None and target is not None:
+            actual_val = f"创业板收 {float(cy_close):.2f} 点"
+            status = "hit" if float(cy_close) >= float(target) else "miss"
+        elif metric == "turnover_yi" and tot_yi is not None and target is not None:
             actual_val = f"成交 {float(tot_yi):,.0f} 亿" + (f" ({float(diff_pct):+.1f}%)" if diff_pct is not None else "")
             status = "hit" if float(tot_yi) >= float(target) else "miss"
         elif metric == "turnover_diff_pct" and diff_pct is not None and target is not None:
@@ -328,6 +359,7 @@ def record_review_scenarios(
     top_sector: str = "",
     counter_thesis: str = "",
     falsify_line: str = "",
+    hard_defenses: dict[str, Any] | None = None,
 ) -> None:
     verdict = (stage_verdict or interpretation or "").strip()
     variables = (key_variables or "").strip()
@@ -347,12 +379,14 @@ def record_review_scenarios(
         return
 
     ref_yi = total_turnover_yi if total_turnover_yi is not None else existing.get("ref_turnover_yi")
+    eff_defenses = hard_defenses if isinstance(hard_defenses, dict) else existing.get("hard_defenses")
     propositions = extract_verifiable_propositions(
         stage_verdict=verdict,
         watch_signals=sigs[:3],
         ref_turnover_yi=ref_yi,
         top_sector=top_sector,
         falsify_line=falsify_line,
+        hard_defenses=eff_defenses,
     )
 
     day_node["review"] = {
@@ -364,6 +398,7 @@ def record_review_scenarios(
         "counter_thesis": str(counter_thesis or existing.get("counter_thesis") or "").strip()[:220],
         "falsify_line": str(falsify_line or existing.get("falsify_line") or "").strip()[:220],
         "propositions": propositions,
+        "hard_defenses": eff_defenses,
         "interpretation": verdict[:260],
         "optimistic": sigs[0] if len(sigs) > 0 else "",
         "base": sigs[1] if len(sigs) > 1 else "",

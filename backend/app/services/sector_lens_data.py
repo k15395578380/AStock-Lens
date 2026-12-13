@@ -19,6 +19,7 @@ from .http_pool import get_http_client
 import pandas as pd
 
 from ..datasource.akshare_source import market_prefix, parse_cn_num, source, tracked_call
+from . import market_facts
 from ..db import get_setting, set_setting
 from ..market_store import market_store
 from . import cache
@@ -412,7 +413,7 @@ def list_ths_industries_catalog() -> dict[str, Any]:
 
     board_map: dict[str, dict[str, Any]] = {}
     try:
-        bdf = cache.cached("cockpit:ind_boards", ttl=90, fn=source.industry_boards)
+        bdf = market_facts.Fact("industry_boards").read(90)
         if bdf is not None and not bdf.empty:
             for _, r in bdf.iterrows():
                 nm = str(r.get("name") or "").strip()

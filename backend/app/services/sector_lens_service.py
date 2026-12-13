@@ -12,6 +12,7 @@ import akshare as ak
 import pandas as pd
 
 from ..datasource.akshare_source import source, tracked_call
+from . import market_facts
 from . import cache, llm
 from .hot_aggregator_service import get_hot_aggregation
 from .compliance_guard import build_sector_card_hero
@@ -198,7 +199,7 @@ def compare_sector_baskets(
     hs300_live_px: float | None = None
     hs300_live_pct: float | None = None
     try:
-        idx_df = cache.cached("cockpit:idx_spot", ttl=45, fn=source.index_spot)
+        idx_df = market_facts.Fact("index_spot").read(45)
         if idx_df is not None and not idx_df.empty:
             for _, r in idx_df.iterrows():
                 sym = str(r.get("symbol") or "")
@@ -484,7 +485,7 @@ def get_single_industry_lens(
     # 1. 同花顺板块资金流 + 全市场总成交额（算拥挤度）+ 全部成分股实时行情
     board_rows: dict[str, dict[str, Any]] = {}
     try:
-        bdf = cache.cached("cockpit:ind_boards", ttl=90, fn=source.industry_boards)
+        bdf = market_facts.Fact("industry_boards").read(90)
         if bdf is not None and not bdf.empty:
             for _, r in bdf.iterrows():
                 bn = str(r.get("name") or "").strip()
@@ -497,7 +498,7 @@ def get_single_industry_lens(
     hs300_live_px: float | None = None
     hs300_live_pct: float | None = None
     try:
-        idx_df = cache.cached("cockpit:idx_spot", ttl=45, fn=source.index_spot)
+        idx_df = market_facts.Fact("index_spot").read(45)
         if idx_df is not None and not idx_df.empty:
             for _, r in idx_df.iterrows():
                 sym = str(r.get("symbol") or "")

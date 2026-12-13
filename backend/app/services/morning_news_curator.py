@@ -430,40 +430,34 @@ def _ai_curate_single_pass(candidates: list[dict[str, Any]], limit: int) -> list
     pack = [
         {
             "id": c["id"],
-            "pub_time": c["pub_time"],
-            "source": c["source"],
-            "category": c["focus_category"],
-            "title": c["headline"],
-            "body": c["raw_body"] or c["detail"],
+            "t": str(c["pub_time"])[5:16],
+            "cat": c["focus_category"],
+            "title": str(c["headline"])[:64],
+            "b": str(c["raw_body"] or c["detail"])[:110],
         }
-        for c in candidates[:32]
+        for c in candidates[:24]
     ]
+    target_k = min(limit, 12, len(pack))
 
     sys_prompt = (
-        "你是资深买方宏观与产业盘前主编，负责筛选「真正影响今日 A 股开盘与板块定价的核心资讯」。\n"
-        "【硬性筛选标准（宁缺毋滥，严禁凑数）】\n"
-        "1. **四维均衡保留**：① 产业催化与前瞻（重要科技/行业大会、新品发布、供需涨价/限产信号、头部科技巨头动态）；② 宏观与政策（国内重要部委政策、重要会议前瞻、增长/通胀数据预期差）；③ 海外与大类资产（美联储/美债/汇率/大宗异动、海外法案与交易机制变化）；\n"
-        "2. **坚决剔除噪音**：剔除单个小公司琐事、无实质增量的常规播报、机构口水研报；\n"
-        "3. **同事件去重**：若多条候选讲同一件事，只保留信息最全的一条；\n"
-        f"4. 从候选中选出最优质的 {min(limit, len(pack))} 条（不足则少选），严格输出 JSON 数组：\n"
-        "   - `id`: 原整数 id\n"
-        "   - `focus_category`: `产业催化与前瞻` / `宏观与政策` / `海外与大类资产`\n"
-        "   - `title`: 清晰客观的中文标题（14~38字，保留核心主体与关键数据）\n"
-        "   - `detail`: 1~2 句客观事实摘要（严禁编造原 body 以外的数字）\n"
-        "   - `watchpoint`: 1 句客观克制的「盘前观察点」（18~45字，点明今日盘面该看什么兑现信号或防什么误区，如『看订单/招标是否兑现，勿提前押注』；若涉及单边普跌、暂无行情的板块或大宗商品，严禁写『观察是否企稳/等待止跌』等僵硬废话，可直接留空或写『暂无右侧催化，先旁观』；严禁推荐个股或喊单）\n"
-        "   - `sector`: 对 A 股的真实映射方向（如：AI算力与液冷 / 半导体自主可控 / 顺周期与内需；勿把无关新闻硬贴『高股息红利』）\n"
-        "   - `sentiment`: `利好` / `中性` / `利空`"
+        "你是资深买方宏观与产业盘前主编。从候选中挑出真正影响今日 A 股开盘定价的核心资讯"
+        f"（最多 {target_k} 条，宁缺毋滥，同事件只留 1 条，剔除小公司琐事/口水研报）。\n"
+        "【增量输出规则（极速省 Token）】：不要重复输出原文 title 和 detail，仅输出紧凑 JSON 数组，每条仅含 5 个字段：\n"
+        '[{"id":原整数id,"cat":"产业催化与前瞻|宏观与政策|海外与大类资产","sector":"真实A股映射板块(16字内)",'
+        '"sentiment":"利好|中性|利空","wp":"18~42字盘前观察点(看什么兑现/防什么误区；无右侧催化留空；禁荐股喊单)"}]'
     )
 
     try:
         parsed, _ = llm.chat_json(
             messages=[
                 {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": f"候选清单：\n```json\n{json.dumps(pack, ensure_ascii=False, separators=(',', ':'))}\n```"},
+                {"role": "user", "content": json.dumps(pack, ensure_ascii=False, separators=(",", ":"))},
             ],
             scene="morning_news_editor",
             temperature=0.1,
+            max_tokens=1400,
             expected_type=list,
+            read_timeout=40.0,
         )
     except Exception as e:
         log.warning("盘前资讯 AI 精选降级至白盒规则排序: %s", e)
@@ -475,17 +469,22 @@ def _ai_curate_single_pass(candidates: list[dict[str, Any]], limit: int) -> list
     for p in parsed:
         if not isinstance(p, dict) or p.get("id") is None:
             continue
-        cid = int(p["id"])
+        try:
+            cid = int(p["id"])
+        except (TypeError, ValueError):
+            continue
         orig = by_id.get(cid)
         if not orig or cid in seen_ids:
             continue
         seen_ids.add(cid)
+        cat_val = str(p.get("cat") or p.get("focus_category") or orig["focus_category"]).strip()
+        wp_val = str(p.get("wp") or p.get("watchpoint") or "").strip()
         out.append({
             **orig,
-            "focus_category": str(p.get("focus_category") or orig["focus_category"]).strip(),
+            "focus_category": cat_val,
             "headline": str(p.get("title") or orig["headline"]).strip(),
             "detail": str(p.get("detail") or orig["detail"]).strip(),
-            "watchpoint": str(p.get("watchpoint") or "").strip(),
+            "watchpoint": wp_val,
             "sector": str(p.get("sector") or orig["sector"]).strip(),
             "sentiment": p.get("sentiment") or orig["sentiment"],
             "pub_time": orig["pub_time"],
@@ -503,23 +502,24 @@ def _run_morning_curation_sync(limit: int, cache_key: str, win_tag: str, force: 
     except Exception as e:
         log.debug("盘前电报补拉跳过: %s", e)
 
-    candidates = _collect_candidates(max_pool=50)
-    curated = _ai_curate_single_pass(candidates, limit=limit)
+    candidates = _collect_candidates(max_pool=40)
+    curated = None
+    if llm.available(scene="morning_news_editor") and llm.check_scene_daily_quota("morning_news_editor", is_manual=force, consume=True):
+        curated = _ai_curate_single_pass(candidates, limit=limit)
     if curated:
         picked_ids = {c["id"] for c in curated}
         rest = [c for c in candidates if c["id"] not in picked_ids]
         final_items = (curated + rest)[:limit]
     else:
         final_items = candidates[:limit]
-        if final_items and llm.available():
-            _batch_calibrate_sentiments(final_items)
 
     for idx, p in enumerate(final_items):
         p["default_selected"] = idx < 5
         p["tags"] = [p.get("focus_category") or "宏观资讯"]
 
     if final_items:
-        cache.set(cache_key, final_items, ttl=1800)
+        # 6 小时稳定缓存（按窗口 + 头部指纹失效，不再每 30 分钟强行过期重跑）
+        cache.set(cache_key, final_items, ttl=21600)
         set_setting(f"morning_curated_last:{win_tag}", final_items)
     return final_items
 
@@ -529,20 +529,39 @@ def get_curated_morning_news_with_status(
     force: bool = False,
     allow_sync_ai: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """对外统一入口：优先命中缓存；非强制模式下后台异步跑单次 AI 上下文精选，首屏秒开。"""
+    """对外统一入口：按隔夜窗口 + 持久化冻结复用（休市日/无新重磅时 0 LLM 调用）；非强制模式后台异步。"""
     now = datetime.now()
-    bucket_30m = f"{now.strftime('%Y%m%d_%H')}{'00' if now.minute < 30 else '30'}"
     primary_win, _ = _compute_overnight_windows(now)
     win_tag = primary_win[0][:13].replace(" ", "_")
-    cache_key = f"morning:curated_news:v8:{win_tag}:{bucket_30m}:{limit}"
+    # 移除 30 分钟强制过期桶：改用隔夜窗口主指纹，配合 6h TTL 与 SQLite 持久化
+    cache_key = f"morning:curated_news:v9:{win_tag}:{limit}"
 
     if not force:
         cached_items = cache.get(cache_key)
         if isinstance(cached_items, list) and cached_items:
             return cached_items, False
+        # 若该隔夜窗口已在 SQLite 有持久化精选结果（例如周末/已开盘后），直接 0ms 复用并回填缓存
+        last_valid = get_setting(f"morning_curated_last:{win_tag}")
+        if isinstance(last_valid, list) and last_valid:
+            # 仅在交易日盘前（07:00-09:25）允许后台刷新一次，其余时段（盘中/收盘/周末）直接冻结 0 调用
+            hm = now.hour * 100 + now.minute
+            is_premarket_refresh = (now.weekday() < 5) and (700 <= hm <= 925)
+            if not is_premarket_refresh:
+                cache.set(cache_key, last_valid[:limit], ttl=21600)
+                return last_valid[:limit], False
 
-    if allow_sync_ai or force or not llm.available():
+    if allow_sync_ai or force or not llm.available(scene="morning_news_editor"):
         return _run_morning_curation_sync(limit=limit, cache_key=cache_key, win_tag=win_tag, force=force), False
+
+    if not llm.check_scene_daily_quota("morning_news_editor", is_manual=False, consume=False):
+        last_valid = get_setting(f"morning_curated_last:{win_tag}")
+        if isinstance(last_valid, list) and last_valid:
+            return last_valid[:limit], False
+        candidates = _collect_candidates(max_pool=limit)
+        for idx, p in enumerate(candidates):
+            p["default_selected"] = idx < 5
+            p["tags"] = [p.get("focus_category") or "宏观资讯"]
+        return candidates, False
 
     with _morning_inflight_lock:
         should_spawn = cache_key not in _morning_inflight

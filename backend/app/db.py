@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (JSON, Column, DateTime, Float, Integer, String, Text,
-                        UniqueConstraint, create_engine, event, select)
+                        UniqueConstraint, create_engine, event, inspect, select)
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from .config import DATABASE_URL
@@ -90,6 +90,10 @@ class AIUsage(Base):
     scene = Column(String(40))
     provider = Column(String(40))
     model = Column(String(80))
+    input_digest = Column(String(32))
+    elapsed_ms = Column(Integer)
+    first_delta_ms = Column(Integer)
+    attempts = Column(Integer)
     prompt_tokens = Column(Integer, default=0)
     completion_tokens = Column(Integer, default=0)
     cost_cny = Column(Float, default=0)
@@ -317,6 +321,15 @@ class SimNavHistory(Base):
 
 def init_db() -> None:
     Base.metadata.create_all(engine)
+    # 旧审计记录保留 NULL，避免把未测量的延迟计为零。
+    with engine.begin() as conn:
+        if conn.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        existing = {col["name"] for col in inspect(conn).get_columns("ai_usage")}
+        for name in ("input_digest", "elapsed_ms", "first_delta_ms", "attempts"):
+            if name not in existing:
+                sql_type = AIUsage.__table__.c[name].type.compile(dialect=conn.dialect)
+                conn.exec_driver_sql(f"ALTER TABLE ai_usage ADD COLUMN {name} {sql_type}")
     with SessionLocal() as s:
         if not s.execute(select(WatchGroup)).first():
             defaults = {

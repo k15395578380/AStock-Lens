@@ -26,6 +26,7 @@ import pandas as pd
 from sqlalchemy import desc, select
 
 from ..datasource.akshare_source import parse_cn_num, source
+from . import market_facts
 from ..db import NewsItem, SessionLocal, get_setting, set_setting
 from . import cache, llm, notifier
 from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK, HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop
@@ -402,12 +403,8 @@ def _yesterday_industry_rank(rev: dict[str, Any] | None = None) -> dict[str, lis
             if top_rows and any(abs(r.get("pct") or 0) > 0.01 for r in top_rows):
                 return {"top": top_rows, "bottom": bot_rows}
 
-    cached_ind = cache.get("industry:ths_summary_valid")
-    if isinstance(cached_ind, dict) and cached_ind.get("top"):
-        return cached_ind
-
     try:
-        df = source.industry_boards()
+        df = market_facts.Fact("industry_boards").read(600, stale_on_error=False)
         if df is None or df.empty or "pct" not in df.columns:
             return {"top": [], "bottom": []}
         d = df[["name", "pct"]].dropna().sort_values("pct", ascending=False)
@@ -415,7 +412,6 @@ def _yesterday_industry_rank(rev: dict[str, Any] | None = None) -> dict[str, lis
         if not any(abs(r.get("pct") or 0) > 0.01 for r in rows):
             return {"top": [], "bottom": []}
         res = {"top": rows[:5], "bottom": list(reversed(rows[-5:]))}
-        cache.set("industry:ths_summary_valid", res, ttl=600)
         return res
     except Exception:
         return {"top": [], "bottom": []}

@@ -920,16 +920,21 @@ def get_periodic_report_workspace(
     except Exception:
         pass
 
-    # 精确对齐展望期的财经日历（v2 缓存键，确保新加权与去重逻辑生效）
+    # 精确对齐展望期的四维合一作战日历（宏观 + A股制度窗口 + 打新抽血）
     cal_days = int(meta["calendar_days"])
-    raw_cal = cache.cached(
-        f"periodic:cal:v2:{g_key}:{datetime.now().strftime('%Y-%m-%d')}",
-        ttl=3600,
-        fn=lambda: _fetch_upcoming_macro_calendar(days_ahead=cal_days),
-    ) or []
     fc_s, fc_e = bounds["forecast_start"], bounds["forecast_end"]
-    in_fc_cal = [e for e in raw_cal if fc_s <= str(e.get("date") or "")[:10] <= fc_e]
-    upcoming_cal = in_fc_cal if in_fc_cal else raw_cal[:12]
+    try:
+        from .unified_calendar_service import get_unified_combat_calendar
+        combat_cal = get_unified_combat_calendar(days_ahead=cal_days, start_date=fc_s, end_date=fc_e, force=force)
+        upcoming_cal = combat_cal.get("events") or []
+    except Exception:
+        raw_cal = cache.cached(
+            f"periodic:cal:v2:{g_key}:{datetime.now().strftime('%Y-%m-%d')}",
+            ttl=3600,
+            fn=lambda: _fetch_upcoming_macro_calendar(days_ahead=cal_days),
+        ) or []
+        in_fc_cal = [e for e in raw_cal if fc_s <= str(e.get("date") or "")[:10] <= fc_e]
+        upcoming_cal = in_fc_cal if in_fc_cal else raw_cal[:12]
 
     # 周期专属增强数据
     weekly_rhythm = get_weekly_daily_rhythm(start_d, end_d) if g_key == "weekly" else []
@@ -1216,17 +1221,17 @@ def generate_periodic_ai_report(
         user_sections.append("【周期内重磅宏观与产业快讯】：\n" + "\n".join(key_news))
     user_sections.append("请严格按要求输出 JSON（牢记绝对禁止「若…则…」与 AI 套话）：")
 
-    res = llm.chat_json(
+    parsed_raw, model_tag = llm.chat_json(
         messages=[
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": "\n\n".join(user_sections)},
         ],
         scene=f"periodic_{g_key}_report",
         temperature=0.3,
-        max_tokens=4000,
+        max_tokens=2600,
     )
-    parsed = res.get("json") if isinstance(res, dict) and "json" in res else (res if isinstance(res, dict) else {})
-    model_tag = str(res.get("model") or "") if isinstance(res, dict) else ""
+    parsed = parsed_raw if isinstance(parsed_raw, dict) else {}
+    model_tag = str(model_tag or "")
 
     rev_raw = parsed.get("review") if isinstance(parsed.get("review"), dict) else {}
     mac_raw = parsed.get("macro_transmission") if isinstance(parsed.get("macro_transmission"), dict) else {}

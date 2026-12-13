@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import nullcontext
 import logging
 import re
 from datetime import datetime, timedelta
@@ -296,7 +297,175 @@ def _parse_three_statements(
                 "rd_ratio_pct": round(rd_yi / rev_yi * 100.0, 2),
             }
 
+    # 5) 五项三表财务排雷评分卡（0 额外网络请求，直接复用已拉取的同花顺三表）
+    if not is_financial:
+        rf_items: list[dict[str, Any]] = []
+        rf_alerts: list[str] = []
+        score = 100
+
+        # 5.1 商誉 / 净资产
+        if not bs.empty:
+            b0 = bs.iloc[0]
+            gw = _pick_row_val_yi(b0, ["商誉"])
+            eq = _pick_row_val_yi(b0, ["所有者权益合计", "股东权益合计", "归属于母公司所有者权益合计", "归属于母公司股东权益合计"])
+            if gw is not None and eq is not None and eq > 0.1:
+                gw_pct = round(gw / eq * 100.0, 1)
+                if gw_pct >= 35.0:
+                    lvl, pen = "danger", 25
+                    rf_alerts.append(f"商誉占净资产 {gw_pct}%（高危减值风险）")
+                elif gw_pct >= 20.0:
+                    lvl, pen = "warning", 12
+                    rf_alerts.append(f"商誉占净资产 {gw_pct}%（偏高）")
+                else:
+                    lvl, pen = "ok", 0
+                score -= pen
+                rf_items.append({"key": "goodwill_ratio", "label": "商誉/净资产", "value": f"{gw_pct}%", "level": lvl})
+
+            # 5.2 有息负债 / 货币资金
+            cash_v = _pick_row_val_yi(b0, ["货币资金"])
+            st_d = _pick_row_val_yi(b0, ["短期借款"])
+            lt_d = _pick_row_val_yi(b0, ["长期借款"])
+            non_cur_1y = _pick_row_val_yi(b0, ["一年内到期的非流动负债"])
+            if cash_v is not None and cash_v > 0.05 and None not in (st_d, lt_d, non_cur_1y):
+                tot_debt = st_d + lt_d + non_cur_1y
+                d_to_c = round(tot_debt / cash_v, 2)
+                if d_to_c >= 2.0:
+                    lvl, pen = "danger", 22
+                    rf_alerts.append(f"有息负债/现金达 {d_to_c}x（偿债压力偏大）")
+                elif d_to_c >= 1.3:
+                    lvl, pen = "warning", 10
+                    rf_alerts.append(f"有息负债/现金 {d_to_c}x（需关注流动性）")
+                else:
+                    lvl, pen = "ok", 0
+                score -= pen
+                rf_items.append({"key": "debt_to_cash", "label": "有息负债/现金", "value": f"{d_to_c}x", "level": lvl})
+
+            # 5.3 存货 / 营收 & 应收账款增速剪刀差
+            inv0 = _pick_row_val_yi(b0, ["存货"])
+            ar0 = _pick_row_val_yi(b0, ["应收账款", "应收票据及应收账款"])
+            if not inc.empty and b0.get("_dt") and b0["_dt"] == inc.iloc[0].get("_dt"):
+                i0 = inc.iloc[0]
+                rev0 = _pick_row_val_yi(i0, ["营业总收入", "营业收入"])
+                if inv0 is not None and rev0 is not None and rev0 > 0.1:
+                    inv_pct = round(inv0 / rev0 * 100.0, 1)
+                    if inv_pct >= 50.0:
+                        lvl, pen = "warning", 10
+                        rf_alerts.append(f"存货占营收 {inv_pct}%（关注去库周期）")
+                    else:
+                        lvl, pen = "ok", 0
+                    score -= pen
+                    rf_items.append({"key": "inventory_ratio", "label": "存货/营收", "value": f"{inv_pct}%", "level": lvl})
+
+                prior = f"{int(b0['_dt'][:4]) - 1}{b0['_dt'][4:]}"
+                prev_bs = bs[bs["_dt"] == prior]
+                prev_inc = inc[inc["_dt"] == prior]
+                if ar0 is not None and rev0 is not None and rev0 > 0.1 and not prev_bs.empty and not prev_inc.empty:
+                    ar_prev = _pick_row_val_yi(prev_bs.iloc[0], ["应收账款", "应收票据及应收账款"])
+                    rev_prev = _pick_row_val_yi(prev_inc.iloc[0], ["营业总收入", "营业收入"])
+                    if ar_prev and ar_prev > 0.05 and rev_prev and rev_prev > 0.1:
+                        ar_yoy = (ar0 - ar_prev) / abs(ar_prev) * 100.0
+                        rev_yoy = (rev0 - rev_prev) / abs(rev_prev) * 100.0
+                        scissors = round(ar_yoy - rev_yoy, 1)
+                        if scissors >= 25.0:
+                            lvl, pen = "danger", 18
+                            rf_alerts.append(f"应收增速超营收 {scissors:+.1f}pct（警惕赊销注水）")
+                        elif scissors >= 12.0:
+                            lvl, pen = "warning", 8
+                            rf_alerts.append(f"应收增速快于营收 {scissors:+.1f}pct")
+                        else:
+                            lvl, pen = "ok", 0
+                        score -= pen
+                        rf_items.append({"key": "ar_rev_scissors", "label": "应收-营收增速差", "value": f"{scissors:+.1f}pct", "level": lvl})
+
+        # 5.4 经营现金流 / 归母净利润（净现比）
+        if (not cf.empty and not inc.empty and cf.iloc[0].get("_dt")
+                and cf.iloc[0]["_dt"] == inc.iloc[0].get("_dt")):
+            ocf0 = _pick_row_val_yi(cf.iloc[0], ["经营活动产生的现金流量净额", "经营现金流量净额"])
+            ni0 = _pick_row_val_yi(inc.iloc[0], ["归属于母公司所有者的净利润", "归属于母公司股东的净利润", "净利润"])
+            if ocf0 is not None and ni0 is not None and ni0 > 0.05:
+                c2n = round(ocf0 / ni0, 2)
+                if c2n < 0.4:
+                    lvl, pen = "danger", 20
+                    rf_alerts.append(f"净现比仅 {c2n}（利润含金量偏弱）")
+                elif c2n < 0.7:
+                    lvl, pen = "warning", 10
+                    rf_alerts.append(f"净现比 {c2n}（回款偏慢）")
+                else:
+                    lvl, pen = "ok", 0
+                score -= pen
+                rf_items.append({"key": "ocf_to_ni", "label": "净现比(OCF/净利)", "value": f"{c2n}x", "level": lvl})
+
+        if not rf_items:
+            return out
+        score = max(0, min(100, score))
+        risk_level = "高风险" if score < 65 else ("中风险" if score < 85 else "低风险")
+        out["red_flags"] = {
+            "health_score": score,
+            "evaluated_count": len(rf_items),
+            "risk_level": risk_level,
+            "alerts": rf_alerts[:4],
+            "items": rf_items,
+            "summary": f"三表排雷健康分 {score}/100（{risk_level}，已核算{len(rf_items)}/5项）" + (f"：{'；'.join(rf_alerts[:2])}" if rf_alerts else "，未见显著财务异动"),
+        }
+
     return out
+
+
+def _parse_consensus_forecast(df: Any) -> dict[str, Any]:
+    """解析同花顺卖方一致预期 EPS / 净利润预测（激活沉睡接口 stock_profit_forecast_ths）。"""
+    empty = {"available": False, "years": [], "eps_cagr_2y_pct": None, "summary": "暂无卖方一致预期覆盖"}
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return empty
+    c_yr = _find_col(df, ["年度", "年份", "预测年度"])
+    c_cnt = _find_col(df, ["预测机构数", "机构数"])
+    c_eps = _find_col(df, ["均值", "预测每股收益", "EPS均值", "平均"])
+    c_min = _find_col(df, ["最小值", "最低"])
+    c_max = _find_col(df, ["最大值", "最高"])
+    if not c_yr or not c_eps:
+        return empty
+
+    years: list[dict[str, Any]] = []
+    for _, r in df.iterrows():
+        yr_s = str(r.get(c_yr) or "").strip()
+        m_yr = re.search(r"(20\d{2})", yr_s)
+        if not m_yr:
+            continue
+        eps_v = parse_cn_num(r.get(c_eps))
+        if eps_v is None:
+            continue
+        years.append({
+            "year": int(m_yr.group(1)),
+            "eps_mean": round(float(eps_v), 3),
+            "eps_min": round(float(parse_cn_num(r.get(c_min))), 3) if (c_min and parse_cn_num(r.get(c_min)) is not None) else None,
+            "eps_max": round(float(parse_cn_num(r.get(c_max))), 3) if (c_max and parse_cn_num(r.get(c_max)) is not None) else None,
+            "inst_count": int(parse_cn_num(r.get(c_cnt)) or 0) if c_cnt else 0,
+        })
+    if not years:
+        return empty
+    years.sort(key=lambda x: x["year"])
+    # 计算 2 年预期 EPS CAGR
+    cagr_2y = None
+    cur_yr = datetime.now().year
+    fwd = [x for x in years if x["year"] >= cur_yr]
+    if len(fwd) >= 2 and fwd[0]["eps_mean"] > 0 and fwd[-1]["eps_mean"] > 0:
+        span = max(1, fwd[-1]["year"] - fwd[0]["year"])
+        cagr_2y = round(((fwd[-1]["eps_mean"] / fwd[0]["eps_mean"]) ** (1.0 / span) - 1.0) * 100.0, 1)
+    elif len(years) >= 2 and years[0]["eps_mean"] > 0 and years[-1]["eps_mean"] > 0:
+        span = max(1, years[-1]["year"] - years[0]["year"])
+        cagr_2y = round(((years[-1]["eps_mean"] / years[0]["eps_mean"]) ** (1.0 / span) - 1.0) * 100.0, 1)
+
+    latest_fwd = fwd[0] if fwd else years[-1]
+    cagr_txt = f"，未来复合增速约 {cagr_2y:+.1f}%" if cagr_2y is not None else ""
+    inst_txt = f"（{latest_fwd['inst_count']}家机构覆盖）" if latest_fwd.get("inst_count") else ""
+    return {
+        "available": True,
+        "years": years[-4:],
+        "next_year": latest_fwd["year"],
+        "next_eps_mean": latest_fwd["eps_mean"],
+        "inst_count": latest_fwd.get("inst_count") or 0,
+        "eps_cagr_2y_pct": cagr_2y,
+        "summary": f"{latest_fwd['year']}E 一致预期 EPS {latest_fwd['eps_mean']:.2f} 元{inst_txt}{cagr_txt}",
+    }
 
 
 def _parse_holders_and_unlocks(
@@ -410,8 +579,11 @@ def _parse_holders_and_unlocks(
     return holders_out, unlocks_out
 
 
-def _fetch_raw_deep_bundle(code: str, is_financial: bool) -> dict[str, Any]:
-    """并发拉取 7 个沉睡免费接口并结构化清洗（写入 DuckDB fundamental_ledger 持久化）。"""
+def _fetch_raw_deep_bundle(
+    code: str, is_financial: bool, *, fresh_eps: pd.DataFrame | None = None,
+    source_pool: concurrent.futures.Executor | None = None,
+) -> dict[str, Any]:
+    """批量研究共享数据源执行器，单独调用时自行管理生命周期。"""
     c = str(code).zfill(6)
     tasks: dict[str, Any] = {
         "business_breakdown": lambda: source.business_breakdown(c),
@@ -419,14 +591,17 @@ def _fetch_raw_deep_bundle(code: str, is_financial: bool) -> dict[str, Any]:
         "top10_free_holders": lambda: source.top10_free_holders(c),
         "restricted_releases": lambda: source.restricted_releases(c),
     }
+    if fresh_eps is None:
+        tasks["consensus_eps"] = lambda: source.consensus_eps_forecast(c)
     if not is_financial:
         tasks["balance_sheet"] = lambda: source.balance_sheet_ths(c)
         tasks["income_statement"] = lambda: source.income_statement_ths(c)
         tasks["cashflow_statement"] = lambda: source.cashflow_statement_ths(c)
 
-    results: dict[str, Any] = {}
+    results: dict[str, Any] = {"consensus_eps": fresh_eps}
     errors: list[str] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+    executor = nullcontext(source_pool) if source_pool is not None else concurrent.futures.ThreadPoolExecutor(max_workers=6)
+    with executor as pool:
         fut_map = {pool.submit(fn): key for key, fn in tasks.items()}
         for fut, key in fut_map.items():
             try:
@@ -446,6 +621,7 @@ def _fetch_raw_deep_bundle(code: str, is_financial: bool) -> dict[str, Any]:
         results.get("cashflow_statement"),
         is_financial=is_financial,
     )
+    consensus_forecast = _parse_consensus_forecast(results.get("consensus_eps"))
     h_res = results.get("top10_free_holders")
     h_date, h_df = h_res if (isinstance(h_res, tuple) and len(h_res) == 2) else ("", pd.DataFrame())
     holders_out, unlocks_out = _parse_holders_and_unlocks(
@@ -465,10 +641,23 @@ def _fetch_raw_deep_bundle(code: str, is_financial: bool) -> dict[str, Any]:
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "business_canvas": business_canvas,
         "three_stmt_raw": three_stmt,
+        "consensus_forecast": consensus_forecast,
         "holders": holders_out,
         "unlocks": unlocks_out,
         "failed_sources": errors,
     }
+
+
+def recent_industry_rollup() -> dict[str, Any]:
+    """同一批研究固定一次行业排名，避免逐股访问同一个时间窗口。"""
+    now = datetime.now()
+    try:
+        return market_store.query_industry_period_rollup(
+            (now - timedelta(days=32)).date().isoformat(), now.date().isoformat(),
+        )
+    except Exception as exc:
+        log.debug("读取行业台账失败: %s", exc)
+        return {}
 
 
 def _build_industry_macro_context(
@@ -476,6 +665,7 @@ def _build_industry_macro_context(
     ths_l2: str,
     overseas_ratio_pct: float | None,
     paradigm_id: str = "",
+    industry_rollup: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Layer 2: 联动 P0 宏观二阶导传导矩阵 + DuckDB 90 行业近 20 日拥挤度与相对排名。"""
     bucket_name = "顺周期与内需消费"
@@ -516,9 +706,7 @@ def _build_industry_macro_context(
     ind_crowding_pct = None
     ind_20d_pct = None
     try:
-        end_dt = datetime.now().strftime("%Y-%m-%d")
-        start_dt = (datetime.now() - timedelta(days=32)).strftime("%Y-%m-%d")
-        rollup = market_store.query_industry_period_rollup(start_dt, end_dt)
+        rollup = recent_industry_rollup() if industry_rollup is None else industry_rollup
         items = rollup.get("items") or []
         total_n = len(items)
         if total_n > 0 and (ths_l2 or ths_l1):
@@ -665,38 +853,66 @@ def get_stock_deep_fundamentals(
     val_anchors: dict[str, Any] | None = None,
     trends: dict[str, Any] | None = None,
     force: bool = False,
+    *,
+    fresh_eps: pd.DataFrame | None = None,
+    source_pool: concurrent.futures.Executor | None = None,
+    financial_period: str | None = None,
+    industry_rollup: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """获取 A 股四层说服力深度基本面（F10/三表/筹码走 DuckDB 90天季报持久化，宏观映射与赔率结论实时计算）。"""
     c = str(code).zfill(6)
     canonical = f"A:{c}"
     is_fin = _is_financial_sector(ths_l1, ths_l2, name)
 
-    raw_bundle = None if force else market_store.get_fundamental_ledger(canonical, "deep_f10_v1", max_age_hours=2160.0)
+    raw_bundle = None if force else market_store.get_fundamental_ledger(canonical, "deep_f10_v2", max_age_hours=2160.0)
+    # 同花顺摘要的报告期与主营披露期可能不同，只比较同口径的版本。
+    period = str(financial_period or "")[:10]
+    if raw_bundle is not None and (
+        raw_bundle.get("is_financial", is_fin) != is_fin
+        or (period and raw_bundle.get("financial_period") != period)
+    ):
+        raw_bundle = None
     from_cache = raw_bundle is not None
     if raw_bundle is None:
-        raw_bundle = _fetch_raw_deep_bundle(c, is_financial=is_fin)
-        # 只要至少成功拿到 1 项有效数据就持久化入 DuckDB
+        raw_bundle = _fetch_raw_deep_bundle(c, is_financial=is_fin, fresh_eps=fresh_eps, source_pool=source_pool)
+        raw_bundle["financial_period"] = period
+        raw_bundle["is_financial"] = is_fin
+        # 有源异常时仍返回已获取的部分，但不把失败固化 90 天或覆盖旧台账。
         has_any = bool(
             (raw_bundle.get("business_canvas") or {}).get("products")
             or (raw_bundle.get("three_stmt_raw") or {}).get("fcf")
             or (raw_bundle.get("three_stmt_raw") or {}).get("net_cash")
+            or (raw_bundle.get("three_stmt_raw") or {}).get("red_flags")
+            or (raw_bundle.get("consensus_forecast") or {}).get("available")
             or (raw_bundle.get("holders") or {}).get("top10_total_pct") is not None
         )
-        if has_any:
+        if has_any and not raw_bundle.get("failed_sources"):
             try:
                 market_store.upsert_fundamental_ledger(
                     canonical=canonical,
-                    dataset="deep_f10_v1",
+                    dataset="deep_f10_v2",
                     report_period=str(raw_bundle.get("report_period") or ""),
                     payload=raw_bundle,
                 )
             except Exception as e:  # noqa: BLE001
-                log.debug("写入 DuckDB fundamental_ledger 跳过(%s): %s", canonical, e)
+                log.debug("写入 market.db fundamental_ledger 跳过(%s): %s", canonical, e)
 
     business_canvas = dict(raw_bundle.get("business_canvas") or {})
     three_stmt = dict(raw_bundle.get("three_stmt_raw") or {})
+    consensus_forecast = dict(raw_bundle.get("consensus_forecast") or {"available": False, "years": []})
     holders = dict(raw_bundle.get("holders") or {})
     unlocks = dict(raw_bundle.get("unlocks") or {})
+
+    # 结合最新价计算 Forward PE 与 PEG（若一致预期可用）
+    if consensus_forecast.get("available") and consensus_forecast.get("next_eps_mean"):
+        cur_price = (val_anchors or {}).get("price") or (val_anchors or {}).get("close")
+        eps_m = float(consensus_forecast["next_eps_mean"])
+        if cur_price and float(cur_price) > 0 and eps_m > 0:
+            fwd_pe = round(float(cur_price) / eps_m, 1)
+            consensus_forecast["forward_pe"] = fwd_pe
+            cagr_v = consensus_forecast.get("eps_cagr_2y_pct")
+            if cagr_v and float(cagr_v) > 1.0:
+                consensus_forecast["peg"] = round(fwd_pe / float(cagr_v), 2)
 
     # 实时用当前总市值计算 FCF 收益率 & 净现金市值占比
     if isinstance(three_stmt.get("fcf"), dict):
@@ -722,6 +938,7 @@ def get_stock_deep_fundamentals(
         ths_l2=ths_l2,
         overseas_ratio_pct=business_canvas.get("overseas_ratio_pct"),
         paradigm_id=paradigm_id,
+        industry_rollup=industry_rollup,
     )
 
     client_verdict = _build_client_plain_verdict(
@@ -741,6 +958,8 @@ def get_stock_deep_fundamentals(
         "fetched_at": raw_bundle.get("fetched_at") or "",
         "business_canvas": business_canvas,
         "industry_context": industry_ctx,
+        "consensus_forecast": consensus_forecast,
+        "financial_red_flags": three_stmt.get("red_flags") or {},
         "three_stmt_audit": {
             **three_stmt,
             "holders": holders,

@@ -16,9 +16,8 @@ from typing import Any
 
 import pandas as pd
 
-from ..datasource.akshare_source import source
+from . import market_facts
 from ..db import get_setting, set_setting
-from . import cache
 from .utils import safe_round
 
 log = logging.getLogger(__name__)
@@ -329,7 +328,7 @@ def sample_intraday_markers_silent() -> None:
         now = datetime.now()
         curve_date = now.strftime("%Y-%m-%d")
         snap_time = now.strftime("%H:%M")
-        ind_df = cache.cached("cockpit:ind_boards", ttl=60, fn=source.industry_boards)
+        ind_df = market_facts.Fact("industry_boards").read(60)
         collect_and_get_intraday_markers(
             curve_date=curve_date,
             latest_hhmm=snap_time,

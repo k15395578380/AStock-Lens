@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -35,6 +36,49 @@ CIRCUIT_COOLDOWN_SEC = 300.0
 CIRCUIT_LONG_COOLDOWN_SEC = 1800.0
 _CIRCUIT_LOCK = threading.Lock()
 _CIRCUIT_STATE: dict[str, dict[str, Any]] = {}
+
+# 场景级每日自动调用配额（防止异常轮询/休市日空转烧钱；人工点击 force/manual 不受此限制）
+SCENE_DAILY_AUTO_LIMITS: dict[str, int] = {
+    "intraday_catalyst_editor": 24,
+    "review_catalyst": 4,
+    "morning_news_editor": 4,
+    "morning_client_brief": 4,
+    "intraday_instant_brief": 16,
+    "policy_digest": 6,
+}
+_QUOTA_LOCK = threading.Lock()
+_SCENE_DAILY_COUNTER: dict[str, dict[str, Any]] = {}
+
+
+def check_scene_daily_quota(scene: str, is_manual: bool = False, consume: bool = True) -> bool:
+    """检查并可选消耗场景当日自动调用配额。人工手动触发（is_manual=True）直接放行。"""
+    if is_manual:
+        return True
+    limit = SCENE_DAILY_AUTO_LIMITS.get(scene)
+    if limit is None:
+        return True
+    today = datetime.now().strftime("%Y-%m-%d")
+    with _QUOTA_LOCK:
+        st = _SCENE_DAILY_COUNTER.get(scene)
+        if not st or st.get("day") != today:
+            st = {"day": today, "count": 0}
+            _SCENE_DAILY_COUNTER[scene] = st
+        if int(st["count"]) >= limit:
+            return False
+        if consume:
+            st["count"] = int(st["count"]) + 1
+        return True
+
+
+def get_scene_daily_quota_snapshot() -> dict[str, dict[str, Any]]:
+    today = datetime.now().strftime("%Y-%m-%d")
+    out: dict[str, dict[str, Any]] = {}
+    with _QUOTA_LOCK:
+        for sc, lim in SCENE_DAILY_AUTO_LIMITS.items():
+            st = _SCENE_DAILY_COUNTER.get(sc) or {}
+            used = int(st.get("count", 0)) if st.get("day") == today else 0
+            out[sc] = {"used": used, "limit": lim, "remaining": max(0, lim - used)}
+    return out
 
 
 def _circuit_remaining_sec(prov_key: str) -> float:
@@ -349,17 +393,17 @@ def _compute_retry_wait(headers: Any, body_text: str, attempt: int) -> float:
         ra = headers.get("retry-after") if headers is not None else None
         if ra is not None:
             sec = float(str(ra).strip())
-            return max(1.0, min(6.0, sec))
+            return max(0.5, min(3.0, sec))
     except Exception:
         pass
     m = re.search(r"retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s", body_text or "", flags=re.IGNORECASE)
     if m:
         try:
             sec = float(m.group(1))
-            return max(1.0, min(6.0, sec))
+            return max(0.5, min(3.0, sec))
         except Exception:
             pass
-    return min(5.0, 1.5 * (attempt + 1))
+    return min(2.0, 0.7 * (attempt + 1))
 
 
 def get_llm_config(masked: bool = False) -> dict[str, Any]:
@@ -535,6 +579,9 @@ def get_usage_summary(limit: int = 30) -> dict[str, Any]:
             "provider": r.provider,
             "model": r.model,
             "is_downgraded": is_downgraded_free_model(r.model),
+            "elapsed_ms": r.elapsed_ms,
+            "first_delta_ms": r.first_delta_ms,
+            "attempts": r.attempts,
             "prompt_tokens": r.prompt_tokens,
             "completion_tokens": r.completion_tokens,
             "cost_cny": round(r.cost_cny or 0.0, 4),
@@ -569,9 +616,26 @@ def available(scene: str | None = None) -> bool:
     return bool(resolve_fallback_providers(cfg, prov_key))
 
 
+def _start_usage(scene, provider, model, messages, temperature, max_tokens, output) -> AIUsage:
+    # 仅用于度量同一通道的重复输入，不作为复用结果的授权或缓存键。
+    payload = json.dumps(
+        [scene, provider, model, messages, temperature, max_tokens, output],
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    usage = AIUsage(scene=scene, provider=provider, model=model,
+                    input_digest=hashlib.blake2b(payload.encode(), digest_size=16).hexdigest())
+    usage._started_ns = time.monotonic_ns()
+    return usage
+
+
+def _elapsed_ms(usage: AIUsage) -> int:
+    return (time.monotonic_ns() - usage._started_ns) // 1_000_000
+
+
 def _record_usage(usage: AIUsage) -> None:
     try:
         with SessionLocal() as s:
+            usage.elapsed_ms = _elapsed_ms(usage)
             s.add(usage)
             s.commit()
     except Exception as e:
@@ -597,8 +661,14 @@ def _invoke_openai_via_stream(
     temperature: float,
     max_tokens: int | None,
     response_format: dict[str, str] | None = None,
+    abort_on_free: bool = False,
+    read_timeout: float = 90.0,
 ) -> tuple[str, int, int, str]:
-    """底层走 SSE stream=True 并拼装完整文本，规避中转站将非流式请求判为 batch 批量线。"""
+    """底层走 SSE stream=True 并拼装完整文本：
+    - 规避中转站将非流式请求判为 batch 批量线；
+    - 首包命中 :free / monk-batch / muse-ember 时 0 Token 秒断，彻底消除跑完数千 Token 再丢弃的浪费；
+    - 启用 connect=6s + read=read_timeout 快速熔断，防止单次慢节点阻塞链路。
+    """
     body: dict[str, Any] = {
         "model": model_id,
         "messages": messages,
@@ -611,12 +681,14 @@ def _invoke_openai_via_stream(
     if response_format is not None:
         body["response_format"] = response_format
 
+    req_timeout = httpx.Timeout(connect=6.0, read=read_timeout, write=15.0, pool=10.0)
+
     def _run(req_body: dict[str, Any]) -> tuple[str, int, int, str]:
         chunks: list[str] = []
         actual_model = model_id
         in_tok = 0
         out_tok = 0
-        with client.stream("POST", url, headers=headers, json=req_body, timeout=240.0) as r:
+        with client.stream("POST", url, headers=headers, json=req_body, timeout=req_timeout) as r:
             if r.status_code == 400 and "stream_options" in req_body:
                 req_body.pop("stream_options", None)
                 raise _StreamOptionsUnsupported()
@@ -642,6 +714,9 @@ def _invoke_openai_via_stream(
                 ev_model = str(ev.get("model") or "").strip()
                 if ev_model:
                     actual_model = ev_model
+                    if abort_on_free and is_downgraded_free_model(actual_model):
+                        # 首包即截断：立刻关闭流式连接，0 输出 Token 浪费
+                        raise _DowngradedFreeModelError(actual_model)
                 u = ev.get("usage")
                 if isinstance(u, dict):
                     if u.get("prompt_tokens"):
@@ -679,9 +754,12 @@ def _invoke_provider_once(
     temperature: float,
     max_tokens: int | None,
     response_format: dict[str, str] | None = None,
+    abort_on_free: bool = False,
+    read_timeout: float = 90.0,
 ) -> tuple[str, int, int, str]:
     """对单一通道发起一次请求，返回 (content, prompt_tokens, completion_tokens, actual_model)。"""
     base_url, model_id, is_native_anthropic = _resolve_model_id(provider_key, p)
+    req_timeout = httpx.Timeout(connect=6.0, read=read_timeout, write=15.0, pool=10.0)
     if is_native_anthropic:
         url = base_url + "/messages" if not base_url.endswith("/messages") else base_url
         sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
@@ -703,7 +781,7 @@ def _invoke_provider_once(
         }
         if sys_parts:
             body["system"] = "\n\n".join(sys_parts)
-        r = client.post(url, headers=headers, json=body, timeout=240.0)
+        r = client.post(url, headers=headers, json=body, timeout=req_timeout)
         if r.status_code != 200:
             err_msg = f"{p['label']} 返回错误 ({r.status_code}): {r.text[:280]}"
             if _is_retryable_http_error(r.status_code, r.text):
@@ -735,6 +813,8 @@ def _invoke_provider_once(
             temperature=temperature,
             max_tokens=max_tokens,
             response_format=response_format,
+            abort_on_free=abort_on_free,
+            read_timeout=read_timeout,
         )
 
     body = {
@@ -746,10 +826,10 @@ def _invoke_provider_once(
         body["max_tokens"] = max_tokens
     if response_format is not None:
         body["response_format"] = response_format
-    r = client.post(url, headers=headers, json=body, timeout=240.0)
+    r = client.post(url, headers=headers, json=body, timeout=req_timeout)
     if r.status_code == 400 and "response_format" in body:
         body.pop("response_format", None)
-        r = client.post(url, headers=headers, json=body, timeout=240.0)
+        r = client.post(url, headers=headers, json=body, timeout=req_timeout)
     if r.status_code != 200:
         err_msg = f"{p['label']} 返回错误 ({r.status_code}): {r.text[:280]}"
         if _is_retryable_http_error(r.status_code, r.text):
@@ -774,12 +854,13 @@ def chat(
     temperature: float = 0.3,
     max_tokens: int | None = None,
     response_format: dict[str, str] | None = None,
+    read_timeout: float = 90.0,
 ) -> tuple[str, str]:
     """调用大模型并返回 (回复文本, 模型展示名)。
     - 通道级代理分流 + 短保活抗僵尸连接；
     - 熔断冷却期内 0ms 瞬切备用通道；
-    - 遇连接重置/代理瞬断自动切换一次性新套接字重试；
-    - 识别 :free / monk-batch 降级自动兜底。
+    - 遇连接重置/代理瞬断自动切换一次性新套接字快速重试；
+    - 首包识别 :free / monk-batch / muse-ember 降级 0 Token 秒断并熔断 30 分钟。
     """
     cfg = get_llm_config(masked=False)
     cur_cost = month_cost()
@@ -821,17 +902,19 @@ def chat(
                 log.info("通道 %s 处于熔断冷却期（剩余 %.0fs），0ms 直切备用通道 %s", prov_key, rem_cd, candidates[idx + 1])
                 continue
 
-        max_attempts = 3
-        usage = AIUsage(scene=scene, provider=prov_key, model=model_id)
+        max_attempts = 2 if has_next else 3
+        usage = _start_usage(scene, prov_key, model_id, messages, temperature, max_tokens, response_format)
         use_ephemeral = (prov_key == "custom")
         force_sys_proxy = False
+        should_abort_free = bool(auto_fb_on_free and has_next)
 
         for attempt in range(max_attempts):
+            usage.attempts = attempt + 1
             proxy_url, trust_env = _resolve_proxy_params(prov_key, p, global_proxy, force_system_proxy=force_sys_proxy)
             ephemeral_cli: httpx.Client | None = None
             try:
                 if use_ephemeral:
-                    ephemeral_cli = create_ephemeral_http_client(proxy=proxy_url, trust_env=trust_env, timeout=120.0)
+                    ephemeral_cli = create_ephemeral_http_client(proxy=proxy_url, trust_env=trust_env, timeout=read_timeout)
                     req_client = ephemeral_cli
                 else:
                     req_client = get_http_client(proxy=proxy_url, trust_env=trust_env)
@@ -844,6 +927,8 @@ def chat(
                     temperature=temperature,
                     max_tokens=max_tokens,
                     response_format=response_format,
+                    abort_on_free=should_abort_free,
+                    read_timeout=read_timeout,
                 )
                 usage.model = actual_model
                 usage.prompt_tokens = in_tok
@@ -853,7 +938,7 @@ def chat(
                     + out_tok * float(p.get("price_out", 0.0))
                 ) / 1e6
 
-                if auto_fb_on_free and has_next and is_downgraded_free_model(actual_model):
+                if should_abort_free and is_downgraded_free_model(actual_model):
                     err_msg = f"通道 {prov_key} 被静默降级至免费模型 {actual_model}，已熔断 30 分钟并切换备用通道 {candidates[idx + 1]}"
                     _record_circuit_failure(prov_key, err_msg, severe=True)
                     usage.ok = 0
@@ -870,6 +955,19 @@ def chat(
                 if idx > 0:
                     log.info("场景 %s 已成功通过备用通道 %s 完成兜底", scene, tag)
                 return content, tag
+            except _DowngradedFreeModelError as e:
+                err_msg = f"通道 {prov_key} 首包命中降级模型 {e.actual_model}，已 0 Token 秒断并熔断 30 分钟"
+                _record_circuit_failure(prov_key, err_msg, severe=True)
+                usage.model = e.actual_model
+                usage.prompt_tokens = 0
+                usage.completion_tokens = 0
+                usage.cost_cny = 0.0
+                usage.ok = 0
+                usage.error = err_msg[:500]
+                _record_usage(usage)
+                errors.append(err_msg)
+                log.warning(err_msg)
+                break
             except _RetryableProviderError as e:
                 if attempt + 1 < max_attempts:
                     wait_sec = _compute_retry_wait(e.headers, e.body_text, attempt)
@@ -939,14 +1037,19 @@ def chat_json(
     temperature: float = 0.1,
     max_tokens: int | None = None,
     expected_type: type[dict] | type[list] = dict,
+    read_timeout: float = 45.0,
 ) -> tuple[dict[str, Any] | list[Any], str]:
-    """结构化 JSON 调用封装：自动启用 json_object 约束（仅 dict）、extract_json_safely 容错及截断/格式异常自动重试。"""
+    """结构化 JSON 调用封装：自动启用 json_object 约束（仅 dict）、extract_json_safely 容错及有界重试。"""
     resp_fmt = {"type": "json_object"} if expected_type is dict else None
     last_err: Exception | None = None
 
     for attempt in range(2):
         cur_temp = temperature if attempt == 0 else min(temperature, 0.05)
-        cur_max_tok = max_tokens if attempt == 0 else max(max_tokens or 4096, 6144)
+        if attempt == 0:
+            cur_max_tok = max_tokens
+        else:
+            base_tok = max_tokens or 1800
+            cur_max_tok = min(max(int(base_tok * 1.4), 2000), 3600)
         try:
             raw_text, model_tag = chat(
                 messages=messages,
@@ -955,6 +1058,7 @@ def chat_json(
                 temperature=cur_temp,
                 max_tokens=cur_max_tok,
                 response_format=resp_fmt,
+                read_timeout=read_timeout,
             )
             parsed = extract_json_safely(raw_text)
             if isinstance(parsed, expected_type):
@@ -964,7 +1068,7 @@ def chat_json(
             last_err = e
             msg = str(e)
             if attempt == 0 and ("finish_reason=length" in msg or "有效正文" in msg or "非预期 JSON" in msg):
-                log.warning("场景 %s 结构化调用首次异常（%s），自动提高预算重试", scene, msg[:80])
+                log.warning("场景 %s 结构化调用首次异常（%s），自动适度提高预算重试", scene, msg[:80])
                 continue
             raise
 
@@ -1041,8 +1145,11 @@ def chat_stream(
             use_ephemeral = False
             force_sys_proxy = False
 
+            usage = _start_usage(scene, prov_key, model_id, messages, temperature, max_tokens, "stream")
             for attempt in range(max_attempts):
-                usage = AIUsage(scene=scene, provider=prov_key, model=model_id)
+                usage.attempts = attempt + 1
+                usage.model = model_id
+                usage.prompt_tokens = usage.completion_tokens = 0
                 actual_model = model_id
                 chunks: list[str] = []
                 yielded_any = False
@@ -1110,6 +1217,8 @@ def chat_stream(
                                         if not meta_sent:
                                             yield _sse({"type": "meta", "model": f"{label_short}/{actual_model}"})
                                             meta_sent = True
+                                        if not yielded_any:
+                                            usage.first_delta_ms = _elapsed_ms(usage)
                                         yielded_any = True
                                         chunks.append(delta)
                                         yield _sse({"type": "delta", "text": delta})
@@ -1175,6 +1284,8 @@ def chat_stream(
                                             if not meta_sent:
                                                 yield _sse({"type": "meta", "model": f"{label_short}/{actual_model}"})
                                                 meta_sent = True
+                                            if not yielded_any:
+                                                usage.first_delta_ms = _elapsed_ms(usage)
                                             yielded_any = True
                                             chunks.append(delta)
                                             yield _sse({"type": "delta", "text": delta})

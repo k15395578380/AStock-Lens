@@ -14,17 +14,22 @@ import json
 import logging
 import re
 import threading
+import time
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import asc, select
 
 from ..db import NewsItem, SessionLocal, Setting, delete_setting, get_setting, set_setting
 from . import cache, llm
+from .news_similarity import TitleIndex, bigrams as _bigrams
 from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK, audit_anti_ai_slop
 from .utils import extract_json_safely
 
 _review_cat_inflight: set[str] = set()
 _review_cat_lock = threading.Lock()
+_REVIEW_FAIL_COOLDOWN_SEC = 120.0
+_review_fail_until: dict[str, float] = {}
 
 log = logging.getLogger(__name__)
 
@@ -155,28 +160,6 @@ def _is_noise_item(title: str, content: str) -> bool:
     return False
 
 
-def _bigrams(txt: str) -> set[str]:
-    clean = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", txt)
-    if len(clean) < 2:
-        return {clean} if clean else set()
-    return {clean[i: i + 2] for i in range(len(clean) - 1)}
-
-
-def _is_duplicate_event(title: str, existing_bigrams: list[set[str]], threshold: float = 0.55) -> bool:
-    bg = _bigrams(title)
-    if not bg:
-        return False
-    for prev_bg in existing_bigrams:
-        if not prev_bg:
-            continue
-        inter = len(bg & prev_bg)
-        union = len(bg | prev_bg)
-        if union > 0 and (inter / union) >= threshold:
-            return True
-    existing_bigrams.append(bg)
-    return False
-
-
 def _load_clean_session_news(date_str: str) -> list[dict[str, Any]]:
     """拉取当日 08:30 ~ 15:05 全时段快讯并做跨源相似度去重清洗，按小时均衡保留上下文。"""
     start_ts = f"{date_str} 08:30:00"
@@ -189,7 +172,7 @@ def _load_clean_session_news(date_str: str) -> list[dict[str, Any]]:
         ).scalars().all()
 
     seen_fp: set[str] = set()
-    seen_bgs: list[set[str]] = []
+    titles = TitleIndex()
     cleaned: list[dict[str, Any]] = []
     for r in rows:
         t = _clean_text(r.title)
@@ -199,7 +182,7 @@ def _load_clean_session_news(date_str: str) -> list[dict[str, Any]]:
         fp = re.sub(r"\W+", "", t)[:18]
         if not fp or fp in seen_fp:
             continue
-        if _is_duplicate_event(t, seen_bgs, threshold=0.55):
+        if titles.is_duplicate_or_add(t):
             continue
         seen_fp.add(fp)
         cleaned.append({
@@ -245,6 +228,98 @@ def _extract_json_block(text: str) -> Any:
     return extract_json_safely(text)
 
 
+def _is_closed_trading_day(date_str: str) -> bool:
+    """判断该日期是否已收盘冻结（历史日期永久冻结；当日 15:10 后冻结）。"""
+    now = datetime.now()
+    today_s = now.strftime("%Y-%m-%d")
+    if date_str < today_s:
+        return True
+    if date_str == today_s and (now.hour * 100 + now.minute) >= 1510:
+        return True
+    return False
+
+
+def _hhmm_to_min(hhmm: str) -> int | None:
+    m = re.search(r"(\d{1,2}):(\d{2})", str(hhmm or ""))
+    if not m:
+        return None
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def _load_intraday_turning_points(date_str: str) -> list[dict[str, Any]]:
+    """读取当日盘中分时拐点（若已记录），用于 [T-15m, T+2m] 时空因果对齐。"""
+    raw = get_setting(f"intraday_chart_markers_v2:{date_str}")
+    if not isinstance(raw, dict):
+        return []
+    pts: list[dict[str, Any]] = []
+    for key in ("markers", "events", "turning_points"):
+        arr = raw.get(key)
+        if isinstance(arr, list):
+            for it in arr:
+                if not isinstance(it, dict):
+                    continue
+                t_str = str(it.get("time") or it.get("hhmm") or "").strip()
+                t_min = _hhmm_to_min(t_str)
+                if t_min is not None:
+                    pts.append({
+                        "time": t_str[:5],
+                        "min": t_min,
+                        "label": str(it.get("label") or it.get("title") or it.get("kind") or "盘中异动")[:24],
+                    })
+    return pts[:8]
+
+
+def _cluster_and_align_news(
+    all_clean: list[dict[str, Any]],
+    date_str: str,
+    max_clusters: int = 18,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """本地零 Token 事件聚类 + 盘中分时拐点时空对齐，将 60+ 原始快讯压缩为 Top 18 高信息密度事件簇。"""
+    turning_pts = _load_intraday_turning_points(date_str)
+    if not all_clean:
+        return [], turning_pts
+
+    clusters: list[dict[str, Any]] = []
+    for item in all_clean:
+        bg = _bigrams(item["title"])
+        matched = None
+        for cl in clusters:
+            cbg = cl["_bg"]
+            if bg and cbg:
+                union = len(bg | cbg)
+                if union > 0 and (len(bg & cbg) / union) >= 0.35:
+                    matched = cl
+                    break
+        if matched is not None:
+            matched["mentions"] += 1
+            if item.get("level") == "P1" and matched["rep"].get("level") != "P1":
+                matched["rep"] = item
+        else:
+            clusters.append({"rep": item, "mentions": 1, "_bg": bg})
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for cl in clusters:
+        rep = cl["rep"]
+        score = 30.0 if rep.get("level") == "P1" else 15.0
+        score += min(cl["mentions"] - 1, 5) * 8.0
+        n_min = _hhmm_to_min(str(rep.get("pub_time") or "")[11:16])
+        aligned_tag = ""
+        if n_min is not None and turning_pts:
+            for tp in turning_pts:
+                diff = tp["min"] - n_min  # 新闻早于拐点 0~15 分钟内最强因果
+                if -2 <= diff <= 15:
+                    score += 22.0
+                    aligned_tag = f"对齐{tp['time']}{tp['label']}"
+                    break
+        enriched = {**rep, "mentions": cl["mentions"], "aligned_tag": aligned_tag}
+        scored.append((score, enriched))
+
+    scored.sort(key=lambda x: (-x[0], x[1]["pub_time"]))
+    picked = [x[1] for x in scored[:max_clusters]]
+    picked.sort(key=lambda x: (str(x.get("pub_time") or ""), str(x.get("id") or "")))
+    return picked, turning_pts
+
+
 def _run_catalyst_attribution(
     date_str: str,
     indices: list[dict[str, Any]],
@@ -252,11 +327,11 @@ def _run_catalyst_attribution(
     ind_bottom: list[dict[str, Any]],
     market_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """执行一次真实 AI 盘面因果归因。成功返回 {"ok": True, "catalysts": ..., "note": ..., "model": ...}，失败抛异常。"""
+    """执行一次真实 AI 盘面因果归因（经本地事件聚类与拐点时空对齐压缩后送入 LLM，大幅提速降本）。"""
     from .scenario_tracker_service import record_review_scenarios
 
     all_clean = _load_clean_session_news(date_str)
-    sampled = _sample_balanced_by_hour(all_clean, max_total=65) if all_clean else []
+    sampled, turning_pts = _cluster_and_align_news(all_clean, date_str, max_clusters=18)
     by_id = {x["id"]: x for x in sampled}
 
     idx_summary = "；".join(
@@ -267,37 +342,36 @@ def _run_catalyst_attribution(
     top_str = "、".join(f"{x.get('name')}({x.get('pct', 0):+.2f}%)" for x in (ind_top or [])[:5])
     bot_str = "、".join(f"{x.get('name')}({x.get('pct', 0):+.2f}%)" for x in (ind_bottom or [])[:5])
     stats_str = json.dumps(market_stats or {}, ensure_ascii=False, separators=(",", ":"))
+    tp_str = "；".join(f"{tp['time']} {tp['label']}" for tp in turning_pts) if turning_pts else "无记录"
 
-    news_lines = [
-        f"[{x['id']}] {x['pub_time'][11:16]} ({x['source']}) {x['title']}"
-        for x in sampled
-    ]
+    news_lines = []
+    for x in sampled:
+        extra = []
+        if x.get("mentions", 1) > 1:
+            extra.append(f"同题{x['mentions']}条")
+        if x.get("aligned_tag"):
+            extra.append(x["aligned_tag"])
+        meta_s = f"[{'|'.join(extra)}]" if extra else ""
+        news_lines.append(f"[{x['id']}] {x['pub_time'][11:16]} {meta_s}{x['title']}")
 
     system_prompt = (
-        "你是一位实战派买方 A 股归因研究员与投顾主编。请完成两件事：\n"
-        "第一：从当日全时段（08:30-15:05）公开快讯中，找出真正解释今日大盘或领涨/领跌主线的【真实驱动原因】（最多4条，无合适消息则返回空数组 [] 并诚实说明）；\n"
-        "第二：结合今日收盘指数、两市成交额放缩量、涨跌家数、涨跌停/炸板/昨日涨停溢价与情绪温度，写出**态度鲜明、不说套话、不凑绿黄红三态**的黄金三段式（`stage_verdict` 收盘定调 + `key_variables` 核心变量 + `watch_signals` 次日关键观察信号）。\n"
-        "【硬性准则】：\n"
-        "1. 严禁编造数据、游资黑话、具体个股代码或喊单词汇；\n"
-        "2. **彻底废除涨跌平两头堵的绿/黄/红三态套话**：\n"
-        "   - `stage_verdict`（🎯 当前盘面定调）：1~2句（40~85字）鲜明钉死今日收盘后市场所处阶段与总应对基调（如普跌未见恐慌出清/缩量平衡点时直接提示防守控回撤，不急着左侧接飞刀）；\n"
-        "   - `key_variables`（⚡ 核心变量与矛盾）：1~2句（35~75字）点出今日量能、情绪溢价或主线分化中的最大矛盾；\n"
-        "   - `watch_signals`（👀 次日关键观察与应对路标）：数组（1~3条，每条28~60字，不带序号），只点明次日真正有博弈价值的量能/主线验证锚点与中性仓位纪律（普跌没行情的方向直接不提，严禁机械写观察是否企稳或硬塞红利底仓）；\n"
-        "   - `counter_thesis`（🔄 反向压力测试）：1句话（25~55字）站在反方视角挑出今天定调最硬的一个反驳点；\n"
-        "   - `falsify_line`（🚨 认错/证伪线）：1句话（25~55字）把反驳点落成带具体数字的次日认错条件（禁用若…则…句式，直接写「明天……即推翻当前定调」）；\n"
+        "你是实战派买方 A 股归因研究员。基于已聚类对齐的当日快讯与收盘客观指标，完成两件事：\n"
+        "1. 提取真正解释今日大盘或领涨/领跌主线的【真实驱动原因】（0~4条，无则返 []）；\n"
+        "2. 写出态度鲜明、不说套话、不凑绿黄红三态的黄金三段式（`stage_verdict` + `key_variables` + `watch_signals` + `counter_thesis` + `falsify_line`）。\n"
+        "规则：严禁编造数字/游资黑话/个股代码/喊单；禁用「若…则…」；`watch_signals` 1~3条每条25~55字无序号；`falsify_line` 须带具体数字。\n"
         + ANTI_AI_SLOP_PROMPT_BLOCK
-        + "3. 严格返回 JSON 对象：\n"
-        '{"items":[{"id":123,"tag":"海外冲击|宏观政策|板块催化|流动性","sector":"受影响板块或大盘","reason_hint":"一句话讲清传导逻辑"}],'
-        '"fallback_note":"若items为空，用一句话客观说明今日主要受资金轮动/技术结构驱动",'
-        '"stage_verdict":"...","key_variables":"...","watch_signals":["...","..."],"counter_thesis":"...","falsify_line":"..."}'
+        + "严格输出 JSON：\n"
+        '{"items":[{"id":123,"tag":"海外冲击|宏观政策|板块催化|流动性","sector":"板块或大盘","reason_hint":"一句话传导逻辑"}],'
+        '"fallback_note":"items为空时一句话说明资金轮动/量价驱动",'
+        '"stage_verdict":"40~80字收盘定调","key_variables":"35~70字核心矛盾","watch_signals":["..."],"counter_thesis":"25~50字反方压力测试","falsify_line":"25~50字带数字证伪线"}'
     )
     user_prompt = (
         f"日期：{date_str}\n"
-        f"今日指数收盘：{idx_summary or '暂无'}\n"
-        f"量能与情绪客观指标：{stats_str}\n"
-        f"领涨前五行业：{top_str or '暂无'}\n"
-        f"领跌前五行业：{bot_str or '暂无'}\n\n"
-        f"以下是当日 08:30-15:05 去重后的候选快讯：\n"
+        f"指数：{idx_summary or '暂无'}\n"
+        f"盘中拐点：{tp_str}\n"
+        f"量能情绪：{stats_str}\n"
+        f"领涨：{top_str or '暂无'}｜领跌：{bot_str or '暂无'}\n"
+        f"高密度聚类快讯（共 {len(news_lines)} 簇，原 {len(all_clean)} 条）：\n"
         + ("\n".join(news_lines) if news_lines else "（当日暂无快讯记录）")
     )
 
@@ -305,8 +379,9 @@ def _run_catalyst_attribution(
         [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
         scene="review_catalyst",
         temperature=0.15,
-        max_tokens=4096,
+        max_tokens=1400,
         expected_type=dict,
+        read_timeout=40.0,
     )
     if isinstance(parsed, dict):
         raw_items = parsed.get("items") or []
@@ -447,10 +522,11 @@ def extract_market_catalysts_async(
     allow_sync_ai: bool = False,
     market_stats: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str, bool]:
-    """用上下文理解提取当日真正解释盘面涨跌的 0~4 条核心驱动事件，并同步生成切中当日核心矛盾的黄金三段式。"""
+    """用上下文理解提取当日真正解释盘面涨跌的 0~4 条核心驱动事件，已收盘历史日永久冻结（0 重复 LLM 消耗）。"""
     cache_key = f"review:ai_catalysts:v3:{date_str}"
     if force:
         cache.invalidate(cache_key)
+        _review_fail_until.pop(date_str, None)
     else:
         cached_res = cache.get(cache_key)
         if cached_res is not None:
@@ -459,8 +535,33 @@ def extract_market_catalysts_async(
             else:
                 return cached_res.get("catalysts") or [], str(cached_res.get("note") or ""), False
 
+        # 已收盘交易日永久冻结：只要 SQLite 已有健康结果，0ms 返回并回填长缓存，绝不在周末/盘后反复重跑 LLM
+        if _is_closed_trading_day(date_str):
+            frozen = get_setting(f"review_catalysts_last:{date_str}")
+            if frozen is not None:
+                if is_poisoned_catalyst_result(frozen):
+                    delete_setting(f"review_catalysts_last:{date_str}")
+                else:
+                    cache.set(cache_key, frozen, ttl=86400)
+                    return frozen.get("catalysts") or [], str(frozen.get("note") or ""), False
+
+        # 失败负缓存冷却期内不重复触发网关
+        if time.monotonic() < _review_fail_until.get(date_str, 0.0):
+            last_valid = get_setting(f"review_catalysts_last:{date_str}")
+            if last_valid is not None and not is_poisoned_catalyst_result(last_valid):
+                return last_valid.get("catalysts") or [], str(last_valid.get("note") or ""), False
+            return [], NEUTRAL_FALLBACK_NOTE, False
+
+        # 当日自动调用配额保护（手动点击 force=True 不受限）
+        if not llm.check_scene_daily_quota("review_catalyst", is_manual=False, consume=False):
+            last_valid = get_setting(f"review_catalysts_last:{date_str}")
+            if last_valid is not None and not is_poisoned_catalyst_result(last_valid):
+                return last_valid.get("catalysts") or [], str(last_valid.get("note") or ""), False
+            return [], NEUTRAL_FALLBACK_NOTE, False
+
     def _safe_run_and_persist() -> dict[str, Any] | None:
         try:
+            llm.check_scene_daily_quota("review_catalyst", is_manual=force, consume=True)
             res = _run_catalyst_attribution(
                 date_str=date_str,
                 indices=indices,
@@ -469,9 +570,11 @@ def extract_market_catalysts_async(
                 market_stats=market_stats,
             )
             _persist_clean_result(date_str, res)
+            _review_fail_until.pop(date_str, None)
             return res
         except Exception as e:
-            log.warning("AI 盘面因果归因调用失败（已禁止写入缓存）: %s", e)
+            _review_fail_until[date_str] = time.monotonic() + _REVIEW_FAIL_COOLDOWN_SEC
+            log.warning("AI 盘面因果归因调用失败（已触发 120s 负缓存，禁止写入脏缓存）: %s", e)
             return None
 
     # 无可用 AI 通道时，绝不写入报错缓存，直接返回中性客显文案

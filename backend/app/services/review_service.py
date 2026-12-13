@@ -15,6 +15,7 @@ import pandas as pd
 from sqlalchemy import desc, select
 
 from ..datasource.akshare_source import parse_cn_num, source
+from . import market_facts
 from ..db import Report, SessionLocal, get_setting, set_setting
 from ..market_store import classify_board
 from . import cache
@@ -197,7 +198,8 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
     date_str = target_date or latest_td
     phase = market_phase_label()
 
-    if not force:
+    # 无日期的行情只描述当前市场。历史强刷也优先使用对应交易日归档。
+    if not force or date_str < latest_td:
         with SessionLocal() as s:
             saved = s.execute(
                 select(Report).where(Report.kind == "market_review", Report.ref == "daily", Report.date == date_str)
@@ -244,13 +246,8 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
 
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=10)
     try:
-        f_idx = pool.submit(lambda: cache.cached("review:index_spot", ttl=ttl_sec, fn=source.index_spot, force_refresh=use_force))
-        f_ind = pool.submit(lambda: cache.cached("review:industry_boards", ttl=ttl_sec, fn=source.industry_boards, force_refresh=use_force))
-        f_con = pool.submit(lambda: cache.cached("review:concept_boards", ttl=ttl_sec, fn=source.concept_boards, force_refresh=use_force))
-        f_zt = pool.submit(lambda: cache.cached(f"review:zt:{date_str}", ttl=ttl_sec, fn=lambda: source.limit_up_pool(date_str), force_refresh=use_force))
-        f_dt = pool.submit(lambda: cache.cached(f"review:dt:{date_str}", ttl=ttl_sec, fn=lambda: source.limit_down_pool(date_str), force_refresh=use_force))
-        f_zb = pool.submit(lambda: cache.cached(f"review:zb:{date_str}", ttl=ttl_sec, fn=lambda: source.broken_pool(date_str), force_refresh=use_force))
-        f_pzt = pool.submit(lambda: cache.cached(f"review:pzt:{date_str}", ttl=ttl_sec, fn=lambda: source.prev_limit_up_pool(date_str), force_refresh=use_force))
+        facts = market_facts.snapshot_facts(date_str)
+        jobs = {k: pool.submit(fact.read, ttl_sec, use_force) for k, fact in facts.items()}
         f_act = pool.submit(lambda: cache.cached("review:activity", ttl=ttl_sec, fn=source.market_activity, force_refresh=use_force))
         f_hsgt = pool.submit(lambda: cache.cached("review:hsgt", ttl=600, fn=source.hsgt_summary, force_refresh=use_force))
         f_ff = pool.submit(lambda: cache.cached("review:ff_top", ttl=ttl_sec, fn=lambda: source.fund_flow_top(20), force_refresh=use_force))
@@ -264,17 +261,19 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                 stale = cache.get(fallback_key, allow_stale=True)
                 if isinstance(stale, pd.DataFrame) and not stale.empty:
                     log.info("复盘子项 [%s] 超时/异常(%s)，已瞬时回退本地缓存", name, e)
-                    return stale
+                    out = stale.copy(deep=True)
+                    out.attrs["stale"] = True
+                    return out
                 log.warning("复盘子项 [%s] 获取异常: %s", name, e)
                 return pd.DataFrame()
 
-        idx_df = _res(f_idx, "指数", "review:index_spot")
-        ind_df = _res(f_ind, "行业板块", "review:industry_boards")
-        con_df = _res(f_con, "概念板块", "review:concept_boards")
-        zt_df = _res(f_zt, "涨停池", f"review:zt:{date_str}")
-        dt_df = _res(f_dt, "跌停池", f"review:dt:{date_str}")
-        zb_df = _res(f_zb, "炸板池", f"review:zb:{date_str}")
-        pzt_df = _res(f_pzt, "昨日涨停池", f"review:pzt:{date_str}")
+        idx_df = _res(jobs["idx"], "指数", facts["idx"].key)
+        ind_df = _res(jobs["ind"], "行业板块", facts["ind"].key)
+        con_df = _res(jobs["con"], "概念板块", facts["con"].key)
+        zt_df = _res(jobs["zt"], "涨停池", facts["zt"].key)
+        dt_df = _res(jobs["dt"], "跌停池", facts["dt"].key)
+        zb_df = _res(jobs["zb"], "炸板池", facts["zb"].key)
+        pzt_df = _res(jobs["pzt"], "昨日涨停池", facts["pzt"].key)
         act_df = _res(f_act, "赚钱效应", "review:activity")
         hsgt_df = _res(f_hsgt, "沪深港通", "review:hsgt")
         ff_df = _res(f_ff, "个股资金流", "review:ff_top")
@@ -628,7 +627,7 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
     review_payload.update(build_review_extras(review_payload, force=force))
 
     ai_rep = None
-    if indices:
+    if indices and date_str == latest_td:
         with SessionLocal() as s:
             row = s.execute(
                 select(Report).where(Report.kind == "market_review", Report.ref == "daily", Report.date == date_str)

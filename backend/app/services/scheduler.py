@@ -71,10 +71,10 @@ def _log_finish(log_id: int, status: str, message: str) -> None:
             s.commit()
 
 
-def _log_instant(task_name: str, status: str, message: str) -> None:
+def _log_instant(task_name: str, status: str, message: str, *, started_at: datetime | None = None) -> None:
     now = datetime.now()
     with SessionLocal() as s:
-        s.add(TaskLog(task=task_name, started_at=now, finished_at=now, status=status, message=message[:1000]))
+        s.add(TaskLog(task=task_name, started_at=started_at or now, finished_at=now, status=status, message=message[:1000]))
         s.commit()
 
 
@@ -82,8 +82,10 @@ def poll_realtime_stream_job() -> None:
     """动态节流准实时轮询：交易时段 2 分钟、非交易时段 10 分钟、夜间休眠。"""
     if not _poll_lock.acquire(blocking=False):
         return
+    notes: list[str] = []
+    failure = ""
+    now = datetime.now()
     try:
-        now = datetime.now()
         hm = now.hour * 100 + now.minute
         if hm >= 2345 or hm <= 720:
             return
@@ -92,7 +94,6 @@ def poll_realtime_stream_job() -> None:
         is_td = is_trade_date(today_str)
         in_active_window = is_td and (730 <= hm <= 1530)
 
-        notes: list[str] = []
         now_ts = time.time()
         should_poll_news = in_active_window or (now_ts - _last_offhours_telegraph_ts["ts"] >= 600)
         if should_poll_news:
@@ -104,13 +105,11 @@ def poll_realtime_stream_job() -> None:
                     notes.append(f"新增电报 {tel_res['inserted']} 条")
             except Exception as e:
                 log.warning("准实时电报轮询异常: %s", e)
+                failure = type(e).__name__
 
         in_trading_hours = is_td and ((925 <= hm <= 1135) or (1300 <= hm <= 1505))
         if in_trading_hours:
             sample_intraday_markers_silent()
-
-        if notes:
-            _log_instant("准实时轮询", "success", " | ".join(notes))
 
         _check_and_catchup_missed_sync(now)
         if is_td and 810 <= hm <= 925:
@@ -123,8 +122,18 @@ def poll_realtime_stream_job() -> None:
             mb_cfg = get_morning_brief_config()
             if mb_cfg.get("auto_email_enabled") and mb_cfg.get("last_sent_date") != today_str:
                 threading.Thread(target=morning_brief_push_job, daemon=True).start()
+    except Exception as exc:
+        failure = type(exc).__name__
+        raise
     finally:
-        _poll_lock.release()
+        try:
+            if failure or notes:
+                _log_instant("准实时轮询", "failed" if failure else "success",
+                             failure or " | ".join(notes), started_at=now)
+        except Exception:
+            log.warning("准实时轮询计时写入失败", exc_info=True)
+        finally:
+            _poll_lock.release()
 
 
 def morning_brief_push_job() -> None:
@@ -243,11 +252,26 @@ def sync_after_market_job(manual: bool = False) -> dict[str, Any]:
 
         cfg = llm.get_llm_config(masked=False)
         if cfg.get("auto_review_ai") and llm.available("market_review"):
+            # 将耗时的 AI 复盘生成解耦到后台守护线程，主同步流水线不阻塞等待 LLM
+            def _bg_review_ai(d_str: str) -> None:
+                try:
+                    rep = generate_review_ai_report(d_str, force=False)
+                    log.info("后台异步 AI 复盘完成(%s): %s", d_str, rep.get("model"))
+                except Exception as exc:
+                    log.warning("后台异步 AI 复盘跳过(%s): %s", d_str, exc)
+
+            threading.Thread(target=_bg_review_ai, args=(ref_date,), daemon=True).start()
+            steps_done.append("AI复盘(已转后台异步)")
+
+        # 顺带后台预热四维下周作战日历（6h 持久化）
+        def _bg_cal_preheat() -> None:
             try:
-                rep = generate_review_ai_report(ref_date, force=False)
-                steps_done.append(f"AI复盘({rep.get('model')})")
-            except Exception as e:
-                steps_done.append(f"AI复盘跳过({e})")
+                from .unified_calendar_service import get_unified_combat_calendar
+                get_unified_combat_calendar(days_ahead=10, force=False)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_cal_preheat, daemon=True).start()
 
         try:
             d_res = flush_p2_alert_digest(slot_label="盘后15:35")
@@ -364,9 +388,40 @@ def start_scheduler() -> None:
         id="periodic_monthly_eom_1600",
         replace_existing=True,
     )
+    _scheduler.add_job(
+        sync_lhb_daily_job,
+        trigger="cron",
+        day_of_week="mon-fri",
+        hour=17,
+        minute=15,
+        id="lhb_daily_sync_1715",
+        replace_existing=True,
+    )
     _scheduler.start()
     threading.Thread(target=_initial_warmup_worker, daemon=True).start()
-    log.info("APScheduler 调度器已启动（盘前08:25 + 2分钟快讯 + 盘后15:35 + 周五15:50周报 + 月末16:00月报 + 周日20:00打新）")
+    log.info("APScheduler 调度器已启动（盘前08:25 + 2分钟快讯 + 盘后15:35 + 周五15:50周报 + 月末16:00月报 + 17:15龙虎榜 + 周日20:00打新）")
+
+
+def sync_lhb_daily_job() -> dict[str, Any]:
+    """每个交易日 17:15 自动拉取交易所龙虎榜明细与机构席位统计，按行业上卷并持久化至 market.db。"""
+    today_s = datetime.now().strftime("%Y-%m-%d")
+    if not is_trade_date(today_s):
+        return {"status": "skipped", "message": f"{today_s} 非交易日"}
+    log_id = _log_start("龙虎榜定时同步(17:15)")
+    try:
+        from .lhb_service import get_daily_lhb_summary
+        res = get_daily_lhb_summary(today_s, force=True)
+        if res.get("available"):
+            msg = f"{today_s} 入库 {res.get('stock_count', 0)} 只标的 | 净买 {res.get('total_net_yi', 0):+.2f} 亿 | 机构 {res.get('jg_net_yi', 0):+.2f} 亿"
+            _log_finish(log_id, "success", msg)
+            return {"status": "success", "message": msg}
+        msg = str(res.get("status_note") or "暂未披露")
+        _log_finish(log_id, "skipped", msg)
+        return {"status": "skipped", "message": msg}
+    except Exception as e:  # noqa: BLE001
+        err_msg = f"{type(e).__name__}: {e}"
+        _log_finish(log_id, "failed", err_msg)
+        return {"status": "failed", "message": err_msg}
 
 
 def stop_scheduler() -> None:

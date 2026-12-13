@@ -21,9 +21,10 @@ import pandas as pd
 from sqlalchemy import select
 
 from ..datasource.akshare_source import source, tracked_call
+from .market_calendar import latest_trade_date, is_trade_date
 from ..db import Report, SessionLocal
 from ..market_store import market_store
-from . import cache
+from . import cache, market_facts
 from .ths_industry_service import _load_ths_mapping
 from .utils import clean_json, safe_round
 
@@ -97,35 +98,47 @@ def record_daily_facts_to_duckdb(
     except Exception as e:
         log.debug("写入 market_daily_facts 跳过 (%s): %s", dt, e)
 
-    if ind_df is not None and not ind_df.empty:
+    if (ind_df is not None and not ind_df.empty and not ind_df.attrs.get("fallback")
+            and not ind_df.attrs.get("stale")):
         try:
-            l1_map = _l2_to_l1_map()
-            total_tv = float(review_payload.get("total_turnover_yi") or 0.0)
-            rows: list[dict[str, Any]] = []
-            for _, r in ind_df.iterrows():
-                nm = str(r.get("name") or "").strip()
-                if not nm:
-                    continue
-                amt_yi = safe_round((r.get("amount") or 0.0) / 1e8, 2) if pd.notna(r.get("amount")) else None
-                net_yi = safe_round((r.get("net_inflow") or 0.0) / 1e8, 2) if pd.notna(r.get("net_inflow")) else None
-                crowd = safe_round((amt_yi / total_tv) * 100.0, 2) if (amt_yi and total_tv > 0) else None
-                rows.append({
-                    "board_name": nm,
-                    "l1_name": l1_map.get(nm, ""),
-                    "pct": safe_round(r.get("pct"), 2),
-                    "amount_yi": amt_yi,
-                    "net_inflow_yi": net_yi,
-                    "up_count": int(r.get("up") or 0) if pd.notna(r.get("up")) else 0,
-                    "down_count": int(r.get("down") or 0) if pd.notna(r.get("down")) else 0,
-                    "leader": str(r.get("leader") or "").strip(),
-                    "leader_pct": safe_round(r.get("leader_pct"), 2),
-                    "crowding_pct": crowd,
-                })
-            written_ind = market_store.upsert_industry_daily_facts(dt, rows)
+            written_ind = _write_industries(dt, ind_df, float(review_payload.get("total_turnover_yi") or 0))
         except Exception as e:
             log.debug("写入 industry_daily_facts 跳过 (%s): %s", dt, e)
 
     return {"market": written_market, "industries": written_ind}
+
+
+def _write_industries(dt: str, ind_df: pd.DataFrame, total_tv: float) -> int:
+    l1_map = _l2_to_l1_map()
+    rows: list[dict[str, Any]] = []
+    for _, r in ind_df.iterrows():
+        nm = str(r.get("name") or "").strip()
+        if not nm:
+            continue
+        amt_yi = safe_round((r.get("amount") or 0.0) / 1e8, 2) if pd.notna(r.get("amount")) else None
+        net_yi = safe_round((r.get("net_inflow") or 0.0) / 1e8, 2) if pd.notna(r.get("net_inflow")) else None
+        crowd = safe_round((amt_yi / total_tv) * 100.0, 2) if (amt_yi and total_tv > 0) else None
+        rows.append({
+            "board_name": nm,
+            "l1_name": l1_map.get(nm, ""),
+            "pct": safe_round(r.get("pct"), 2),
+            "amount_yi": amt_yi,
+            "net_inflow_yi": net_yi,
+            "up_count": int(r.get("up") or 0) if pd.notna(r.get("up")) else 0,
+            "down_count": int(r.get("down") or 0) if pd.notna(r.get("down")) else 0,
+            "leader": str(r.get("leader") or "").strip(),
+            "leader_pct": safe_round(r.get("leader_pct"), 2),
+            "crowding_pct": crowd,
+        })
+    return market_store.upsert_industry_daily_facts(dt, rows)
+
+
+def _closed_industry_date(now: datetime) -> str | None:
+    """无日期行情只允许归入最近收盘日。竞价开始至最终收盘确认期间禁止补写。"""
+    today = now.strftime("%Y-%m-%d")
+    if 915 <= now.hour * 100 + now.minute < 1505 and is_trade_date(today):
+        return None
+    return latest_trade_date(now, require_closed=True)
 
 
 def backfill_daily_facts_from_reports() -> int:
@@ -533,18 +546,15 @@ def compute_macro_regime_snapshot() -> dict[str, Any]:
         regime_tags.append("信用活化改善" if m_scis_3m_slope > 0.2 else ("信用活化偏弱" if m_scis_3m_slope < -0.2 else "流动性平稳"))
     regime_label = " · ".join(regime_tags[:3]) if regime_tags else "宏观数据待同步"
 
-    transmission_matrix = _build_macro_transmission_matrix(
-        erp_pct_5y=erp_pct_5y,
+    from .market_transmission_service import compute_continuous_macro_transmission
+
+    transmission_matrix = compute_continuous_macro_transmission(
         cn10y=latest_cn10y,
         us10y=latest_us10y,
-        term_spread_bp=term_spread_bp,
-        mfg_pmi=mfg_pmi,
-        pmi_slope=pmi_3m_slope,
-        m_scis_slope=m_scis_3m_slope,
-        ppi_cpi_scis=ppi_cpi_scis,
-        ppi_cpi_slope=ppi_cpi_3m_slope,
+        erp_pct5=erp_pct_5y,
+        pmi=mfg_pmi,
         exports_yoy=exp_actual,
-        exports_surprise=exp_surprise,
+        m1_m2=m_scissors,
     )
 
     return clean_json({
@@ -754,33 +764,37 @@ def get_industry_period_ranking(
     end_date: str,
     expected_days: int = 5,
 ) -> dict[str, Any]:
-    """优先从 DuckDB 90行业台账毫秒级上卷；冷启时落库当日全量 90 行业并透明披露覆盖天数。"""
+    """按本地行业台账汇总，冷启动仅补写查询区间内的最近收盘日。"""
     rollup = market_store.query_industry_period_rollup(start_date, end_date)
     if rollup["days_count"] == 0:
         try:
-            ind_df = cache.cached("review:industry_boards", ttl=600, fn=source.industry_boards)
-            if ind_df is not None and not ind_df.empty:
-                record_daily_facts_to_duckdb(end_date, {"total_turnover_yi": None}, ind_df=ind_df)
-                rollup = market_store.query_industry_period_rollup(start_date, end_date)
+            closed = _closed_industry_date(datetime.now())
+            if closed and start_date <= closed <= end_date:
+                fact = market_facts.Fact("industry_boards")
+                ind_df = fact.read(600, stale_on_error=False)
+                if (ind_df is not None and not ind_df.empty and not ind_df.attrs.get("fallback")
+                        and fact.session == market_facts.session_key()):
+                    _write_industries(closed, ind_df, 0.0)
+                    rollup = market_store.query_industry_period_rollup(start_date, end_date)
         except Exception as e:
             log.debug("行业台账首日冷启写入跳过: %s", e)
 
     items = rollup.get("items") or []
     days_cnt = int(rollup.get("days_count") or 0)
     boards_cnt = int(rollup.get("boards_count") or 0)
-    is_full_window = days_cnt >= max(1, min(expected_days, 5))
+    excluded = rollup.get("excluded_dates") or []
+    is_full_window = not excluded and days_cnt >= max(1, expected_days)
 
     top_list = items[:8]
     bottom_list = sorted(items, key=lambda x: float(x.get("period_pct") or 0.0))[:8]
     inflow_top = sorted(items, key=lambda x: float(x.get("sum_net_inflow_yi") or -9999.0), reverse=True)[:6]
     crowding_top = sorted(items, key=lambda x: float(x.get("avg_crowding_pct") or 0.0), reverse=True)[:6]
 
-    note = (
-        f"DuckDB 同花顺全量 {boards_cnt} 个二级行业精确复利上卷（覆盖 {days_cnt} 个交易日，零幸存者偏差）"
-        if is_full_window
-        else f"同花顺全量 {boards_cnt} 个二级行业台账已启动积累（当前区间已落库 {days_cnt}/{expected_days} 个交易日，每日 15:35 盘后自动全量入库）"
-    )
+    note = f"同花顺行业台账覆盖 {boards_cnt} 个行业、{days_cnt}/{expected_days} 个交易日，按已核验日期计算。"
+    if excluded:
+        note += f" 已排除疑似错期副本 {', '.join(excluded)}。"
     return clean_json({
+        "excluded_dates": excluded,
         "boards_count": boards_cnt,
         "days_covered": days_cnt,
         "expected_days": expected_days,

@@ -22,11 +22,11 @@ from ..datasource.akshare_source import source
 from ..db import NewsItem, SessionLocal, get_setting, set_setting
 from . import cache, llm
 from .morning_brief_service import _fetch_overseas_intraday, list_custom_morning_news
+from .news_similarity import TitleIndex
 from .review_catalyst_service import (
     CORP_ANNOUNCEMENT_PATTERNS,
     RESULT_BROADCAST_PATTERNS,
     _clean_text,
-    _is_duplicate_event,
 )
 from .style_memory_service import build_few_shot_style_prompt
 from .utils import safe_round
@@ -191,7 +191,7 @@ def _collect_recent_catalyst_context(
         log.debug("读取本地快讯库跳过: %s", e)
 
     seen_fp: set[str] = set()
-    seen_bgs: list[set[str]] = []
+    titles = TitleIndex(0.50)
     cleaned_all: list[dict[str, Any]] = []
 
     for r in rows:
@@ -202,7 +202,7 @@ def _collect_recent_catalyst_context(
         fp = re.sub(r"\W+", "", t)[:18]
         if not fp or fp in seen_fp:
             continue
-        if _is_duplicate_event(t, seen_bgs, threshold=0.50):
+        if titles.is_duplicate_or_add(t):
             continue
         seen_fp.add(fp)
         full_txt = f"{t} {c}"

@@ -13,6 +13,7 @@ from typing import Any
 from sqlalchemy import asc, desc, select
 
 from ..datasource.akshare_source import is_etf_code, source
+from . import market_facts
 from ..db import InvestmentThesis, SessionLocal, SimAccount, SimNavHistory, SimPosition, SimTrade
 from .utils import clean_json
 
@@ -92,7 +93,7 @@ def _fetch_live_quotes(codes: list[str]) -> dict[str, dict[str, Any]]:
 def _fetch_benchmark_point(benchmark_code: str = "000300") -> tuple[float | None, float | None]:
     """从统一指数接口获取基准指数当前点位与当日涨跌幅。"""
     try:
-        df = source.index_spot()
+        df = market_facts.Fact("index_spot").live()
         if df is not None and not df.empty:
             hit = df[df["code"].astype(str) == str(benchmark_code).zfill(6)]
             if not hit.empty:

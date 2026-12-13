@@ -3,7 +3,7 @@
 - SQLite WAL + 512MB mmap + 64MB 页缓存 + 线程独立只读连接：多进程/多线程 100% 无锁并发读，毫秒级响应。
 - 预置核心关注标的字典（银行、长江电力、半导体链、代表性龙头），即使首次离线启动也可秒搜。
 - 支持拼音首字母检索（如 cjdl -> 600900 长江电力）。
-- 首次启动若检测到旧版 `data/market.duckdb` 且无锁占用，自动一次性无损迁移全部 8 张历史表。
+- 首次启动若检测到旧版 `data/market.duckdb` 且无锁占用，分批补齐历史主键，保留 SQLite 已有值。
 """
 from __future__ import annotations
 
@@ -303,6 +303,18 @@ class MarketStore:
                     updated_at TEXT,
                     PRIMARY KEY (canonical, dataset)
                 ) WITHOUT ROWID;
+
+                CREATE TABLE IF NOT EXISTS lhb_daily_summary (
+                    date TEXT PRIMARY KEY,
+                    payload_json TEXT,
+                    updated_at TEXT
+                ) WITHOUT ROWID;
+
+                CREATE TABLE IF NOT EXISTS unified_calendar_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    payload_json TEXT,
+                    updated_at TEXT
+                ) WITHOUT ROWID;
             """)
             now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             rows = [(c, n, make_pinyin(n), classify_board(c, n), now_s) for c, n in SEED_STOCKS]
@@ -312,70 +324,16 @@ class MarketStore:
             )
 
     def _try_migrate_from_duckdb(self) -> None:
-        """若旧版 `data/market.duckdb` 存在且尚未迁移，一次性只读迁入 SQLite WAL（遇旧进程锁则跳过，重启后自动补迁）。"""
-        if not DUCKDB_PATH.exists():
-            return
-        with self._read_cursor() as cur:
-            row = cur.execute("SELECT value FROM _store_meta WHERE key = 'duckdb_migrated_v1'").fetchone()
-            if row and row[0] == "1":
-                return
+        from .market_migration import reconcile
 
         try:
-            import duckdb  # noqa: PLC0415
+            with self._write_conn() as con:
+                counts = reconcile(con, DUCKDB_PATH)
+            if counts:
+                log.info("旧市场库主键核验完成，实际补入行数 %s", counts)
         except Exception:
-            return
+            log.warning("市场库补缺已回滚，下次启动重试", exc_info=True)
 
-        dcon = None
-        try:
-            dcon = duckdb.connect(str(DUCKDB_PATH), read_only=True)
-            table_names = {r[0] for r in dcon.execute("SHOW TABLES").fetchall()}
-            migrated_counts: dict[str, int] = {}
-            target_tables = [
-                "stocks",
-                "daily_bars",
-                "spot_snapshot",
-                "quant_bars",
-                "market_daily_facts",
-                "industry_daily_facts",
-                "macro_series",
-                "fundamental_ledger",
-            ]
-            with self._write_conn() as scon:
-                for tbl in target_tables:
-                    if tbl not in table_names:
-                        continue
-                    rows = dcon.execute(f'SELECT * FROM "{tbl}"').fetchall()
-                    if not rows:
-                        continue
-                    cols = [desc[0] for desc in dcon.description]
-                    placeholders = ",".join("?" for _ in cols)
-                    col_list = ",".join(cols)
-                    norm_rows = [
-                        tuple(
-                            v.strftime("%Y-%m-%d %H:%M:%S") if hasattr(v, "strftime") else _none_if_nan(v)
-                            for v in r
-                        )
-                        for r in rows
-                    ]
-                    scon.executemany(
-                        f"INSERT OR IGNORE INTO {tbl} ({col_list}) VALUES ({placeholders})",
-                        norm_rows,
-                    )
-                    migrated_counts[tbl] = len(norm_rows)
-                scon.execute(
-                    "INSERT OR REPLACE INTO _store_meta (key, value) VALUES ('duckdb_migrated_v1', '1')"
-                )
-            log.info("已自动完成 DuckDB -> SQLite WAL 历史数据无损迁移: %s", migrated_counts)
-        except Exception as e:
-            log.debug("跳过 DuckDB 自动迁移（可能正被旧进程锁定，重启后将自动补迁）: %s", e)
-        finally:
-            if dcon is not None:
-                try:
-                    dcon.close()
-                except Exception:
-                    pass
-
-    # ---------- 股票字典与拼音搜索 ----------
     def upsert_stocks(self, df: pd.DataFrame) -> int:
         if df is None or df.empty:
             return 0
@@ -701,30 +659,50 @@ class MarketStore:
         return len(clean_rows)
 
     def query_industry_period_rollup(self, start_date: str, end_date: str) -> dict[str, Any]:
-        """SQLite WAL 毫秒级全量 90 行业区间复利上卷（彻底消除周五幸存者偏差与多进程锁冲突）。"""
+        """按期汇总。仅隔离晚写且与写入日行情全表完全重合的旧日副本，不修改原始行。"""
         with self._read_cursor() as cur:
+            duplicates = cur.execute("""
+                SELECT a.date
+                FROM industry_daily_facts a
+                LEFT JOIN industry_daily_facts b
+                  ON b.date = substr(a.updated_at, 1, 10) AND b.board_name = a.board_name
+                WHERE a.date BETWEEN ? AND ?
+                GROUP BY a.date
+                HAVING count(*) >= 2
+                   AND min(substr(a.updated_at,1,10)) > a.date
+                   AND min(a.updated_at) = max(a.updated_at)
+                   AND count(*) = count(b.board_name)
+                   AND count(*) = (SELECT count(*) FROM industry_daily_facts c WHERE c.date = b.date)
+                   AND min(a.amount_yi > 0) = 1 AND count(a.amount_yi) = count(*)
+                   AND max(abs(a.pct)) > 0
+                   AND min(a.pct IS b.pct AND a.amount_yi IS b.amount_yi
+                       AND a.net_inflow_yi IS b.net_inflow_yi AND a.leader IS b.leader
+                       AND a.leader_pct IS b.leader_pct AND a.up_count IS b.up_count
+                       AND a.down_count IS b.down_count) = 1
+                ORDER BY a.date
+            """, (start_date, end_date)).fetchall()
+            excluded = [row[0] for row in duplicates]
+            where = "date BETWEEN ? AND ?"
+            if excluded:
+                where += " AND date NOT IN (" + ",".join("?" for _ in excluded) + ")"
+            params = (start_date, end_date, *excluded)
             cov = cur.execute(
-                """
-                SELECT COUNT(DISTINCT date) AS days_cnt,
-                       COUNT(DISTINCT board_name) AS boards_cnt,
-                       MIN(date) AS min_dt,
-                       MAX(date) AS max_dt
-                FROM industry_daily_facts
-                WHERE date >= ? AND date <= ?
-                """,
-                (start_date, end_date),
+                f"""
+                SELECT COUNT(DISTINCT date), COUNT(DISTINCT board_name), MIN(date), MAX(date)
+                FROM industry_daily_facts WHERE {where}
+                """, params,
             ).fetchone()
             days_cnt = int(cov[0] or 0) if cov else 0
             boards_cnt = int(cov[1] or 0) if cov else 0
             if days_cnt == 0:
-                return {"days_count": 0, "boards_count": 0, "items": []}
+                return {"days_count": 0, "boards_count": 0, "items": [], "excluded_dates": excluded}
 
             cols = [
                 "name", "l1_name", "sample_days", "period_pct", "up_days",
                 "avg_amount_yi", "sum_net_inflow_yi", "avg_crowding_pct", "max_crowding_pct",
             ]
             rows = cur.execute(
-                """
+                f"""
                 SELECT
                     board_name AS name,
                     MAX(l1_name) AS l1_name,
@@ -736,11 +714,11 @@ class MarketStore:
                     ROUND(AVG(crowding_pct), 2) AS avg_crowding_pct,
                     ROUND(MAX(crowding_pct), 2) AS max_crowding_pct
                 FROM industry_daily_facts
-                WHERE date >= ? AND date <= ?
+                WHERE {where}
                 GROUP BY board_name
                 ORDER BY period_pct DESC
                 """,
-                (start_date, end_date),
+                params,
             ).fetchall()
         items = [dict(zip(cols, r)) for r in rows]
         return {
@@ -749,6 +727,7 @@ class MarketStore:
             "min_date": cov[2] if cov else None,
             "max_date": cov[3] if cov else None,
             "items": items,
+            "excluded_dates": excluded,
         }
 
     def upsert_macro_series(self, series_key: str, rows: list[dict[str, Any]]) -> int:
@@ -875,6 +854,88 @@ class MarketStore:
                 return data
         except Exception:
             pass
+        return None
+
+    # ---------- 龙虎榜与统一日历事实台账 ----------
+    def upsert_lhb_daily_summary(self, date_str: str, payload: dict[str, Any]) -> None:
+        if not date_str or not isinstance(payload, dict):
+            return
+        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        raw = json.dumps(payload, ensure_ascii=False, default=str)
+        with self._write_conn() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO lhb_daily_summary (date, payload_json, updated_at) VALUES (?, ?, ?)",
+                (str(date_str)[:10], raw, now_s),
+            )
+
+    def get_lhb_daily_summary(self, date_str: str) -> dict[str, Any] | None:
+        with self._read_cursor() as cur:
+            row = cur.execute(
+                "SELECT payload_json, updated_at FROM lhb_daily_summary WHERE date = ?",
+                (str(date_str)[:10],),
+            ).fetchone()
+        if not row or not row[0]:
+            return None
+        try:
+            data = json.loads(row[0])
+            if isinstance(data, dict):
+                data.setdefault("_updated_at", row[1])
+                return data
+        except Exception:
+            return None
+        return None
+
+    def get_lhb_range_summaries(self, start_date: str, end_date: str) -> list[dict[str, Any]]:
+        with self._read_cursor() as cur:
+            rows = cur.execute(
+                "SELECT date, payload_json FROM lhb_daily_summary WHERE date >= ? AND date <= ? ORDER BY date ASC",
+                (str(start_date)[:10], str(end_date)[:10]),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for d, raw in rows:
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    obj.setdefault("date", d)
+                    out.append(obj)
+            except Exception:
+                continue
+        return out
+
+    def upsert_unified_calendar(self, cache_key: str, payload: dict[str, Any]) -> None:
+        if not cache_key or not isinstance(payload, dict):
+            return
+        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        raw = json.dumps(payload, ensure_ascii=False, default=str)
+        with self._write_conn() as con:
+            con.execute(
+                "INSERT OR REPLACE INTO unified_calendar_cache (cache_key, payload_json, updated_at) VALUES (?, ?, ?)",
+                (str(cache_key), raw, now_s),
+            )
+
+    def get_unified_calendar(self, cache_key: str, max_age_sec: int = 21600) -> dict[str, Any] | None:
+        with self._read_cursor() as cur:
+            row = cur.execute(
+                "SELECT payload_json, updated_at FROM unified_calendar_cache WHERE cache_key = ?",
+                (str(cache_key),),
+            ).fetchone()
+        if not row or not row[0]:
+            return None
+        if max_age_sec > 0 and row[1]:
+            try:
+                ts = datetime.strptime(str(row[1])[:19], "%Y-%m-%d %H:%M:%S")
+                if (datetime.now() - ts).total_seconds() > max_age_sec:
+                    return None
+            except Exception:
+                pass
+        try:
+            data = json.loads(row[0])
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            return None
         return None
 
     # ---------- 磁盘与统计 ----------

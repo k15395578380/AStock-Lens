@@ -80,3 +80,25 @@
 | 功能块 | 前端文件 | 后端文件 |
 | --- | --- | --- |
 | 模拟盘看板（净值 vs 沪深300曲线、T+1撮合下单、交割理由留痕、对客长卡） | `frontend/src/pages/SimPortfolioPage.tsx` | `backend/app/services/sim_portfolio_service.py`、`backend/app/db.py` |
+
+## 8. 投研硬核增强引擎（统一事实总线 · 龙虎榜 / 硬防线 / 传导图谱 / 四维作战日历）
+| 功能块 | 前端文件 | 后端文件 |
+| --- | --- | --- |
+| 盘后龙虎榜主力席位画像与同花顺行业上卷（SQLite WAL 永久冻结） | `frontend/src/pages/ReviewPage.tsx` | `backend/app/services/lhb_service.py`、`market_store.py`、`scheduler.py` |
+| 次日硬防线（MA5/MA20/10日箱体/ATR14/量能分位）与次日确定性数字验真 | `frontend/src/pages/ReviewPage.tsx` | `backend/app/services/hard_defense_service.py`、`scenario_tracker_service.py` |
+| 盘面四级因果传导图谱 + 连续化宏观传导评分矩阵 | `frontend/src/pages/ReviewPage.tsx`、`PeriodicReportPage.tsx` | `backend/app/services/market_transmission_service.py`、`periodic_data_ledger.py` |
+| 四维合一《下周作战日历》（宏观 + A股制度窗口 + 打新抽血 + 自选提醒） | `frontend/src/pages/review/ReviewWeeklyPanel.tsx`、`PeriodicReportPage.tsx` | `backend/app/services/unified_calendar_service.py`、`weekly_review_service.py` |
+
+## 性能与数据完整性
+- 旧市场库升级由 `backend/app/market_migration.py` 分批补缺。只读 DuckDB，SQLite 同主键已有值优先，核验成功才写入 `duckdb_verified_v2`。该标记只证明升级时的主键覆盖。
+- 复盘、行业与资讯流的标题相似度索引位于 `backend/app/services/news_similarity.py`，行业阈值 0.50，复盘和资讯流 0.55。
+- `backend/app/services/scheduler.py` 记录有新增或失败的轮询起止时间。无新增的正常轮询沿用原策略，不写任务表。
+- `backend/app/services/llm.py` 和 `backend/app/db.py` 在 ai_usage 中按通道记录输入摘要、总耗时（含重试等待）、流式首段正文耗时和外层尝试次数。旧记录为空。摘要仅供重复度统计，不能作为模型结果缓存键。
+- 隔离回归命令为 `ASTOCK_DATA_DIR="$(mktemp -d)" PYTHONPATH=backend .venv/bin/python -m unittest discover -s backend/tests -p test_performance_foundation.py`。
+
+## 行情并发读取与批量个股研究
+- `backend/app/datasource/inflight.py` 只合并相同实例、接口、规范化参数的在途读取。腾讯行情保留股票顺序，同花顺摘要和 EPS 独立。异常同时传给等待者，成功或失败都不缓存结果。
+- `backend/app/services/stock_research_service.py` 每批最多 8 个研究线程，共享按 A 股数量分配的 F10 线程池，最多 32 个数据源线程。不同批次独立，沿用原域名限速。
+- `backend/app/services/stock_deep_fundamentals.py` 复用同一次研究取得的 EPS 原表。基本面台账比对摘要报告期、金融行业标志，源异常的结果不覆盖台账。三表跨表指标使用相同报告期，同比按上年同期查找。
+- 离线基准命令为 `ASTOCK_DATA_DIR="$(mktemp -d)" PYTHONPATH=backend .venv/bin/python backend/tests/bench_research_pool.py --throttle`，去掉 `--throttle` 可对照不启用域名限速的结果。两组都使用本地替身和相同解析函数。
+- 回归命令为 `ASTOCK_DATA_DIR="$(mktemp -d)" PYTHONPATH=backend .venv/bin/python -m unittest discover -s backend/tests -p test_shared_reads.py`。

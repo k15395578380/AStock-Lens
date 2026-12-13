@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import threading
+import time
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -25,6 +26,9 @@ from .utils import extract_json_safely
 
 _inflight_keys: set[str] = set()
 _inflight_lock = threading.Lock()
+# 失败负缓存：AI 调用异常时 120s 内不再重复轰炸网关
+_FAIL_COOLDOWN_SEC = 120.0
+_fail_cooldown_until: float = 0.0
 
 log = logging.getLogger(__name__)
 
@@ -327,8 +331,9 @@ def _ai_curate_single_pass(
             ],
             scene="intraday_catalyst_editor",
             temperature=0.15,
-            max_tokens=2048,
+            max_tokens=1100,
             expected_type=dict,
+            read_timeout=36.0,
         )
     except Exception as e:
         log.warning("盘中单次采编降级至规则兜底: %s", e)
@@ -439,10 +444,14 @@ def _execute_curate_pipeline(
         "ai_pending": False,
     }
 
-    # 仅在 AI 真正成功产出时写入 30 分钟缓存与持久化记录，杜绝失败/降级结果毒化缓存
+    # 仅在 AI 真正成功产出时写入 30 分钟缓存与持久化记录；失败则触发 120s 负缓存冷却，绝不毒化缓存也不重试风暴
+    global _fail_cooldown_until
     if ai_ok:
+        _fail_cooldown_until = 0.0
         cache.set(cache_key, res, ttl=1800)
         set_setting(f"intraday_flash_last:{curve_date}", res)
+    else:
+        _fail_cooldown_until = time.monotonic() + _FAIL_COOLDOWN_SEC
     return res
 
 
@@ -459,9 +468,9 @@ def curate_intraday_flash_brief(
     force: bool = False,
     allow_sync_ai: bool = True,
 ) -> dict[str, Any]:
-    """对外统一入口：优先命中 15 分钟桶缓存；非强制模式下后台异步跑单次直出 AI，绝不阻塞首屏。"""
+    """对外统一入口：按 30 分钟桶 + 主线 + 徽章稳定缓存（移除高频抖动事件 ID），配额/负缓存保护，非强制模式后台异步。"""
     up_names = [str(x.get("name") or "") for x in (up_sectors or [])[:3] if x.get("name")]
-    candidates, _max_id, window = _collect_intraday_candidates(curve_date, snapshot_time, up_names, max_pool=25)
+    candidates, _max_id, window = _collect_intraday_candidates(curve_date, snapshot_time, up_names, max_pool=20)
     rule_badge = build_rule_verdict_badge(indices_bar, me, vp, ss)
 
     hh, mm = (snapshot_time or "15:00").split(":")[:2]
@@ -469,16 +478,42 @@ def curate_intraday_flash_brief(
         bucket_30m = f"{hh}{int(mm) // 30 * 30:02d}"
     except ValueError:
         bucket_30m = "1500"
-    # Phase 1 稳定事件指纹：按 30 分钟桶 + 领涨第一主线 + Top6 候选事件指纹缓存，避免盘中小幅轮动频繁击穿重烧 Token
+    # 稳定 30 分钟桶指纹：移除随电报每 2 分钟跳变的 top_event_fp，杜绝缓存击穿与重复调用
     lead_sec = up_names[0] if up_names else "none"
-    top_event_fp = "_".join(str(c["id"]) for c in candidates[:6])
-    cache_key = f"intraday:curated_flash:v5:{curve_date}:{bucket_30m}:{lead_sec}:{rule_badge['bg']}:{top_event_fp}"
+    cache_key = f"intraday:curated_flash:v6:{curve_date}:{bucket_30m}:{lead_sec}:{rule_badge['bg']}"
     if not force:
         cached_res = cache.get(cache_key)
         if isinstance(cached_res, dict) and "catalysts" in cached_res and "verdict_badge" in cached_res:
             return cached_res
 
+    last_valid = get_setting(f"intraday_flash_last:{curve_date}")
+
+    # 失败负缓存冷却期或当日自动配额已耗尽：直接返回最近一次健康快照，0 LLM 消耗
+    if not force:
+        if time.monotonic() < _fail_cooldown_until:
+            if isinstance(last_valid, dict) and "catalysts" in last_valid:
+                return {**last_valid, "verdict_badge": rule_badge, "ai_pending": False}
+            return {
+                "window": f"{window[0]} ~ {window[1]}",
+                "verdict_badge": rule_badge,
+                "catalysts": [],
+                "fallback_note": f"截至 {snapshot_time}，盘面以场内资金结构轮动为主（AI 归因冷却中）。",
+                "ai_pending": False,
+            }
+        if not llm.check_scene_daily_quota("intraday_catalyst_editor", is_manual=False, consume=False):
+            if isinstance(last_valid, dict) and "catalysts" in last_valid:
+                return {**last_valid, "verdict_badge": rule_badge, "ai_pending": False}
+            return {
+                "window": f"{window[0]} ~ {window[1]}",
+                "verdict_badge": rule_badge,
+                "catalysts": [],
+                "fallback_note": f"截至 {snapshot_time}，今日自动归因配额已达上限，盘面以规则看板为准（可手动刷新）。",
+                "ai_pending": False,
+            }
+
     if allow_sync_ai or not llm.available(scene="intraday_catalyst_editor"):
+        if llm.available(scene="intraday_catalyst_editor"):
+            llm.check_scene_daily_quota("intraday_catalyst_editor", is_manual=force, consume=True)
         return _execute_curate_pipeline(
             curve_date, snapshot_time, candidates, window, rule_badge,
             indices_bar, me, vp, ss, up_sectors, down_sectors, limit, cache_key,
@@ -490,6 +525,8 @@ def curate_intraday_flash_brief(
             _inflight_keys.add(cache_key)
 
     if should_spawn:
+        llm.check_scene_daily_quota("intraday_catalyst_editor", is_manual=force, consume=True)
+
         def _bg() -> None:
             try:
                 _execute_curate_pipeline(
@@ -504,7 +541,6 @@ def curate_intraday_flash_brief(
 
         threading.Thread(target=_bg, daemon=True).start()
 
-    last_valid = get_setting(f"intraday_flash_last:{curve_date}")
     if isinstance(last_valid, dict) and "catalysts" in last_valid:
         return {**last_valid, "verdict_badge": rule_badge, "ai_pending": True}
 

@@ -32,7 +32,7 @@ from .stock_data_guard import (
     is_cacheable_stock_payload,
     sanitize_and_audit_stock_item,
 )
-from .stock_deep_fundamentals import get_stock_deep_fundamentals
+from .stock_deep_fundamentals import get_stock_deep_fundamentals, recent_industry_rollup
 from .stock_research_analytics import (
     build_advisor_qa_ammo,
     build_sector_pk_summary,
@@ -164,13 +164,19 @@ def _fetch_a_valuation_history_stats(code: str) -> dict[str, Any]:
     return cache.cached(f"research:a_val_hist_v1:{c}:{day_key}", ttl=43200, fn=_load) or {}
 
 
-def _fetch_a_fundamental_and_trends(code: str, quote: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+def _fetch_a_fundamental_and_trends(
+    code: str, quote: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], pd.DataFrame | None]:
     """单次拉取同花顺财务摘要 + 一致预期 EPS，同时产出最新财报指标与近 3~4 期趋势（消除重复请求，效率翻倍）。"""
     c = str(code).zfill(6)
     q = quote or {}
     day_key = datetime.now().strftime("%Y-%m-%d")
 
+    # 只在当前股票的一次计算内传递原表，缓存命中时不伪造原始预测。
+    fresh_eps = None
+
     def _load() -> dict[str, Any]:
+        nonlocal fresh_eps
         res: dict[str, Any] = {
             "report_period": None,
             "rev_yoy": None,
@@ -215,6 +221,7 @@ def _fetch_a_fundamental_and_trends(code: str, quote: dict[str, Any] | None = No
         try:
             ep = source.consensus_eps_forecast(c)
             if ep is not None and not ep.empty and "年度" in ep.columns and "均值" in ep.columns:
+                fresh_eps = ep
                 ep_work = ep.copy()
                 ep_work["_yr_num"] = pd.to_numeric(
                     ep_work["年度"].astype(str).str.extract(r"(20\d{2})")[0],
@@ -268,7 +275,7 @@ def _fetch_a_fundamental_and_trends(code: str, quote: dict[str, Any] | None = No
         "analyst_count": fin.get("analyst_count"),
     }
     trends = fin.get("trends") or extract_a_financial_trends(None)
-    return base, trends
+    return base, trends, fresh_eps
 
 
 def _fetch_a_dividend_yield(code: str, price: float | None) -> dict[str, Any]:
@@ -534,6 +541,12 @@ def _evaluate_red_flags(
     return flags
 
 
+def _source_workers(a_count: int) -> int:
+    # 单股原上限 6。最多 8 只并行、每只至多 8 个源，两轮调度即可覆盖整批。
+    # 纯港股不会向此池提交任务，ThreadPoolExecutor 按需创建线程。
+    return max(1, min(a_count * 6, 32))
+
+
 def analyze_client_stock_list(
     raw_text: str,
     force: bool = False,
@@ -569,6 +582,7 @@ def analyze_client_stock_list(
             log.debug("A 股批量行情跳过: %s", e)
 
     hk_quotes = _fetch_hk_quotes(hk_codes) if hk_codes else {}
+    industry_rollup = recent_industry_rollup() if a_codes else None
     day_key = datetime.now().strftime("%Y-%m-%d")
 
     def _process_one(idx: int, t: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -579,6 +593,7 @@ def analyze_client_stock_list(
         user_asm = saved_assumptions.get(canonical.upper()) or {}
         base_cache_key = f"research:stock_base_v6:{canonical}:{day_key}"
 
+        fresh_eps = None
         cached_payload = None if force else cache.get(base_cache_key)
         if isinstance(cached_payload, dict):
             item = dict(cached_payload)
@@ -596,7 +611,7 @@ def analyze_client_stock_list(
         elif market == "A":
             q = a_quotes.get(code) or {}
             try:
-                base, trends = _fetch_a_fundamental_and_trends(code, q)
+                base, trends, fresh_eps = _fetch_a_fundamental_and_trends(code, q)
             except Exception as e:  # noqa: BLE001
                 log.warning("A股基本面 %s 降级为行情快照: %s", canonical, e)
                 trends = extract_a_financial_trends(None)
@@ -685,6 +700,10 @@ def analyze_client_stock_list(
                     val_anchors=val_anchors,
                     trends=trends,
                     force=force,
+                    fresh_eps=fresh_eps,
+                    source_pool=source_pool,
+                    financial_period=item.get("report_period"),
+                    industry_rollup=industry_rollup,
                 )
                 unlock_info = (deep_fundamentals.get("three_stmt_audit") or {}).get("unlocks") or {}
                 if unlock_info.get("has_upcoming_6m"):
@@ -713,7 +732,11 @@ def analyze_client_stock_list(
         }
 
     indexed_items: list[tuple[int, dict[str, Any]]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    # 全批股票共享有界数据源线程池。外层与叶子任务分池，避免互相等待。
+    with (
+        concurrent.futures.ThreadPoolExecutor(max_workers=_source_workers(len(a_codes)), thread_name_prefix="f10") as source_pool,
+        concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="research") as pool,
+    ):
         fut_map = {pool.submit(_process_one, idx, t): (idx, t) for idx, t in enumerate(targets)}
         for f, (idx, t) in fut_map.items():
             try:
