@@ -468,7 +468,7 @@ def curate_intraday_flash_brief(
     force: bool = False,
     allow_sync_ai: bool = True,
 ) -> dict[str, Any]:
-    """对外统一入口：按 30 分钟桶 + 主线 + 徽章稳定缓存（移除高频抖动事件 ID），配额/负缓存保护，非强制模式后台异步。"""
+    """对外统一入口：按 30 分钟桶 + 主线 + 徽章 + 最新 P1 快讯 ID 稳定缓存，普通 P2 不击穿缓存、突发 P1 及时刷新。"""
     up_names = [str(x.get("name") or "") for x in (up_sectors or [])[:3] if x.get("name")]
     candidates, _max_id, window = _collect_intraday_candidates(curve_date, snapshot_time, up_names, max_pool=20)
     rule_badge = build_rule_verdict_badge(indices_bar, me, vp, ss)
@@ -478,9 +478,10 @@ def curate_intraday_flash_brief(
         bucket_30m = f"{hh}{int(mm) // 30 * 30:02d}"
     except ValueError:
         bucket_30m = "1500"
-    # 稳定 30 分钟桶指纹：移除随电报每 2 分钟跳变的 top_event_fp，杜绝缓存击穿与重复调用
+    # 稳定 30 分钟桶指纹：普通 P2 电报不击穿缓存，仅在窗口内出现新 P1 重磅快讯时刷新归因
     lead_sec = up_names[0] if up_names else "none"
-    cache_key = f"intraday:curated_flash:v6:{curve_date}:{bucket_30m}:{lead_sec}:{rule_badge['bg']}"
+    max_p1_id = max((int(c["id"]) for c in candidates if c.get("level") == "P1"), default=0)
+    cache_key = f"intraday:curated_flash:v7:{curve_date}:{bucket_30m}:{lead_sec}:{rule_badge['bg']}:p1_{max_p1_id}"
     if not force:
         cached_res = cache.get(cache_key)
         if isinstance(cached_res, dict) and "catalysts" in cached_res and "verdict_badge" in cached_res:

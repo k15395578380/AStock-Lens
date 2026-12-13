@@ -272,9 +272,9 @@ def _load_intraday_turning_points(date_str: str) -> list[dict[str, Any]]:
 def _cluster_and_align_news(
     all_clean: list[dict[str, Any]],
     date_str: str,
-    max_clusters: int = 18,
+    max_clusters: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """本地零 Token 事件聚类 + 盘中分时拐点时空对齐，将 60+ 原始快讯压缩为 Top 18 高信息密度事件簇。"""
+    """本地零 Token 同题事件聚类 + 盘中分时拐点时空对齐；默认保留全时段去重事件簇不做硬截断。"""
     turning_pts = _load_intraday_turning_points(date_str)
     if not all_clean:
         return [], turning_pts
@@ -314,8 +314,11 @@ def _cluster_and_align_news(
         enriched = {**rep, "mentions": cl["mentions"], "aligned_tag": aligned_tag}
         scored.append((score, enriched))
 
-    scored.sort(key=lambda x: (-x[0], x[1]["pub_time"]))
-    picked = [x[1] for x in scored[:max_clusters]]
+    if max_clusters is not None and len(scored) > max_clusters:
+        scored.sort(key=lambda x: (-x[0], x[1]["pub_time"]))
+        picked = [x[1] for x in scored[:max_clusters]]
+    else:
+        picked = [x[1] for x in scored]
     picked.sort(key=lambda x: (str(x.get("pub_time") or ""), str(x.get("id") or "")))
     return picked, turning_pts
 
@@ -327,11 +330,11 @@ def _run_catalyst_attribution(
     ind_bottom: list[dict[str, Any]],
     market_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """执行一次真实 AI 盘面因果归因（经本地事件聚类与拐点时空对齐压缩后送入 LLM，大幅提速降本）。"""
+    """执行一次真实 AI 盘面因果归因（保留全时段去重事件簇 + 拐点时空对齐标注，仅设防爆上限）。"""
     from .scenario_tracker_service import record_review_scenarios
 
     all_clean = _load_clean_session_news(date_str)
-    sampled, turning_pts = _cluster_and_align_news(all_clean, date_str, max_clusters=18)
+    sampled, turning_pts = _cluster_and_align_news(all_clean, date_str, max_clusters=500)
     by_id = {x["id"]: x for x in sampled}
 
     idx_summary = "；".join(
@@ -371,7 +374,7 @@ def _run_catalyst_attribution(
         f"盘中拐点：{tp_str}\n"
         f"量能情绪：{stats_str}\n"
         f"领涨：{top_str or '暂无'}｜领跌：{bot_str or '暂无'}\n"
-        f"高密度聚类快讯（共 {len(news_lines)} 簇，原 {len(all_clean)} 条）：\n"
+        f"全时段去重聚类快讯（共 {len(news_lines)} 簇，原 {len(all_clean)} 条）：\n"
         + ("\n".join(news_lines) if news_lines else "（当日暂无快讯记录）")
     )
 
