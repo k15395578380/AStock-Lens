@@ -554,7 +554,7 @@ def compute_macro_regime_snapshot() -> dict[str, Any]:
         erp_pct5=erp_pct_5y,
         pmi=mfg_pmi,
         exports_yoy=exp_actual,
-        m1_m2=m_scissors,
+        m1_m2=m_scis,
     )
 
     return clean_json({
