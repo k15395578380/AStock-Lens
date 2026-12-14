@@ -16,8 +16,16 @@ import pandas as pd
 
 
 def clean_json(obj: Any) -> Any:
-    if obj is None:
-        return None
+    # Native scalars dominate daily series. Keep numpy subclasses on the conversion path.
+    t = type(obj)
+    if obj is None or t is str or t is int or t is bool:
+        return obj
+    if t is float:
+        return obj if math.isfinite(obj) else None
+    if t is list:
+        return [clean_json(x) for x in obj]
+    if t is dict:
+        return {str(k): clean_json(v) for k, v in obj.items()}
     if isinstance(obj, bool):
         return obj
     if isinstance(obj, (np.bool_,)):

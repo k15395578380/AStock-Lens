@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -23,6 +24,7 @@ import httpx
 from sqlalchemy import desc, func, select
 
 from ..db import AIUsage, SessionLocal, get_setting, set_setting
+from . import cache
 from .http_pool import create_ephemeral_http_client, get_http_client
 from .utils import extract_json_safely
 
@@ -36,6 +38,64 @@ CIRCUIT_COOLDOWN_SEC = 300.0
 CIRCUIT_LONG_COOLDOWN_SEC = 1800.0
 _CIRCUIT_LOCK = threading.Lock()
 _CIRCUIT_STATE: dict[str, dict[str, Any]] = {}
+
+# Phase 2: 热路径配置与月度花费内存短缓存 + 确定性 Prompt 本地缓存 + 并发 Single-Flight 去重
+_RUNTIME_CACHE_LOCK = threading.Lock()
+_CFG_MEM_CACHE: dict[str, Any] = {"ts": 0.0, "val": None}
+_MONTH_COST_MEM_CACHE: dict[str, Any] = {"ts": 0.0, "month": "", "val": 0.0}
+_CFG_MEM_TTL = 5.0
+_MONTH_COST_MEM_TTL = 15.0
+
+_LLM_CACHE_PREFIX = "llm:resp_v1:"
+_LLM_DEFAULT_JSON_CACHE_TTL = 1800.0
+_LLM_INFLIGHT_LOCK = threading.Lock()
+_LLM_INFLIGHT: dict[str, dict[str, Any]] = {}
+_LLM_CACHE_STATS_LOCK = threading.Lock()
+_LLM_CACHE_STATS: dict[str, Any] = {
+    "cache_hits": 0,
+    "singleflight_hits": 0,
+    "saved_prompt_tokens": 0,
+    "saved_completion_tokens": 0,
+    "saved_cost_cny": 0.0,
+}
+
+
+def invalidate_llm_runtime_caches() -> None:
+    """立即清空配置与月度花费内存短缓存（配置变更或测试切库时调用）。"""
+    with _RUNTIME_CACHE_LOCK:
+        _CFG_MEM_CACHE["ts"] = 0.0
+        _CFG_MEM_CACHE["val"] = None
+        _MONTH_COST_MEM_CACHE["ts"] = 0.0
+        _MONTH_COST_MEM_CACHE["month"] = ""
+        _MONTH_COST_MEM_CACHE["val"] = 0.0
+
+
+def invalidate_llm_prompt_cache() -> int:
+    """清空本地 LLM Prompt 响应缓存。"""
+    return cache.invalidate_prefix(_LLM_CACHE_PREFIX)
+
+
+def get_llm_cache_stats() -> dict[str, Any]:
+    with _LLM_CACHE_STATS_LOCK:
+        return {
+            "cache_hits": int(_LLM_CACHE_STATS["cache_hits"]),
+            "singleflight_hits": int(_LLM_CACHE_STATS["singleflight_hits"]),
+            "saved_calls": int(_LLM_CACHE_STATS["cache_hits"]) + int(_LLM_CACHE_STATS["singleflight_hits"]),
+            "saved_prompt_tokens": int(_LLM_CACHE_STATS["saved_prompt_tokens"]),
+            "saved_completion_tokens": int(_LLM_CACHE_STATS["saved_completion_tokens"]),
+            "saved_cost_cny": round(float(_LLM_CACHE_STATS["saved_cost_cny"]), 4),
+        }
+
+
+def _record_llm_cache_hit(kind: str, entry: dict[str, Any]) -> None:
+    with _LLM_CACHE_STATS_LOCK:
+        if kind == "singleflight":
+            _LLM_CACHE_STATS["singleflight_hits"] += 1
+        else:
+            _LLM_CACHE_STATS["cache_hits"] += 1
+        _LLM_CACHE_STATS["saved_prompt_tokens"] += int(entry.get("prompt_tokens") or 0)
+        _LLM_CACHE_STATS["saved_completion_tokens"] += int(entry.get("completion_tokens") or 0)
+        _LLM_CACHE_STATS["saved_cost_cny"] = float(_LLM_CACHE_STATS["saved_cost_cny"]) + float(entry.get("cost_cny") or 0.0)
 
 # 场景级每日自动调用配额（防止异常轮询/休市日空转烧钱；人工点击 force/manual 不受此限制）
 SCENE_DAILY_AUTO_LIMITS: dict[str, int] = {
@@ -219,9 +279,15 @@ SCENE_TO_GROUP: dict[str, str] = {
     "market_review": "market_review",
     "review_catalyst": "market_review",
     "policy_digest": "market_review",
+    "periodic_weekly_report": "market_review",
+    "periodic_monthly_report": "market_review",
+    "periodic_annual_report": "market_review",
+    "client_multi_channel": "market_review",
     # 4. 行业与主题透视
     "sector_lens": "sector_lens",
     "sector_lens_insight": "sector_lens",
+    "stock_deep_digest": "sector_lens",
+    "ipo_radar_digest": "morning_brief",
 }
 
 # AI 费用审计明细展示名
@@ -235,7 +301,13 @@ SCENE_DISPLAY_NAMES: dict[str, str] = {
     "intraday_catalyst_editor": "盘中看盘 · 催化精选",
     "review_catalyst": "盘后复盘 · 盘面催化归因",
     "policy_digest": "盘后复盘 · 政策资讯摘要",
+    "periodic_weekly_report": "周期研报 · 周报",
+    "periodic_monthly_report": "周期研报 · 月报",
+    "periodic_annual_report": "周期研报 · 年报",
+    "client_multi_channel": "对客写作 · 三渠道改写",
     "sector_lens_insight": "行业与主题透视 · 对比提炼",
+    "stock_deep_digest": "个股研究 · 护城河与对客底稿",
+    "ipo_radar_digest": "打新雷达 · 周报提醒",
     "connectivity_test": "连通性测试",
 }
 
@@ -407,43 +479,57 @@ def _compute_retry_wait(headers: Any, body_text: str, attempt: int) -> float:
 
 
 def get_llm_config(masked: bool = False) -> dict[str, Any]:
-    saved = get_setting("llm", {}) or {}
-    providers: dict[str, dict[str, Any]] = {}
-    for k, v in DEFAULT_PROVIDERS.items():
-        p = dict(v)
-        saved_p = (saved.get("providers", {}) or {}).get(k, {}) or {}
-        for kk, vv in saved_p.items():
-            if vv is not None:
-                p[kk] = vv
-        p["prefer_stream"] = bool(p.get("prefer_stream", k == "custom"))
-        pm = str(p.get("proxy_mode") or v.get("proxy_mode", "auto")).strip()
-        p["proxy_mode"] = pm if pm in VALID_PROXY_MODES else str(v.get("proxy_mode", "auto"))
-        raw_key = str(p.get("api_key") or "")
-        p["has_key"] = bool(raw_key.strip())
-        p["ready"] = _provider_is_ready(p)
-        if masked:
-            p["api_key"] = mask_key(raw_key)
-        providers[k] = p
+    now = time.monotonic()
+    base_cfg: dict[str, Any] | None = None
+    with _RUNTIME_CACHE_LOCK:
+        if _CFG_MEM_CACHE["val"] is not None and (now - float(_CFG_MEM_CACHE["ts"])) < _CFG_MEM_TTL:
+            base_cfg = _CFG_MEM_CACHE["val"]
 
-    raw_scenes = dict(saved.get("scene_models") or {})
-    raw_scenes.pop("stock_analysis", None)
-    clean_scenes: dict[str, str] = {}
-    for sk in SCENES:
-        val = str(raw_scenes.get(sk) or "").strip()
-        if val:
-            clean_scenes[sk] = val
+    if base_cfg is None:
+        saved = get_setting("llm", {}) or {}
+        providers: dict[str, dict[str, Any]] = {}
+        for k, v in DEFAULT_PROVIDERS.items():
+            p = dict(v)
+            saved_p = (saved.get("providers", {}) or {}).get(k, {}) or {}
+            for kk, vv in saved_p.items():
+                if vv is not None:
+                    p[kk] = vv
+            p["prefer_stream"] = bool(p.get("prefer_stream", k == "custom"))
+            pm = str(p.get("proxy_mode") or v.get("proxy_mode", "auto")).strip()
+            p["proxy_mode"] = pm if pm in VALID_PROXY_MODES else str(v.get("proxy_mode", "auto"))
+            raw_key = str(p.get("api_key") or "")
+            p["has_key"] = bool(raw_key.strip())
+            p["ready"] = _provider_is_ready(p)
+            providers[k] = p
 
-    return {
-        "providers": providers,
-        "default_provider": saved.get("default_provider", "deepseek"),
-        "fallback_provider": saved.get("fallback_provider", "auto"),
-        "auto_fallback_on_free": bool(saved.get("auto_fallback_on_free", True)),
-        "scene_models": clean_scenes,
-        "monthly_budget": float(saved.get("monthly_budget", 150.0)),
-        "auto_review_ai": bool(saved.get("auto_review_ai", True)),
-        "proxy": saved.get("proxy", ""),
-        "scenes": SCENES,
-    }
+        raw_scenes = dict(saved.get("scene_models") or {})
+        raw_scenes.pop("stock_analysis", None)
+        clean_scenes: dict[str, str] = {}
+        for sk in SCENES:
+            val = str(raw_scenes.get(sk) or "").strip()
+            if val:
+                clean_scenes[sk] = val
+
+        base_cfg = {
+            "providers": providers,
+            "default_provider": saved.get("default_provider", "deepseek"),
+            "fallback_provider": saved.get("fallback_provider", "auto"),
+            "auto_fallback_on_free": bool(saved.get("auto_fallback_on_free", True)),
+            "scene_models": clean_scenes,
+            "monthly_budget": float(saved.get("monthly_budget", 150.0)),
+            "auto_review_ai": bool(saved.get("auto_review_ai", True)),
+            "proxy": saved.get("proxy", ""),
+            "scenes": SCENES,
+        }
+        with _RUNTIME_CACHE_LOCK:
+            _CFG_MEM_CACHE["val"] = base_cfg
+            _CFG_MEM_CACHE["ts"] = now
+
+    out = copy.deepcopy(base_cfg)
+    if masked:
+        for p in out["providers"].values():
+            p["api_key"] = mask_key(str(p.get("api_key") or ""))
+    return out
 
 
 def save_llm_config(payload: dict[str, Any]) -> dict[str, Any]:
@@ -492,6 +578,7 @@ def save_llm_config(payload: dict[str, Any]) -> dict[str, Any]:
         "proxy": str(payload.get("proxy", current["proxy"]) or "").strip(),
     }
     set_setting("llm", to_save)
+    invalidate_llm_runtime_caches()
     # 保存配置后重置熔断器，让新配置立即可用
     with _CIRCUIT_LOCK:
         _CIRCUIT_STATE.clear()
@@ -499,10 +586,24 @@ def save_llm_config(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def month_cost() -> float:
-    start = datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    now_dt = datetime.now()
+    month_key = now_dt.strftime("%Y-%m")
+    now_mono = time.monotonic()
+    with _RUNTIME_CACHE_LOCK:
+        if (
+            _MONTH_COST_MEM_CACHE["month"] == month_key
+            and (now_mono - float(_MONTH_COST_MEM_CACHE["ts"])) < _MONTH_COST_MEM_TTL
+        ):
+            return round(float(_MONTH_COST_MEM_CACHE["val"]), 4)
+    start = now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     with SessionLocal() as s:
         v = s.execute(select(func.coalesce(func.sum(AIUsage.cost_cny), 0.0)).where(AIUsage.ts >= start)).scalar()
-    return round(float(v or 0.0), 4)
+    cost = round(float(v or 0.0), 4)
+    with _RUNTIME_CACHE_LOCK:
+        _MONTH_COST_MEM_CACHE["month"] = month_key
+        _MONTH_COST_MEM_CACHE["val"] = cost
+        _MONTH_COST_MEM_CACHE["ts"] = now_mono
+    return cost
 
 
 def get_usage_summary(limit: int = 30) -> dict[str, Any]:
@@ -601,6 +702,7 @@ def get_usage_summary(limit: int = 30) -> dict[str, Any]:
         "month_ok_calls": ok_calls,
         "month_downgraded_calls": month_downgraded_calls,
         "circuit_breakers": get_circuit_breakers_snapshot(),
+        "prompt_cache": get_llm_cache_stats(),
         "by_module": by_module,
         "recent_logs": logs,
     }
@@ -634,10 +736,16 @@ def _elapsed_ms(usage: AIUsage) -> int:
 
 def _record_usage(usage: AIUsage) -> None:
     try:
+        cost_val = float(usage.cost_cny or 0.0)
         with SessionLocal() as s:
             usage.elapsed_ms = _elapsed_ms(usage)
             s.add(usage)
             s.commit()
+        if cost_val > 0:
+            month_key = datetime.now().strftime("%Y-%m")
+            with _RUNTIME_CACHE_LOCK:
+                if _MONTH_COST_MEM_CACHE["month"] == month_key:
+                    _MONTH_COST_MEM_CACHE["val"] = float(_MONTH_COST_MEM_CACHE["val"]) + cost_val
     except Exception as e:
         log.debug("写入 AIUsage 审计记录失败: %s", e)
 
@@ -847,6 +955,24 @@ def _invoke_provider_once(
     return content, int(u.get("prompt_tokens", 0)), int(u.get("completion_tokens", 0)), actual_model
 
 
+def _make_prompt_digest(
+    scene: str,
+    provider_key: str,
+    model_id: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+    max_tokens: int | None,
+    response_format: dict[str, str] | None,
+) -> str:
+    payload = json.dumps(
+        [scene, provider_key, model_id, messages, round(float(temperature), 3), max_tokens, response_format],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.blake2b(payload.encode("utf-8"), digest_size=16).hexdigest()
+
+
 def chat(
     messages: list[dict[str, str]],
     scene: str = "general",
@@ -855,12 +981,15 @@ def chat(
     max_tokens: int | None = None,
     response_format: dict[str, str] | None = None,
     read_timeout: float = 90.0,
+    cache_ttl: float = 0.0,
+    bypass_cache: bool = False,
 ) -> tuple[str, str]:
     """调用大模型并返回 (回复文本, 模型展示名)。
     - 通道级代理分流 + 短保活抗僵尸连接；
     - 熔断冷却期内 0ms 瞬切备用通道；
     - 遇连接重置/代理瞬断自动切换一次性新套接字快速重试；
-    - 首包识别 :free / monk-batch / muse-ember 降级 0 Token 秒断并熔断 30 分钟。
+    - 首包识别 :free / monk-batch / muse-ember 降级 0 Token 秒断并熔断 30 分钟；
+    - Phase 2：支持确定性本地 Prompt 缓存（cache_ttl > 0）、并发 Single-Flight 去重与 finish_reason=length 自动扩容恢复。
     """
     cfg = get_llm_config(masked=False)
     cur_cost = month_cost()
@@ -886,148 +1015,216 @@ def chat(
         if fb_k not in candidates:
             candidates.append(fb_k)
 
+    # 计算本次请求的首选指纹，用于本地 Prompt 缓存与并发 Single-Flight 去重
+    first_prov = candidates[0]
+    _, first_model_id, _ = _resolve_model_id(first_prov, cfg["providers"][first_prov])
+    req_digest = _make_prompt_digest(scene, first_prov, first_model_id, messages, temperature, max_tokens, response_format)
+    cache_key = f"{_LLM_CACHE_PREFIX}{req_digest}"
+    use_prompt_cache = bool(cache_ttl > 0 and not bypass_cache and scene != "connectivity_test")
+
+    if use_prompt_cache:
+        hit = cache.get(cache_key)
+        if isinstance(hit, dict) and hit.get("content") and hit.get("tag"):
+            _record_llm_cache_hit("cache", hit)
+            return str(hit["content"]), str(hit["tag"])
+
+    # 并发 Single-Flight：同一输入正在上游请求时，后续线程直接等待首个结果，避免重复计费
+    flight_entry: dict[str, Any] | None = None
+    is_flight_owner = False
+    if scene != "connectivity_test":
+        with _LLM_INFLIGHT_LOCK:
+            existing = _LLM_INFLIGHT.get(req_digest)
+            if existing is not None:
+                flight_entry = existing
+            else:
+                flight_entry = {"event": threading.Event(), "result": None, "error": None, "meta": {}}
+                _LLM_INFLIGHT[req_digest] = flight_entry
+                is_flight_owner = True
+
+    if flight_entry is not None and not is_flight_owner:
+        flight_entry["event"].wait(timeout=max(read_timeout + 10.0, 30.0))
+        if flight_entry.get("result") is not None:
+            _record_llm_cache_hit("singleflight", flight_entry.get("meta") or {})
+            return flight_entry["result"]
+        if flight_entry.get("error") is not None:
+            raise flight_entry["error"]
+
     auto_fb_on_free = bool(cfg.get("auto_fallback_on_free", True))
     global_proxy = str(cfg.get("proxy") or "").strip()
     errors: list[str] = []
 
-    for idx, prov_key in enumerate(candidates):
-        p = cfg["providers"][prov_key]
-        _, model_id, _ = _resolve_model_id(prov_key, p)
-        has_next = idx < len(candidates) - 1
+    try:
+        for idx, prov_key in enumerate(candidates):
+            p = cfg["providers"][prov_key]
+            _, model_id, _ = _resolve_model_id(prov_key, p)
+            has_next = idx < len(candidates) - 1
 
-        # 熔断器快速跳过：若存在备用通道且当前通道正处于冷却期，0ms 瞬切备用（显式测试指定 provider 时不跳过）
-        if provider is None and has_next:
-            rem_cd = _circuit_remaining_sec(prov_key)
-            if rem_cd > 0:
-                log.info("通道 %s 处于熔断冷却期（剩余 %.0fs），0ms 直切备用通道 %s", prov_key, rem_cd, candidates[idx + 1])
-                continue
+            # 熔断器快速跳过：若存在备用通道且当前通道正处于冷却期，0ms 瞬切备用（显式测试指定 provider 时不跳过）
+            if provider is None and has_next:
+                rem_cd = _circuit_remaining_sec(prov_key)
+                if rem_cd > 0:
+                    log.info("通道 %s 处于熔断冷却期（剩余 %.0fs），0ms 直切备用通道 %s", prov_key, rem_cd, candidates[idx + 1])
+                    continue
 
-        max_attempts = 2 if has_next else 3
-        usage = _start_usage(scene, prov_key, model_id, messages, temperature, max_tokens, response_format)
-        use_ephemeral = (prov_key == "custom")
-        force_sys_proxy = False
-        should_abort_free = bool(auto_fb_on_free and has_next)
+            max_attempts = 2 if has_next else 3
+            usage = _start_usage(scene, prov_key, model_id, messages, temperature, max_tokens, response_format)
+            use_ephemeral = (prov_key == "custom")
+            force_sys_proxy = False
+            should_abort_free = bool(auto_fb_on_free and has_next)
+            cur_max_tokens = max_tokens
+            bumped_for_length = False
 
-        for attempt in range(max_attempts):
-            usage.attempts = attempt + 1
-            proxy_url, trust_env = _resolve_proxy_params(prov_key, p, global_proxy, force_system_proxy=force_sys_proxy)
-            ephemeral_cli: httpx.Client | None = None
-            try:
-                if use_ephemeral:
-                    ephemeral_cli = create_ephemeral_http_client(proxy=proxy_url, trust_env=trust_env, timeout=read_timeout)
-                    req_client = ephemeral_cli
-                else:
-                    req_client = get_http_client(proxy=proxy_url, trust_env=trust_env)
+            for attempt in range(max_attempts):
+                usage.attempts = attempt + 1
+                proxy_url, trust_env = _resolve_proxy_params(prov_key, p, global_proxy, force_system_proxy=force_sys_proxy)
+                ephemeral_cli: httpx.Client | None = None
+                try:
+                    if use_ephemeral:
+                        ephemeral_cli = create_ephemeral_http_client(proxy=proxy_url, trust_env=trust_env, timeout=read_timeout)
+                        req_client = ephemeral_cli
+                    else:
+                        req_client = get_http_client(proxy=proxy_url, trust_env=trust_env)
 
-                content, in_tok, out_tok, actual_model = _invoke_provider_once(
-                    client=req_client,
-                    provider_key=prov_key,
-                    p=p,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    response_format=response_format,
-                    abort_on_free=should_abort_free,
-                    read_timeout=read_timeout,
-                )
-                usage.model = actual_model
-                usage.prompt_tokens = in_tok
-                usage.completion_tokens = out_tok
-                usage.cost_cny = (
-                    in_tok * float(p.get("price_in", 0.0))
-                    + out_tok * float(p.get("price_out", 0.0))
-                ) / 1e6
+                    content, in_tok, out_tok, actual_model = _invoke_provider_once(
+                        client=req_client,
+                        provider_key=prov_key,
+                        p=p,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=cur_max_tokens,
+                        response_format=response_format,
+                        abort_on_free=should_abort_free,
+                        read_timeout=read_timeout,
+                    )
+                    usage.model = actual_model
+                    usage.prompt_tokens = in_tok
+                    usage.completion_tokens = out_tok
+                    cost_cny = (
+                        in_tok * float(p.get("price_in", 0.0))
+                        + out_tok * float(p.get("price_out", 0.0))
+                    ) / 1e6
+                    usage.cost_cny = cost_cny
 
-                if should_abort_free and is_downgraded_free_model(actual_model):
-                    err_msg = f"通道 {prov_key} 被静默降级至免费模型 {actual_model}，已熔断 30 分钟并切换备用通道 {candidates[idx + 1]}"
+                    if should_abort_free and is_downgraded_free_model(actual_model):
+                        err_msg = f"通道 {prov_key} 被静默降级至免费模型 {actual_model}，已熔断 30 分钟并切换备用通道 {candidates[idx + 1]}"
+                        _record_circuit_failure(prov_key, err_msg, severe=True)
+                        usage.ok = 0
+                        usage.error = err_msg[:500]
+                        _record_usage(usage)
+                        errors.append(err_msg)
+                        log.warning(err_msg)
+                        break
+
+                    _record_circuit_success(prov_key)
+                    usage.ok = 1
+                    _record_usage(usage)
+                    tag = f"{p['label'].split('（')[0]}/{actual_model}"
+                    if idx > 0:
+                        log.info("场景 %s 已成功通过备用通道 %s 完成兜底", scene, tag)
+                    cache_meta = {
+                        "content": content,
+                        "tag": tag,
+                        "prompt_tokens": in_tok,
+                        "completion_tokens": out_tok,
+                        "cost_cny": cost_cny,
+                    }
+                    if use_prompt_cache and not is_downgraded_free_model(actual_model):
+                        cache.set(cache_key, cache_meta, ttl=float(cache_ttl))
+                    if is_flight_owner and flight_entry is not None:
+                        flight_entry["result"] = (content, tag)
+                        flight_entry["meta"] = cache_meta
+                    return content, tag
+                except _DowngradedFreeModelError as e:
+                    err_msg = f"通道 {prov_key} 首包命中降级模型 {e.actual_model}，已 0 Token 秒断并熔断 30 分钟"
                     _record_circuit_failure(prov_key, err_msg, severe=True)
+                    usage.model = e.actual_model
+                    usage.prompt_tokens = 0
+                    usage.completion_tokens = 0
+                    usage.cost_cny = 0.0
                     usage.ok = 0
                     usage.error = err_msg[:500]
                     _record_usage(usage)
                     errors.append(err_msg)
                     log.warning(err_msg)
                     break
+                except _RetryableProviderError as e:
+                    if attempt + 1 < max_attempts:
+                        wait_sec = _compute_retry_wait(e.headers, e.body_text, attempt)
+                        log.warning("通道 %s 瞬时繁忙/限流（第 %d/%d 次），%.1fs 后重试: %s", prov_key, attempt + 1, max_attempts, wait_sec, e)
+                        time.sleep(wait_sec)
+                        continue
+                    _record_circuit_failure(prov_key, str(e))
+                    usage.ok, usage.error = 0, str(e)[:500]
+                    _record_usage(usage)
+                    errors.append(str(e))
+                    if has_next:
+                        log.warning("通道 %s 重试后仍繁忙，自动切换备用通道 %s", prov_key, candidates[idx + 1])
+                    break
+                except httpx.HTTPError as e:
+                    err_msg = f"调用 {p['label']} 网络/代理异常：{e}"
+                    if (
+                        p.get("proxy_mode") == "auto"
+                        and not global_proxy
+                        and not force_sys_proxy
+                        and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
+                    ):
+                        force_sys_proxy = True
+                    use_ephemeral = True
+                    if attempt + 1 < max_attempts:
+                        wait_sec = _compute_retry_wait(None, str(e), attempt)
+                        log.warning("通道 %s 网络/代理瞬断（第 %d/%d 次），%.1fs 后换新连接重试: %s", prov_key, attempt + 1, max_attempts, wait_sec, e)
+                        time.sleep(wait_sec)
+                        continue
+                    _record_circuit_failure(prov_key, err_msg)
+                    usage.ok, usage.error = 0, err_msg[:500]
+                    _record_usage(usage)
+                    errors.append(err_msg)
+                    if has_next:
+                        log.warning("通道 %s 网络/代理异常，自动切换备用通道 %s", prov_key, candidates[idx + 1])
+                    break
+                except LLMError as e:
+                    # 生产高频故障自愈：推理模型因 max_tokens 不足导致 finish_reason=length 空正文时，自动扩容重试 1 次
+                    if (
+                        "finish_reason=length" in str(e)
+                        and not bumped_for_length
+                        and attempt + 1 < max_attempts
+                    ):
+                        bumped_for_length = True
+                        base_tok = cur_max_tokens or 1200
+                        cur_max_tokens = min(max(int(base_tok * 1.6), 2048), 4096)
+                        log.warning("通道 %s 触发 finish_reason=length 空正文，自动扩容 max_tokens=%d 重试", prov_key, cur_max_tokens)
+                        continue
+                    usage.ok, usage.error = 0, str(e)[:500]
+                    _record_usage(usage)
+                    errors.append(str(e))
+                    if has_next:
+                        log.warning("通道 %s 调用失败，自动切换备用通道 %s: %s", prov_key, candidates[idx + 1], e)
+                    break
+                except Exception as e:  # noqa: BLE001
+                    err_msg = f"调用 {p['label']} 异常：{e}"
+                    _record_circuit_failure(prov_key, err_msg)
+                    usage.ok, usage.error = 0, err_msg[:500]
+                    _record_usage(usage)
+                    errors.append(err_msg)
+                    if has_next:
+                        log.warning("通道 %s 异常，自动切换备用通道 %s: %s", prov_key, candidates[idx + 1], e)
+                    break
+                finally:
+                    if ephemeral_cli is not None:
+                        try:
+                            ephemeral_cli.close()
+                        except Exception:
+                            pass
 
-                _record_circuit_success(prov_key)
-                usage.ok = 1
-                _record_usage(usage)
-                tag = f"{p['label'].split('（')[0]}/{actual_model}"
-                if idx > 0:
-                    log.info("场景 %s 已成功通过备用通道 %s 完成兜底", scene, tag)
-                return content, tag
-            except _DowngradedFreeModelError as e:
-                err_msg = f"通道 {prov_key} 首包命中降级模型 {e.actual_model}，已 0 Token 秒断并熔断 30 分钟"
-                _record_circuit_failure(prov_key, err_msg, severe=True)
-                usage.model = e.actual_model
-                usage.prompt_tokens = 0
-                usage.completion_tokens = 0
-                usage.cost_cny = 0.0
-                usage.ok = 0
-                usage.error = err_msg[:500]
-                _record_usage(usage)
-                errors.append(err_msg)
-                log.warning(err_msg)
-                break
-            except _RetryableProviderError as e:
-                if attempt + 1 < max_attempts:
-                    wait_sec = _compute_retry_wait(e.headers, e.body_text, attempt)
-                    log.warning("通道 %s 瞬时繁忙/限流（第 %d/%d 次），%.1fs 后重试: %s", prov_key, attempt + 1, max_attempts, wait_sec, e)
-                    time.sleep(wait_sec)
-                    continue
-                _record_circuit_failure(prov_key, str(e))
-                usage.ok, usage.error = 0, str(e)[:500]
-                _record_usage(usage)
-                errors.append(str(e))
-                if has_next:
-                    log.warning("通道 %s 重试后仍繁忙，自动切换备用通道 %s", prov_key, candidates[idx + 1])
-                break
-            except httpx.HTTPError as e:
-                err_msg = f"调用 {p['label']} 网络/代理异常：{e}"
-                # auto 模式下若直连建连失败/超时，下一次重试自动尝试跟随系统代理；若是断连/重置则强制换全新套接字
-                if (
-                    p.get("proxy_mode") == "auto"
-                    and not global_proxy
-                    and not force_sys_proxy
-                    and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
-                ):
-                    force_sys_proxy = True
-                use_ephemeral = True
-                if attempt + 1 < max_attempts:
-                    wait_sec = _compute_retry_wait(None, str(e), attempt)
-                    log.warning("通道 %s 网络/代理瞬断（第 %d/%d 次），%.1fs 后换新连接重试: %s", prov_key, attempt + 1, max_attempts, wait_sec, e)
-                    time.sleep(wait_sec)
-                    continue
-                _record_circuit_failure(prov_key, err_msg)
-                usage.ok, usage.error = 0, err_msg[:500]
-                _record_usage(usage)
-                errors.append(err_msg)
-                if has_next:
-                    log.warning("通道 %s 网络/代理异常，自动切换备用通道 %s", prov_key, candidates[idx + 1])
-                break
-            except LLMError as e:
-                usage.ok, usage.error = 0, str(e)[:500]
-                _record_usage(usage)
-                errors.append(str(e))
-                if has_next:
-                    log.warning("通道 %s 调用失败，自动切换备用通道 %s: %s", prov_key, candidates[idx + 1], e)
-                break
-            except Exception as e:  # noqa: BLE001
-                err_msg = f"调用 {p['label']} 异常：{e}"
-                _record_circuit_failure(prov_key, err_msg)
-                usage.ok, usage.error = 0, err_msg[:500]
-                _record_usage(usage)
-                errors.append(err_msg)
-                if has_next:
-                    log.warning("通道 %s 异常，自动切换备用通道 %s: %s", prov_key, candidates[idx + 1], e)
-                break
-            finally:
-                if ephemeral_cli is not None:
-                    try:
-                        ephemeral_cli.close()
-                    except Exception:
-                        pass
-
-    raise LLMError("；".join(errors) if errors else "AI 模型调用失败，请检查系统设置。")
+        final_err = LLMError("；".join(errors) if errors else "AI 模型调用失败，请检查系统设置。")
+        if is_flight_owner and flight_entry is not None:
+            flight_entry["error"] = final_err
+        raise final_err
+    finally:
+        if is_flight_owner and flight_entry is not None:
+            with _LLM_INFLIGHT_LOCK:
+                _LLM_INFLIGHT.pop(req_digest, None)
+            flight_entry["event"].set()
 
 
 def chat_json(
@@ -1038,9 +1235,16 @@ def chat_json(
     max_tokens: int | None = None,
     expected_type: type[dict] | type[list] = dict,
     read_timeout: float = 45.0,
+    cache_ttl: float | None = None,
+    bypass_cache: bool = False,
 ) -> tuple[dict[str, Any] | list[Any], str]:
-    """结构化 JSON 调用封装：自动启用 json_object 约束（仅 dict）、extract_json_safely 容错及有界重试。"""
+    """结构化 JSON 调用封装：自动启用 json_object 约束（仅 dict）、确定性本地 Prompt 缓存、extract_json_safely 容错及有界重试。"""
     resp_fmt = {"type": "json_object"} if expected_type is dict else None
+    eff_cache_ttl = (
+        float(cache_ttl)
+        if cache_ttl is not None
+        else (_LLM_DEFAULT_JSON_CACHE_TTL if (temperature <= 0.2 and scene != "connectivity_test") else 0.0)
+    )
     last_err: Exception | None = None
 
     for attempt in range(2):
@@ -1059,6 +1263,8 @@ def chat_json(
                 max_tokens=cur_max_tok,
                 response_format=resp_fmt,
                 read_timeout=read_timeout,
+                cache_ttl=eff_cache_ttl if attempt == 0 else 0.0,
+                bypass_cache=bypass_cache or (attempt > 0),
             )
             parsed = extract_json_safely(raw_text)
             if isinstance(parsed, expected_type):
@@ -1095,6 +1301,8 @@ def chat_stream(
     temperature: float = 0.3,
     max_tokens: int | None = None,
     on_complete: Callable[[str, str], None] | None = None,
+    response_format: dict[str, str] | None = None,
+    read_timeout: float = 120.0,
 ) -> Iterator[str]:
     """以 SSE (text/event-stream) 格式流式输出大模型增量文本，支持通道级代理分流、熔断器快速跳过与降级自动兜底。"""
     cfg = get_llm_config(masked=False)
@@ -1121,6 +1329,7 @@ def chat_stream(
 
     auto_fb_on_free = bool(cfg.get("auto_fallback_on_free", True))
     global_proxy = str(cfg.get("proxy") or "").strip()
+    req_timeout = httpx.Timeout(connect=6.0, read=read_timeout, write=15.0, pool=10.0)
 
     def _sse(payload: dict[str, Any]) -> str:
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -1158,7 +1367,7 @@ def chat_stream(
                 ephemeral_cli: httpx.Client | None = None
                 try:
                     if use_ephemeral:
-                        ephemeral_cli = create_ephemeral_http_client(proxy=proxy_url, trust_env=trust_env, timeout=240.0)
+                        ephemeral_cli = create_ephemeral_http_client(proxy=proxy_url, trust_env=trust_env, timeout=read_timeout)
                         client = ephemeral_cli
                     else:
                         client = get_http_client(proxy=proxy_url, trust_env=trust_env)
@@ -1185,7 +1394,7 @@ def chat_stream(
                         }
                         if sys_parts:
                             body["system"] = "\n\n".join(sys_parts)
-                        with client.stream("POST", url, headers=headers, json=body, timeout=240.0) as r:
+                        with client.stream("POST", url, headers=headers, json=body, timeout=req_timeout) as r:
                             if r.status_code != 200:
                                 err_txt = r.read().decode("utf-8", errors="ignore")[:280]
                                 err_msg = f"{p['label']} 返回错误 ({r.status_code}): {err_txt}"
@@ -1241,12 +1450,17 @@ def chat_stream(
                         }
                         if max_tokens is not None:
                             body["max_tokens"] = max_tokens
+                        if response_format is not None:
+                            body["response_format"] = response_format
 
                         def _consume_openai_stream(req_body: dict[str, Any]) -> Iterator[str]:
                             nonlocal yielded_any, actual_model, meta_sent
-                            with client.stream("POST", url, headers=headers, json=req_body, timeout=240.0) as r:
+                            with client.stream("POST", url, headers=headers, json=req_body, timeout=req_timeout) as r:
                                 if r.status_code == 400 and "stream_options" in req_body:
                                     req_body.pop("stream_options", None)
+                                    raise _StreamOptionsUnsupported()
+                                if r.status_code == 400 and "response_format" in req_body:
+                                    req_body.pop("response_format", None)
                                     raise _StreamOptionsUnsupported()
                                 if r.status_code != 200:
                                     err_txt = r.read().decode("utf-8", errors="ignore")[:280]
@@ -1290,10 +1504,12 @@ def chat_stream(
                                             chunks.append(delta)
                                             yield _sse({"type": "delta", "text": delta})
 
-                        try:
-                            yield from _consume_openai_stream(body)
-                        except _StreamOptionsUnsupported:
-                            yield from _consume_openai_stream(body)
+                        for _retry_opt in range(3):
+                            try:
+                                yield from _consume_openai_stream(body)
+                                break
+                            except _StreamOptionsUnsupported:
+                                continue
 
                     full_text = "".join(chunks).strip()
                     if not full_text:

@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 from datetime import datetime
 from typing import Any
 
@@ -52,6 +53,45 @@ DEFAULT_REVIEW_CARD_CONFIG: dict[str, str] = {
 }
 
 log = logging.getLogger(__name__)
+
+REVIEW_ARTIFACT_VERSION = 2
+_IMMUTABLE_REVIEW_LOCK = threading.Lock()
+_IMMUTABLE_REVIEW_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_IMMUTABLE_REVIEW_MAX = 16
+
+
+def _review_cache_scope() -> str:
+    bind = getattr(SessionLocal, "kw", {}).get("bind")
+    return str(getattr(bind, "url", "default"))
+
+
+def invalidate_review_cache(date_str: str | None = None) -> None:
+    scope = _review_cache_scope()
+    with _IMMUTABLE_REVIEW_LOCK:
+        if date_str:
+            _IMMUTABLE_REVIEW_CACHE.pop((scope, str(date_str).strip()), None)
+        else:
+            for k in [k for k in _IMMUTABLE_REVIEW_CACHE if k[0] == scope]:
+                _IMMUTABLE_REVIEW_CACHE.pop(k, None)
+
+
+def _get_immutable_review_cached(date_str: str) -> dict[str, Any] | None:
+    key = (_review_cache_scope(), date_str)
+    with _IMMUTABLE_REVIEW_LOCK:
+        item = _IMMUTABLE_REVIEW_CACHE.get(key)
+        if item is None:
+            return None
+        _IMMUTABLE_REVIEW_CACHE.move_to_end(key)
+        return dict(item)
+
+
+def _set_immutable_review_cached(date_str: str, payload: dict[str, Any]) -> None:
+    key = (_review_cache_scope(), date_str)
+    with _IMMUTABLE_REVIEW_LOCK:
+        _IMMUTABLE_REVIEW_CACHE[key] = dict(payload)
+        _IMMUTABLE_REVIEW_CACHE.move_to_end(key)
+        while len(_IMMUTABLE_REVIEW_CACHE) > _IMMUTABLE_REVIEW_MAX:
+            _IMMUTABLE_REVIEW_CACHE.popitem(last=False)
 
 
 def get_review_card_config() -> dict[str, str]:
@@ -197,22 +237,38 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
     latest_td = latest_trade_date()
     date_str = target_date or latest_td
     phase = market_phase_label()
+    is_immutable_day = (date_str < latest_td) or (not phase["is_market_open"])
 
-    # 无日期的行情只描述当前市场。历史强刷也优先使用对应交易日归档。
-    if not force or date_str < latest_td:
+    # 无日期的行情只描述当前市场。休市日与历史日严格走不可变每日成品（0外部请求、0重复计算、0写库）。
+    if (not force or date_str < latest_td) and is_immutable_day:
+        mem_hit = _get_immutable_review_cached(date_str)
+        if mem_hit is not None:
+            mem_hit["card_config"] = get_review_card_config()
+            return mem_hit
+
         with SessionLocal() as s:
             saved = s.execute(
                 select(Report).where(Report.kind == "market_review", Report.ref == "daily", Report.date == date_str)
             ).scalar_one_or_none()
-            if saved and saved.data and saved.data.get("indices") and (date_str < latest_td or not phase["is_market_open"]):
+            if saved and saved.data and saved.data.get("indices"):
                 out = dict(saved.data)
                 has_6_idx = any(str(x.get("symbol") or "") == "sh000680" for x in (out.get("indices") or []))
                 if has_6_idx or date_str < latest_td:
-                    out["ai_report"] = {
+                    ai_rep_obj = {
                         "content": saved.ai_text or "",
                         "model": saved.ai_model or "",
                         "updated_at": saved.updated_at.strftime("%Y-%m-%d %H:%M:%S") if saved.updated_at else "",
                     } if saved.ai_text else None
+                    if (
+                        out.get("_artifact_version") == REVIEW_ARTIFACT_VERSION
+                        and out.get("client_card")
+                        and out.get("watchdog")
+                    ):
+                        out["ai_report"] = ai_rep_obj
+                        out["card_config"] = get_review_card_config()
+                        _set_immutable_review_cached(date_str, out)
+                        return out
+
                     if out.get("prev_turnover_yi") is None:
                         prev_yi = get_prev_day_turnover_fallback(date_str)
                         tot_yi = out.get("total_turnover_yi")
@@ -230,11 +286,23 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                                     st["zt_reason"] = str(st["zt_reason"]).replace(old_ind, full_ind, 1)
                     if out.get("industry_top") and not (out["industry_top"][0] or {}).get("days_5d"):
                         out["industry_top"] = enrich_industries_with_5d_persistence(out["industry_top"], date_str, max_boards=8)
-                    out.update(build_review_extras(out, force=force))
+                    out.update(build_review_extras(out, force=False, persist=False))
                     out["prior_verification"] = build_review_verification(out)
-                    out["card_config"] = get_review_card_config()
                     out["watchdog"] = audit_market_review(out)
-                    return clean_json(out)
+                    out["_artifact_version"] = REVIEW_ARTIFACT_VERSION
+                    materialized = clean_json(out)
+                    try:
+                        saved.data = {
+                            k: v for k, v in materialized.items()
+                            if k not in ("ai_report", "card_config")
+                        }
+                        s.commit()
+                    except Exception as e:
+                        log.debug("升级物化不可变复盘成品跳过(%s): %s", date_str, e)
+                    materialized["ai_report"] = ai_rep_obj
+                    materialized["card_config"] = get_review_card_config()
+                    _set_immutable_review_cached(date_str, materialized)
+                    return materialized
 
     ttl_sec = 90 if (date_str == latest_td and phase["is_market_open"]) else 1800
     # 仅在用户主动点击「刷新大盘数据」(force=True) 时绕过旧行情缓存，同时保留旧值作超时/断流兜底
@@ -624,7 +692,12 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         },
         "watchlist_digest": watchlist_digest,
     })
-    review_payload.update(build_review_extras(review_payload, force=force))
+    review_payload.update(build_review_extras(review_payload, force=force, persist=True))
+    review_payload["prior_verification"] = build_review_verification(review_payload)
+    review_payload["watchdog"] = audit_market_review(review_payload)
+    if is_immutable_day:
+        review_payload["_artifact_version"] = REVIEW_ARTIFACT_VERSION
+    review_payload = clean_json(review_payload)
 
     ai_rep = None
     if indices and date_str == latest_td:
@@ -652,9 +725,9 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
             log.debug("盘后事实写入 DuckDB 台账跳过: %s", e)
 
     review_payload["ai_report"] = ai_rep
-    review_payload["prior_verification"] = build_review_verification(review_payload)
     review_payload["card_config"] = get_review_card_config()
-    review_payload["watchdog"] = audit_market_review(review_payload)
+    if is_immutable_day and indices:
+        _set_immutable_review_cached(date_str, review_payload)
     return review_payload
 
 

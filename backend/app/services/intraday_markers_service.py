@@ -17,12 +17,19 @@ from typing import Any
 import pandas as pd
 
 from . import market_facts
-from ..db import get_setting, set_setting
+from ..db import (
+    delete_setting,
+    get_intraday_timeseries,
+    get_setting,
+    prune_intraday_timeseries,
+    set_intraday_timeseries,
+)
 from .utils import safe_round
 
 log = logging.getLogger(__name__)
 
 THS_IND_SERIES_PREFIX = "intraday_ths_ind_series_v1:"
+THS_IND_SERIES_KIND = "ths_ind_series"
 _LAST_SILENT_SAMPLE = {"ts": 0.0}
 
 
@@ -186,22 +193,9 @@ _DB_FLUSH_INTERVAL_SEC = 900.0
 
 
 def _prune_old_ind_series_settings(keep_days: int = 3) -> None:
-    """清理超过 3 天的历史行业分时序列，防止 settings 表膨胀。"""
+    """清理超过 3 天的历史行业分时序列，防止独立时序表膨胀。"""
     try:
-        from sqlalchemy import select
-        from ..db import SessionLocal, Setting
-
-        with SessionLocal() as s:
-            rows = s.execute(
-                select(Setting.key).where(Setting.key.like(f"{THS_IND_SERIES_PREFIX}%"))
-            ).scalars().all()
-            keys = sorted(str(k) for k in rows)
-            if len(keys) > keep_days:
-                for old_k in keys[:-keep_days]:
-                    row = s.get(Setting, old_k)
-                    if row is not None:
-                        s.delete(row)
-                s.commit()
+        prune_intraday_timeseries(THS_IND_SERIES_KIND, keep_days=keep_days)
     except Exception:
         pass
 
@@ -217,11 +211,17 @@ def collect_and_get_intraday_markers(
     con_df: pd.DataFrame | None = None,
     intraday_series: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """采集同花顺行业分时序列（内存 Ring Buffer + 15 分钟节流落盘），仅在大盘同步拉升/杀跌时用同花顺行业进行标注。"""
+    """采集同花顺行业分时序列（内存 Ring Buffer + 15 分钟节流落盘至 intraday_timeseries 表），仅在大盘同步拉升/杀跌时用同花顺行业进行标注。"""
     storage_key = f"{THS_IND_SERIES_PREFIX}{curve_date}"
     stored = _RING_BUFFERS.get(curve_date)
     if stored is None:
-        raw = get_setting(storage_key, []) or []
+        raw = get_intraday_timeseries(THS_IND_SERIES_KIND, curve_date, None)
+        if raw is None:
+            legacy_raw = get_setting(storage_key, None)
+            if isinstance(legacy_raw, list) and legacy_raw:
+                raw = legacy_raw
+                set_intraday_timeseries(THS_IND_SERIES_KIND, curve_date, legacy_raw)
+                delete_setting(storage_key)
         stored = list(raw) if isinstance(raw, list) else []
         if len(_RING_BUFFERS) >= 3:
             for old_d in sorted(_RING_BUFFERS.keys())[:-2]:
@@ -244,7 +244,7 @@ def collect_and_get_intraday_markers(
             now_ts = time.time()
             last_flush = _LAST_DB_FLUSH.get(curve_date, 0.0)
             if (not is_market_open) or (now_ts - last_flush >= _DB_FLUSH_INTERVAL_SEC) or len(stored) <= 2:
-                set_setting(storage_key, stored)
+                set_intraday_timeseries(THS_IND_SERIES_KIND, curve_date, stored)
                 _LAST_DB_FLUSH[curve_date] = now_ts
                 _prune_old_ind_series_settings(keep_days=3)
 

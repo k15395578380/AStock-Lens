@@ -46,6 +46,8 @@ _bg_thread: threading.Thread | None = None
 _memory_snapshots: dict[tuple[str, float], dict[str, Any]] = {}
 # Phase 1 零拷贝预序列化响应缓存：key -> (raw_json_bytes, gzip_json_bytes)
 _serialized_snapshots: dict[tuple[str, float], tuple[bytes, bytes]] = {}
+# Phase 2 增量 Diff 对比快照字典缓存：key -> payload dict（与 _serialized_snapshots 同版本）
+_serialized_payloads: dict[tuple[str, float], dict[str, Any]] = {}
 # Phase 2 SSE 推送版本号：每次快照/AI简评/推演更新递增并唤醒全部订阅连接
 _snapshot_versions: dict[tuple[str, float], int] = {}
 # Phase 3 盘中逻辑证伪触发扫描节流时间戳（最多每 180 秒扫一次）
@@ -177,6 +179,7 @@ def _materialize_serialized_bytes(
     gz_bytes = gzip.compress(raw_bytes, compresslevel=1)
     with _snapshot_cond:
         _serialized_snapshots[key] = (raw_bytes, gz_bytes)
+        _serialized_payloads[key] = payload
         _snapshot_versions[key] = _snapshot_versions.get(key, 0) + 1
         _snapshot_cond.notify_all()
     return raw_bytes, gz_bytes
@@ -582,8 +585,9 @@ def subscribe_cockpit_stream(
     threshold_pct: float = DEFAULT_THRESHOLD,
     heartbeat_sec: float = 25.0,
     max_events: int | None = None,
+    supports_patch: bool = False,
 ):
-    """Phase 2 SSE 实时推送流：零重编码直出预序列化快照，变更时毫秒级推送，空闲时发送心跳。"""
+    """Phase 2 SSE 实时推送流：零重编码直出预序列化快照；supports_patch=True 时首帧全量、后续仅推送顶层变更 Diff。"""
     key = _cache_key(symbol, threshold_pct)
     with _state_lock:
         has_bytes = key in _serialized_snapshots
@@ -594,15 +598,18 @@ def subscribe_cockpit_stream(
             log.debug("SSE 首帧预热失败: %s", e)
 
     last_ver = -1
+    last_payload: dict[str, Any] | None = None
     emitted = 0
     while not _stop_event.is_set():
         payload_bytes: bytes | None = None
+        curr_payload: dict[str, Any] | None = None
         cur_ver = last_ver
         with _snapshot_cond:
             cur_ver = _snapshot_versions.get(key, 0)
             pair = _serialized_snapshots.get(key)
             if pair is not None and cur_ver != last_ver:
                 payload_bytes = pair[0]
+                curr_payload = _serialized_payloads.get(key)
                 last_ver = cur_ver
             else:
                 _snapshot_cond.wait(timeout=heartbeat_sec)
@@ -612,10 +619,27 @@ def subscribe_cockpit_stream(
                 pair = _serialized_snapshots.get(key)
                 if pair is not None and cur_ver != last_ver:
                     payload_bytes = pair[0]
+                    curr_payload = _serialized_payloads.get(key)
                     last_ver = cur_ver
 
         if payload_bytes is not None:
-            yield b"event: snapshot\nid: " + str(cur_ver).encode("ascii") + b"\ndata: " + payload_bytes + b"\n\n"
+            event_name = b"snapshot"
+            out_bytes = payload_bytes
+            if supports_patch and last_payload is not None and curr_payload is not None:
+                diff = {
+                    k: v
+                    for k, v in curr_payload.items()
+                    if k not in last_payload or last_payload.get(k) != v
+                }
+                if diff:
+                    patch_bytes = json.dumps(diff, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+                    if len(patch_bytes) < int(len(payload_bytes) * 0.65):
+                        event_name = b"patch"
+                        out_bytes = patch_bytes
+                else:
+                    continue
+            last_payload = curr_payload
+            yield b"event: " + event_name + b"\nid: " + str(cur_ver).encode("ascii") + b"\ndata: " + out_bytes + b"\n\n"
             emitted += 1
             if max_events is not None and emitted >= max_events:
                 break
@@ -636,4 +660,5 @@ def reset_memory_snapshots_for_test() -> None:
     with _snapshot_cond:
         _memory_snapshots.clear()
         _serialized_snapshots.clear()
+        _serialized_payloads.clear()
         _snapshot_versions.clear()

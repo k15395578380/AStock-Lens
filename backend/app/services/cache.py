@@ -432,6 +432,20 @@ def prune_app_db_bloat(
             placeholders = ",".join("?" for _ in stale_keys)
             cur = con.execute(f"DELETE FROM settings WHERE key IN ({placeholders})", tuple(stale_keys))
             res["stale_settings"] = int(cur.rowcount or 0)
+            try:
+                from ..db import invalidate_settings_cache
+                for k in stale_keys:
+                    invalidate_settings_cache(k)
+            except Exception:
+                pass
+
+        ts_tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='intraday_timeseries'")}
+        if "intraday_timeseries" in ts_tables:
+            cur_ts = con.execute(
+                "DELETE FROM intraday_timeseries WHERE kind = 'ths_ind_series' AND series_date < ?",
+                (snap_cutoff,),
+            )
+            res["intraday_timeseries"] = int(cur_ts.rowcount or 0)
 
         con.commit()
         if vacuum and sum(res.values()) > 0:

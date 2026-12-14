@@ -153,33 +153,44 @@ export const IntradayCockpitPage: React.FC = () => {
     mountedRef.current = true;
     loadData(false);
 
-    // Phase 2 SSE 实时推送：后端快照/AI简评更新时毫秒级直推，替代高频盲轮询
+    // Phase 2 SSE 实时推送：首帧全量，后续仅接收顶层变更 patch，大幅降低单帧带宽
     if (typeof EventSource !== 'undefined') {
-      const es = new EventSource('/api/intraday/stream');
+      const es = new EventSource('/api/intraday/stream?patch=1');
       esRef.current = es;
       es.onopen = () => {
         if (mountedRef.current) setSseStatus('live');
       };
+      const applyPushedPayload = (pushed: any, isPatch: boolean) => {
+        setSseStatus('live');
+        setLoading(false);
+        clearPollTimer();
+        setData((prev: any) => {
+          if (!prev) return isPatch ? prev : pushed;
+          const merged = isPatch ? { ...prev, ...pushed } : pushed;
+          return {
+            ...merged,
+            ...(userEditedVerdictRef.current && prev.instant_brief
+              ? { instant_brief: prev.instant_brief }
+              : {}),
+          };
+        });
+        const snaps = pushed?.saved_snapshots || [];
+        if (snaps.length > 0) {
+          setCompareSnapTime((cur) => cur || snaps[0].snap_time);
+        }
+      };
       es.addEventListener('snapshot', (ev: MessageEvent) => {
         if (!mountedRef.current) return;
         try {
-          const pushed = JSON.parse(ev.data);
-          setSseStatus('live');
-          setLoading(false);
-          clearPollTimer();
-          setData((prev: any) => {
-            if (!prev) return pushed;
-            return {
-              ...pushed,
-              ...(userEditedVerdictRef.current && prev.instant_brief
-                ? { instant_brief: prev.instant_brief }
-                : {}),
-            };
-          });
-          const snaps = pushed?.saved_snapshots || [];
-          if (snaps.length > 0) {
-            setCompareSnapTime((cur) => cur || snaps[0].snap_time);
-          }
+          applyPushedPayload(JSON.parse(ev.data), false);
+        } catch {
+          // 忽略异常帧
+        }
+      });
+      es.addEventListener('patch', (ev: MessageEvent) => {
+        if (!mountedRef.current) return;
+        try {
+          applyPushedPayload(JSON.parse(ev.data), true);
         } catch {
           // 忽略异常帧
         }

@@ -226,13 +226,14 @@ def _parse_three_statements(
             ],
         )
         if ocf_yi is not None:
-            cap_abs = abs(capex_yi) if capex_yi is not None else 0.0
-            fcf_yi = round(ocf_yi - cap_abs, 2)
+            cap_abs = abs(capex_yi) if capex_yi is not None else None
+            fcf_yi = round(ocf_yi - cap_abs, 2) if cap_abs is not None else None
             out["fcf"] = {
                 "period": cf_period,
                 "is_annual": is_annual,
                 "ocf_yi": ocf_yi,
-                "capex_yi": round(cap_abs, 2),
+                "capex_yi": cap_abs,
+                "capex_observed": cap_abs is not None,
                 "fcf_yi": fcf_yi,
                 "note": "完整年报口径" if is_annual else f"阶段报告期({cf_period})，非全年口径",
             }
@@ -271,16 +272,16 @@ def _parse_three_statements(
         # 3) 净现金 = 货币资金 - 有息负债（短期借款 + 一年内到期非流动负债 + 长期借款 + 应付债券）
         cash_yi = _pick_row_val_yi(r0, ["货币资金"])
         if cash_yi is not None:
-            d_st = _pick_row_val_yi(r0, ["短期借款"]) or 0.0
-            d_1y = _pick_row_val_yi(r0, ["一年内到期的非流动负债"]) or 0.0
-            d_lt = _pick_row_val_yi(r0, ["长期借款"]) or 0.0
-            d_bd = _pick_row_val_yi(r0, ["应付债券"]) or 0.0
-            int_debt = round(max(0.0, d_st) + max(0.0, d_1y) + max(0.0, d_lt) + max(0.0, d_bd), 2)
+            debts = [_pick_row_val_yi(r0, [field]) for field in
+                     ("短期借款", "一年内到期的非流动负债", "长期借款", "应付债券")]
+            complete = all(d is not None and d >= 0 for d in debts)
+            int_debt = round(sum(debts), 2) if complete else None
             out["net_cash"] = {
                 "period": bs_period,
                 "cash_yi": cash_yi,
                 "interest_debt_yi": int_debt,
-                "net_cash_yi": round(cash_yi - int_debt, 2),
+                "debt_complete": complete,
+                "net_cash_yi": round(cash_yi - int_debt, 2) if complete else None,
             }
 
     # 4) 研发投入强度（研发费用 / 营业总收入，优先完整年报或最新期）

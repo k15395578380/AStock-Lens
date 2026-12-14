@@ -39,13 +39,37 @@ export async function apiFetch<T = any>(url: string, options?: RequestInit): Pro
   }
 
   const run = (async (): Promise<T> => {
-    const res = await fetch(url, {
-      headers: {
-        'Content-Type': 'application/json',
-        ...(options?.headers || {}),
-      },
-      ...options,
-    });
+    const retryDelays = isGet ? [350, 900] : [];
+    let res: Response | null = null;
+    let lastNetErr: any = null;
+
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      try {
+        res = await fetch(url, {
+          headers: {
+            'Content-Type': 'application/json',
+            ...(options?.headers || {}),
+          },
+          ...options,
+        });
+        if (isGet && (res.status === 502 || res.status === 503 || res.status === 504) && attempt < retryDelays.length) {
+          await new Promise((r) => window.setTimeout(r, retryDelays[attempt]));
+          continue;
+        }
+        break;
+      } catch (err: any) {
+        lastNetErr = err;
+        if (isGet && attempt < retryDelays.length) {
+          await new Promise((r) => window.setTimeout(r, retryDelays[attempt]));
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!res) {
+      throw lastNetErr || new Error('网络请求中断，请重试');
+    }
     if (!res.ok) {
       let errMsg = `请求失败 (${res.status})`;
       try {

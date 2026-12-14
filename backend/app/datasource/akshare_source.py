@@ -142,11 +142,13 @@ def _call(name: str, fn: Callable[[], Any], push2: bool = False, retries: int = 
     last_err: Exception | None = None
     for i in range(retries + 1):
         with d_lock:
+            now_t = time.monotonic()
             last_t = _domain_last_call.get(domain, 0.0)
-            wait = min_interval - (time.time() - last_t)
-            if wait > 0:
-                time.sleep(wait)
-            _domain_last_call[domain] = time.time()
+            slot_t = max(now_t, last_t + min_interval)
+            _domain_last_call[domain] = slot_t
+            wait = slot_t - now_t
+        if wait > 0:
+            time.sleep(wait)
         t = time.time()
         try:
             res = fn()

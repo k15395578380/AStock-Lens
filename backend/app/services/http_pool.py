@@ -14,6 +14,10 @@ import threading
 
 import httpx
 
+from .research_metrics import ENABLED, MeteredClient
+
+_Client = MeteredClient if ENABLED else httpx.Client
+
 _lock = threading.Lock()
 _clients: dict[tuple[str, bool, bool], httpx.Client] = {}
 
@@ -50,7 +54,7 @@ def get_http_client(
         }
         if key[0]:
             kwargs["proxy"] = key[0]
-        cli = httpx.Client(**kwargs)  # type: ignore[arg-type]
+        cli = _Client(**kwargs)  # type: ignore[arg-type]
         _clients[key] = cli
         return cli
 
@@ -73,11 +77,11 @@ def create_ephemeral_http_client(
     }
     if proxy_str:
         kwargs["proxy"] = proxy_str
-    return httpx.Client(**kwargs)  # type: ignore[arg-type]
+    return _Client(**kwargs)  # type: ignore[arg-type]
 
 
 def close_all_clients() -> None:
-    """进程退出或 FastAPI shutdown 时优雅关闭所有共享连接池。"""
+    """进程退出或 FastAPI shutdown 时优雅关闭所有共享同步连接池。"""
     with _lock:
         for cli in list(_clients.values()):
             try:
@@ -86,6 +90,82 @@ def close_all_clients() -> None:
             except Exception:
                 pass
         _clients.clear()
+
+
+# ---------- 异步 httpx.AsyncClient 共享连接池（按事件循环 + 代理三维隔离） ----------
+_async_lock = threading.Lock()
+_async_clients: dict[tuple[int, str, bool, bool], httpx.AsyncClient] = {}
+
+
+def get_async_http_client(
+    *,
+    proxy: str | None = None,
+    follow_redirects: bool = False,
+    trust_env: bool = False,
+) -> httpx.AsyncClient:
+    """获取绑定当前 asyncio 事件循环的复用型 httpx.AsyncClient。"""
+    import asyncio
+
+    loop_id = id(asyncio.get_running_loop())
+    proxy_str = str(proxy or "").strip()
+    eff_trust_env = False if proxy_str else bool(trust_env)
+    key = (loop_id, proxy_str, bool(follow_redirects), eff_trust_env)
+    cli = _async_clients.get(key)
+    if cli is not None and not cli.is_closed:
+        return cli
+    with _async_lock:
+        cli = _async_clients.get(key)
+        if cli is not None and not cli.is_closed:
+            return cli
+        kwargs: dict[str, object] = {
+            "limits": DEFAULT_LIMITS,
+            "timeout": 15.0,
+            "follow_redirects": key[2],
+            "trust_env": key[3],
+        }
+        if key[1]:
+            kwargs["proxy"] = key[1]
+        cli = httpx.AsyncClient(**kwargs)  # type: ignore[arg-type]
+        _async_clients[key] = cli
+        return cli
+
+
+async def fetch_json_batch(
+    urls: list[str],
+    *,
+    concurrency: int = 8,
+    timeout: float = 12.0,
+    proxy: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> list[object]:
+    """基于共享 AsyncClient 的有界并发批量 JSON 拉取工具（无线程开销）。"""
+    import asyncio
+
+    if not urls:
+        return []
+    cli = get_async_http_client(proxy=proxy, follow_redirects=True)
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
+
+    async def _one(url: str) -> object:
+        async with sem:
+            resp = await cli.get(url, headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            return resp.json()
+
+    return list(await asyncio.gather(*(_one(u) for u in urls), return_exceptions=True))
+
+
+async def aclose_all_clients() -> None:
+    """FastAPI shutdown 时优雅关闭所有共享异步 httpx.AsyncClient 连接池。"""
+    with _async_lock:
+        clients = list(_async_clients.values())
+        _async_clients.clear()
+    for cli in clients:
+        try:
+            if not cli.is_closed:
+                await cli.aclose()
+        except Exception:
+            pass
 
 
 atexit.register(close_all_clients)

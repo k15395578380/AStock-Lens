@@ -7,7 +7,6 @@ const esc = (v: any): string =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
-/** 对正文中的关键数字、涨跌幅与重点词做 HTML 视觉高亮 */
 const hi = (v: any): string => {
   const safe = esc(v);
   return safe.replace(
@@ -30,6 +29,27 @@ const fmtP = (v: any): string => {
 const pctCls = (v: any): string => {
   if (v == null || Number.isNaN(Number(v))) return 'muted';
   return Number(v) >= 0 ? 'up' : 'down';
+};
+
+const FALLBACK_LABELS: Record<string, Record<string, { num: string; eyebrow: string; tag: string }>> = {
+  weekly: {
+    review: { num: '01', eyebrow: '本周定价主线', tag: '复盘与核心矛盾' },
+    macro: { num: '02', eyebrow: '资金与结构异动', tag: '资金流向与风格博弈' },
+    outlook: { num: '03', eyebrow: '下周关键催化', tag: '事件节点与推演边界' },
+    advice: { num: '04', eyebrow: '应对策略与观察锚', tag: '高净值配置应对' },
+  },
+  monthly: {
+    review: { num: '01', eyebrow: '月度宏观与流动性坐标', tag: '周期水位与边际变化' },
+    macro: { num: '02', eyebrow: '产业景气度与主线切换', tag: '盈利估值与行业轮动' },
+    outlook: { num: '03', eyebrow: '赔率与拥挤度体检', tag: '胜率赔率与情景推演' },
+    advice: { num: '04', eyebrow: '下月配置再平衡', tag: '仓位结构与修正线' },
+  },
+  annual: {
+    review: { num: '01', eyebrow: '年度周期审计与复盘', tag: '长周期回报与归因' },
+    macro: { num: '02', eyebrow: '估值锚与大类资产赔率', tag: '历史分位与跨资产比价' },
+    outlook: { num: '03', eyebrow: '来年三大结构性主线', tag: '长期趋势与情景推演' },
+    advice: { num: '04', eyebrow: '四季路线图与风控底线', tag: '年度蓝图与再平衡锚' },
+  },
 };
 
 /** 生成纯矢量 SVG 归一化走势图（直接内嵌 A4 PDF，无限放大不失真） */
@@ -56,7 +76,7 @@ function buildNormalizedCurveSvgString(indexChart: any, isDark: boolean): string
   const ySpan = Math.max(0.1, yMax - yMin);
 
   const W = 680;
-  const H = 175;
+  const H = 170;
   const padL = 44;
   const padR = 58;
   const padT = 14;
@@ -68,9 +88,9 @@ function buildNormalizedCurveSvgString(indexChart: any, isDark: boolean): string
   const yOf = (v: number) => padT + ((yMax - v) / ySpan) * plotH;
   const colors = isDark
     ? ['#60A5FA', '#F87171', '#FBBF24', '#34D399', '#C084FC']
-    : ['#1D4ED8', '#DC2626', '#D97706', '#059669', '#7C3AED'];
-  const gridCol = isDark ? 'rgba(148,163,184,0.22)' : '#E2E8F0';
-  const axisCol = isDark ? '#94A3B8' : '#64748B';
+    : ['#1E3A8A', '#B91C1C', '#B45309', '#047857', '#6D28D9'];
+  const gridCol = isDark ? 'rgba(148,163,184,0.22)' : '#E5E7EB';
+  const axisCol = isDark ? '#94A3B8' : '#6B7280';
 
   const yTicks = [yMax, 0, yMin];
   const xIdx = Array.from(new Set([0, Math.floor((dates.length - 1) / 2), dates.length - 1]));
@@ -89,7 +109,7 @@ function buildNormalizedCurveSvgString(indexChart: any, isDark: boolean): string
     .map((tv) => {
       const y = yOf(tv).toFixed(1);
       const isZero = Math.abs(tv) < 0.001;
-      return `<line x1="${padL}" x2="${W - padR}" y1="${y}" y2="${y}" stroke="${isZero ? '#94A3B8' : gridCol}" stroke-width="${
+      return `<line x1="${padL}" x2="${W - padR}" y1="${y}" y2="${y}" stroke="${isZero ? '#9CA3AF' : gridCol}" stroke-width="${
         isZero ? 1 : 0.8
       }" stroke-dasharray="${isZero ? '4 3' : '2 3'}" />
       <text x="${padL - 6}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="end" font-size="9.5" fill="${axisCol}">${
@@ -117,8 +137,8 @@ function buildNormalizedCurveSvgString(indexChart: any, isDark: boolean): string
       const d = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
       const last = pts[pts.length - 1];
       const c = colors[idx % colors.length];
-      return `<path d="${d}" fill="none" stroke="${c}" stroke-width="${idx === 1 ? 2.2 : 1.7}" stroke-linecap="round" stroke-linejoin="round" />
-      <circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="3" fill="${c}" />
+      return `<path d="${d}" fill="none" stroke="${c}" stroke-width="${idx === 1 ? 2.1 : 1.6}" stroke-linecap="round" stroke-linejoin="round" />
+      <circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="2.8" fill="${c}" />
       <text x="${W - padR + 5}" y="${Math.max(padT + 8, Math.min(H - padB, last.y + 3)).toFixed(1)}" font-size="9.5" font-weight="700" fill="${c}">${
         last.v >= 0 ? `+${last.v.toFixed(1)}%` : `${last.v.toFixed(1)}%`
       }</text>`;
@@ -126,7 +146,7 @@ function buildNormalizedCurveSvgString(indexChart: any, isDark: boolean): string
     .join('');
 
   return `
-  <div class="box avoid-break">
+  <div class="chart-card avoid-break">
     <div class="box-head">
       <span>核心宽基归一化走势对比（基准=0%）</span>
       <div class="legend-row">${legendHtml}</div>
@@ -145,7 +165,7 @@ export interface PeriodicPdfVipProfile {
 }
 
 /**
- * 构建完整 A4 机构级深度研报 HTML5 文档（同时服务于：通道 A 前端预览+原生矢量打印 PDF、通道 B 后端 Chrome Headless 静默下载 .pdf）
+ * 构建私行杂志版 A4 深度研报 HTML5 文档（见微 2.0：观点前置 + 杂志留白 + 独立数据附录 + VIP 定制专页）
  */
 export function buildPeriodicPdfHtml(
   data: any,
@@ -158,6 +178,7 @@ export function buildPeriodicPdfHtml(
   const meta = data?.meta || {};
   const cfg = data?.config || {};
   const bounds = data?.bounds || {};
+  const labels = data?.section_labels || FALLBACK_LABELS[granularity] || FALLBACK_LABELS.weekly;
   const indices: any[] = data?.indices || [];
   const crossAssets: any[] = data?.cross_assets || [];
   const attribution = data?.attribution || {};
@@ -188,11 +209,12 @@ export function buildPeriodicPdfHtml(
   const priorVerif = rev.prior_verification || {};
 
   const baseTitle = String(cfg.card_title || '').trim();
-  const subTitle = String(meta.label || '周度战略研报').trim();
-  const cleanFullTitle = !baseTitle || (baseTitle.endsWith('战略研报') && subTitle.endsWith('战略研报')) || subTitle.includes(baseTitle)
-    ? subTitle
-    : `${baseTitle} · ${subTitle}`;
-  const docTitle = `${cleanFullTitle}（完整版）`;
+  const subTitle = String(meta.label || '投资周刊').trim();
+  const cleanFullTitle =
+    !baseTitle || (baseTitle.endsWith('战略研报') && subTitle.endsWith('战略研报')) || subTitle.includes(baseTitle)
+      ? subTitle
+      : `${baseTitle} · ${subTitle}`;
+  const docTitle = `${cleanFullTitle}（私行杂志版）`;
   const anchorText = bounds.review_label || `${data?.period_start || ''} ~ ${data?.period_end || ''}`;
 
   const themeVars = isDark
@@ -211,19 +233,31 @@ export function buildPeriodicPdfHtml(
       }
     : {
         pageBg: '#FFFFFF',
-        cardBg: '#F8FAFC',
-        subtleBg: '#F1F5F9',
-        text: '#0F172A',
-        sub: '#334155',
-        muted: '#64748B',
-        accent: '#1D4ED8',
-        border: '#DCE3EE',
-        heroBg: 'linear-gradient(135deg, #0D1B36 0%, #1E3A5F 100%)',
-        up: '#DC2626',
-        down: '#059669',
+        cardBg: '#FAF8F5',
+        subtleBg: '#F4F1EA',
+        text: '#1C1917',
+        sub: '#44403C',
+        muted: '#78716C',
+        accent: '#9A6B2F',
+        border: '#E7E2D8',
+        heroBg: 'linear-gradient(135deg, #17253B 0%, #243B5C 100%)',
+        up: '#B91C1C',
+        down: '#047857',
       };
 
-  // Page 1: 核心宽基与大类资产表
+  // Page 1 精简 5 指标 KPI 卡片（替代笨重大表格）
+  const kpiCardsHtml = indices
+    .slice(0, 5)
+    .map(
+      (x) => `<div class="kpi-item">
+        <div class="kpi-name">${esc(x.name)}</div>
+        <div class="kpi-pct ${pctCls(x.period_pct)}">${fmtP(x.period_pct)}</div>
+        <div class="kpi-sub">${esc(x.end_close)} · 回撤 ${esc(x.max_drawdown_pct)}%</div>
+      </div>`,
+    )
+    .join('');
+
+  // Appendix: 核心宽基与大类资产明细表
   const idxRowsHtml = indices
     .map(
       (x) => `<tr>
@@ -247,7 +281,6 @@ export function buildPeriodicPdfHtml(
     )
     .join('');
 
-  // Page 2: 行业 Top 10 / Bottom 10 + 周期节奏
   const indTopHtml = (industries.top || [])
     .slice(0, 8)
     .map(
@@ -277,7 +310,7 @@ export function buildPeriodicPdfHtml(
   const weeklyRhythmHtml =
     granularity === 'weekly' && weeklyRhythm.length > 0
       ? `<div class="box avoid-break">
-          <div class="box-head"><span>上周周一至周五逐日节奏明细</span></div>
+          <div class="box-head"><span>本周逐日节奏明细</span></div>
           <table>
             <thead><tr><th>交易日</th><th class="num">上证综指</th><th class="num">创业板指</th><th class="num">两市成交(亿)</th><th class="num">情绪温度</th></tr></thead>
             <tbody>${weeklyRhythm
@@ -298,7 +331,7 @@ export function buildPeriodicPdfHtml(
   const annualQuartersHtml =
     granularity === 'annual' && annualQuarters.length > 0
       ? `<div class="box avoid-break">
-          <div class="box-head"><span>去年 Q1~Q4 季度节奏拆解</span></div>
+          <div class="box-head"><span>年度 Q1~Q4 季度节奏拆解</span></div>
           <table>
             <thead><tr><th>季度</th><th class="num">沪深300</th><th class="num">创业板指</th><th class="num">沪深300最大回撤</th><th>风格特征</th></tr></thead>
             <tbody>${annualQuarters
@@ -316,7 +349,6 @@ export function buildPeriodicPdfHtml(
         </div>`
       : '';
 
-  // Page 3: 6 维宏观二阶导完整台账表 + ERP 标尺 + 传导矩阵
   const erpPct = typeof erp.erp_percentile_5y === 'number' ? Math.max(0, Math.min(100, erp.erp_percentile_5y)) : null;
   const macroLedgerRows = [
     ['沪深300 ERP 股权风险溢价', erp.erp_pct != null ? `${erp.erp_pct}%` : '--', erpPct != null ? `近5年 ${erpPct}% 分位 · PE ${erp.hs300_pe}x` : '--', '权益相对无风险债赔率锚'],
@@ -342,11 +374,10 @@ export function buildPeriodicPdfHtml(
     )
     .join('');
 
-  // Page 4: 年报矩阵 / 路线图 / 催化日历 / 主笔打法
   const annualMatrixHtml =
     granularity === 'annual' && annualMatrix?.available && (annualMatrix.rows || []).length > 0
       ? `<div class="box avoid-break">
-          <div class="box-head"><span>下年沪深300 白盒赔率测算矩阵（PE分位 × EPS增速）</span><span class="muted">当前基准 PE ${esc(annualMatrix.current_pe)}x</span></div>
+          <div class="box-head"><span>来年沪深300 白盒赔率测算矩阵（PE分位 × EPS增速）</span><span class="muted">当前基准 PE ${esc(annualMatrix.current_pe)}x</span></div>
           <table>
             <thead><tr><th>估值假设 \\ 盈利增速</th>${(annualMatrix.col_headers || []).map((h: string) => `<th class="num">${esc(h)}</th>`).join('')}</tr></thead>
             <tbody>${(annualMatrix.rows || [])
@@ -369,7 +400,7 @@ export function buildPeriodicPdfHtml(
   const annualRoadmapHtml =
     granularity === 'annual' && annualRoadmap.length > 0
       ? `<div class="box avoid-break">
-          <div class="box-head"><span>下年四季政策与财报路线图</span></div>
+          <div class="box-head"><span>来年四季政策与财报路线图</span></div>
           <table>
             <thead><tr><th style="width:18%;">季度</th><th style="width:22%;">阶段主线</th><th>关键宏观与业绩节点</th></tr></thead>
             <tbody>${annualRoadmap
@@ -388,20 +419,19 @@ export function buildPeriodicPdfHtml(
   const calendarHtml =
     upcomingCal.length > 0
       ? `<div class="box avoid-break">
-          <div class="box-head"><span>展望期重要宏观催化日历（${esc(bounds.forecast_label || '近期')}）</span>${
+          <div class="box-head"><span>展望期关键催化日历（${esc(bounds.forecast_label || '近期')}）</span>${
             granularity === 'weekly' && ipoDigest?.available ? `<span class="muted">打新雷达：${esc(ipoDigest.summary)}</span>` : ''
           }</div>
           <table>
             <thead><tr><th style="width:16%;">日期</th><th style="width:12%;">地区</th><th>重磅宏观事件 / 催化节点</th></tr></thead>
             <tbody>${upcomingCal
-              .slice(0, 10)
+              .slice(0, 8)
               .map((ev) => `<tr><td class="num">${esc(ev.date)} ${esc(ev.time || '')}</td><td><b>${esc(ev.region)}</b></td><td>${esc(ev.event)}</td></tr>`)
               .join('')}</tbody>
           </table>
         </div>`
       : '';
 
-  // P0: 历史观点记分牌（最近 4~6 期）
   const trackRecordHtml =
     trackRecord.length > 0
       ? `<div class="box avoid-break">
@@ -423,11 +453,10 @@ export function buildPeriodicPdfHtml(
         </div>`
       : '';
 
-  // P2: 宏观 → 行业 → 逻辑库三级穿透跟踪表（全周期生效）
   const thesesHtml =
     thesesBrief.length > 0
       ? `<div class="box avoid-break">
-          <div class="box-head"><span>核心逻辑库三级穿透跟踪（宏观→行业→在轨标的）</span><span class="muted">共 ${thesesBrief.length} 条跟踪中</span></div>
+          <div class="box-head"><span>核心逻辑库在轨标的跟踪</span><span class="muted">共 ${thesesBrief.length} 条</span></div>
           <table>
             <thead><tr><th style="width:16%;">标的</th><th style="width:9%;">立场</th><th style="width:33%;">核心逻辑</th><th>验证路标 / 证伪底线</th><th style="width:10%;">状态</th></tr></thead>
             <tbody>${thesesBrief
@@ -448,20 +477,18 @@ export function buildPeriodicPdfHtml(
         </div>`
       : '';
 
-  // P1: VIP 客户专属第 5 页（宏微合订持仓体检）
   const vipPageHtml =
     vipHoldings.length > 0
       ? `
-  <!-- PAGE 5: VIP 客户专属持仓健康度体检（宏微合订专页） -->
   <div class="page page-break">
-    <div class="section-bar">
-      <h2>05｜VIP 持仓健康度体检（宏微合订专页）</h2>
-      <span>${vipClientName ? `敬呈：${esc(vipClientName)} · ` : ''}四层基本面引擎实时诊断</span>
+    <div class="editorial-sec-head">
+      <div class="sec-eyebrow">VIP PRIVATE BRIEFING · 专属持仓体检</div>
+      <h2 class="sec-title">${vipClientName ? `敬呈 ${esc(vipClientName)}：` : ''}组合健康度与宏观匹配度诊断</h2>
     </div>
     <div class="box avoid-break">
       <div class="box-head">
-        <span>专属持仓基本面与风控全景体检表（共 ${vipHoldings.length} 只）</span>
-        <span class="muted">估值坐标 · 盈利现金流 · 机构一致预期 · 排雷雷达</span>
+        <span>专属持仓四层基本面全景体检（共 ${vipHoldings.length} 只）</span>
+        <span class="muted">估值坐标 · 盈利现金流 · 机构预期 · 排雷雷达</span>
       </div>
       <table>
         <thead>
@@ -488,7 +515,10 @@ export function buildPeriodicPdfHtml(
             const roeStr = q.roe != null ? `ROE ${Number(q.roe).toFixed(1)}%` : 'ROE --';
             const ocfStr = q.ocf_to_ni != null ? `净现比 ${Number(q.ocf_to_ni).toFixed(2)}` : '';
             const divStr = q.dividend_yield != null ? `股息 ${Number(q.dividend_yield).toFixed(2)}%` : '';
-            const upsideStr = cons.target_upside_pct != null ? `一致预期空间 ${Number(cons.target_upside_pct) >= 0 ? '+' : ''}${Number(cons.target_upside_pct).toFixed(1)}%` : '';
+            const upsideStr =
+              cons.target_upside_pct != null
+                ? `一致预期空间 ${Number(cons.target_upside_pct) >= 0 ? '+' : ''}${Number(cons.target_upside_pct).toFixed(1)}%`
+                : '';
             return `<tr>
               <td><b>${esc(item.name || item.code || '--')}</b><div class="muted" style="font-size:9.5px;">${esc(item.code || '')} · ${esc(item.paradigm?.name || '综合范式')}</div></td>
               <td class="num"><b>${item.price != null ? esc(item.price) : '--'}</b><div class="${pctCls(item.pct)}" style="font-size:9.8px;">${fmtP(item.pct)}</div></td>
@@ -505,8 +535,8 @@ export function buildPeriodicPdfHtml(
       </table>
     </div>
     <div class="doc-footer">
-      <span>专属体检说明：以上持仓诊断数据均基于公开财报与市场行情实时测算，旨在辅助审视组合与当前「${esc(macro.regime_label || '宏观环境')}」的匹配度，不构成个股买卖指令。</span>
-      <span style="white-space:nowrap;"><b>${esc(cfg.author_tag || '投研服务专席')}</b> · VIP 定制专页</span>
+      <span>专属体检说明：以上持仓诊断均基于公开财报与市场行情测算，辅助审视组合与「${esc(macro.regime_label || '当前宏观环境')}」的匹配度，不构成个股买卖指令。</span>
+      <span style="white-space:nowrap;"><b>${esc(cfg.author_tag || '投研服务专席')}</b> · VIP 专页</span>
     </div>
   </div>`
       : '';
@@ -516,13 +546,21 @@ export function buildPeriodicPdfHtml(
       (d: any, i: number) => `<div class="dir-card">
       <div class="dir-title"><span class="dir-num">0${i + 1}</span> ${esc(d.direction)}</div>
       <div class="dir-body">${hi(d.why)}</div>
-      ${d.anchor ? `<div class="dir-anchor">跟踪锚点：${hi(d.anchor)}</div>` : ''}
+      ${d.anchor ? `<div class="dir-anchor">观察锚：${hi(d.anchor)}</div>` : ''}
     </div>`,
     )
     .join('');
 
   const runningTitle = esc(cleanFullTitle);
-  const runningAuthor = esc(`${cfg.author_tag || '投研服务专席'} · 仅供投研交流参考`);
+  const runningAuthor = esc(`${cfg.author_tag || '投研服务专席'} · 仅供高净值客户投研交流`);
+
+  const renderEditorialHead = (key: 'review' | 'macro' | 'outlook' | 'advice', dynamicTitle?: string) => {
+    const s = labels[key] || { num: '01', eyebrow: '核心观点', tag: '' };
+    return `<div class="editorial-sec-head">
+      <div class="sec-eyebrow"><span>${esc(s.num)} · ${esc(s.eyebrow)}</span><span>${esc(s.tag)}</span></div>
+      <h2 class="sec-title">${hi(dynamicTitle || s.eyebrow)}</h2>
+    </div>`;
+  };
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -532,28 +570,11 @@ export function buildPeriodicPdfHtml(
 <style>
   @page {
     size: A4;
-    margin: 16mm 13mm 16mm 13mm;
-    @top-left {
-      content: "${runningTitle}";
-      font-size: 8.5px;
-      color: ${themeVars.muted};
-    }
-    @top-right {
-      content: "${esc(anchorText)}";
-      font-size: 8.5px;
-      color: ${themeVars.muted};
-    }
-    @bottom-left {
-      content: "${runningAuthor}";
-      font-size: 8.5px;
-      color: ${themeVars.muted};
-    }
-    @bottom-right {
-      content: "第 " counter(page) " / " counter(pages) " 页";
-      font-size: 8.5px;
-      font-weight: 700;
-      color: ${themeVars.muted};
-    }
+    margin: 18mm 16mm 18mm 16mm;
+    @top-left { content: "${runningTitle}"; font-size: 8.5px; color: ${themeVars.muted}; }
+    @top-right { content: "${esc(anchorText)}"; font-size: 8.5px; color: ${themeVars.muted}; }
+    @bottom-left { content: "${runningAuthor}"; font-size: 8.5px; color: ${themeVars.muted}; }
+    @bottom-right { content: "第 " counter(page) " / " counter(pages) " 页"; font-size: 8.5px; font-weight: 700; color: ${themeVars.muted}; }
   }
   @page :first {
     @top-left { content: none; }
@@ -566,127 +587,172 @@ export function buildPeriodicPdfHtml(
     background: ${themeVars.pageBg};
     color: ${themeVars.text};
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    font-size: 11.5px;
-    line-height: 1.62;
+    font-size: 11.8px;
+    line-height: 1.72;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
-  .page {
-    width: 100%;
-    max-width: 780px;
-    margin: 0 auto;
-    padding: 8px 4px;
-  }
-  .page-break {
-    page-break-before: always;
-    break-before: page;
-  }
-  .avoid-break {
-    page-break-inside: avoid;
-    break-inside: avoid;
-  }
+  .serif { font-family: "Songti SC", "STSong", "Noto Serif SC", Georgia, serif; }
+  .page { width: 100%; max-width: 760px; margin: 0 auto; padding: 6px 2px; }
+  .page-break { page-break-before: always; break-before: page; }
+  .avoid-break { page-break-inside: avoid; break-inside: avoid; }
+
+  /* 私行杂志封面 */
   .cover-banner {
     background: ${themeVars.heroBg};
     color: #F8FAFC;
-    padding: 26px 26px 22px;
-    border-radius: 10px;
-    border-bottom: 3px solid ${isDark ? '#E5C77A' : '#F59E0B'};
-    margin-bottom: 16px;
+    padding: 34px 32px 28px;
+    border-radius: 8px;
+    border-bottom: 4px solid ${isDark ? '#E5C77A' : '#C89B54'};
+    margin-bottom: 20px;
   }
   .cover-kicker {
     display: flex;
     justify-content: space-between;
     font-size: 10.5px;
-    letter-spacing: 1px;
-    color: ${isDark ? '#E5C77A' : '#FCD34D'};
+    letter-spacing: 1.6px;
+    color: ${isDark ? '#E5C77A' : '#F3D299'};
     font-weight: 700;
-    margin-bottom: 10px;
+    margin-bottom: 14px;
+    text-transform: uppercase;
   }
   .cover-title {
-    font-size: 24px;
+    font-family: "Songti SC", "STSong", "Noto Serif SC", Georgia, serif;
+    font-size: 28px;
     font-weight: 900;
-    letter-spacing: 0.5px;
-    margin: 0 0 8px 0;
+    letter-spacing: 0.8px;
+    margin: 0 0 12px 0;
+    line-height: 1.25;
   }
   .cover-anchor {
     display: inline-block;
     background: rgba(255,255,255,0.12);
-    padding: 4px 10px;
+    padding: 4px 12px;
     border-radius: 999px;
     font-size: 11px;
-    margin-bottom: 14px;
+    margin-bottom: 18px;
   }
   .cover-summary {
-    font-size: 12.8px;
-    line-height: 1.72;
-    border-left: 3px solid ${isDark ? '#E5C77A' : '#FCD34D'};
-    padding-left: 12px;
-    color: rgba(248,250,252,0.95);
+    font-size: 13.5px;
+    line-height: 1.82;
+    border-left: 3px solid ${isDark ? '#E5C77A' : '#F3D299'};
+    padding-left: 14px;
+    color: rgba(248,250,252,0.96);
   }
-  .section-bar {
+
+  /* 精简 5 指标 KPI 卡片 */
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 9px;
+    margin-bottom: 18px;
+  }
+  .kpi-item {
+    background: ${themeVars.cardBg};
+    border: 1px solid ${themeVars.border};
+    border-radius: 6px;
+    padding: 10px 10px;
+    text-align: center;
+  }
+  .kpi-name { font-size: 10.5px; color: ${themeVars.muted}; margin-bottom: 4px; font-weight: 600; }
+  .kpi-pct { font-size: 15px; font-weight: 900; font-variant-numeric: tabular-nums; margin-bottom: 2px; }
+  .kpi-sub { font-size: 9.5px; color: ${themeVars.muted}; font-variant-numeric: tabular-nums; }
+
+  /* 杂志目录 */
+  .toc-box {
+    background: ${themeVars.cardBg};
+    border: 1px solid ${themeVars.border};
+    border-radius: 8px;
+    padding: 16px 20px;
+    margin-bottom: 16px;
+  }
+  .toc-head {
     display: flex;
     justify-content: space-between;
-    align-items: center;
-    border-bottom: 2px solid ${themeVars.accent};
-    padding-bottom: 5px;
-    margin: 0 0 12px 0;
-  }
-  .section-bar h2 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 800;
+    font-size: 11px;
+    letter-spacing: 1.2px;
     color: ${themeVars.accent};
+    font-weight: 800;
+    margin-bottom: 12px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid ${themeVars.border};
   }
-  .section-bar span {
+  .toc-item {
+    display: flex;
+    gap: 12px;
+    align-items: baseline;
+    padding: 7px 0;
+    border-bottom: 1px dashed ${themeVars.border};
+  }
+  .toc-item:last-child { border-bottom: none; }
+  .toc-num {
+    font-family: "Songti SC", "STSong", Georgia, serif;
+    font-size: 15px;
+    font-weight: 900;
+    color: ${themeVars.accent};
+    width: 24px;
+    flex-shrink: 0;
+  }
+  .toc-eyebrow { font-size: 10.5px; color: ${themeVars.muted}; font-weight: 700; margin-bottom: 2px; }
+  .toc-headline { font-size: 12.8px; font-weight: 700; color: ${themeVars.text}; }
+
+  /* 杂志章节头：眉标 + 大号观点标题 */
+  .editorial-sec-head {
+    margin: 0 0 14px 0;
+    padding-bottom: 8px;
+    border-bottom: 1.5px solid ${themeVars.accent};
+  }
+  .sec-eyebrow {
+    display: flex;
+    justify-content: space-between;
     font-size: 10.5px;
-    color: ${themeVars.muted};
+    font-weight: 700;
+    letter-spacing: 1.2px;
+    color: ${themeVars.accent};
+    margin-bottom: 4px;
   }
-  .box {
+  .sec-title {
+    font-family: "Songti SC", "STSong", "Noto Serif SC", Georgia, serif;
+    font-size: 18px;
+    font-weight: 900;
+    color: ${themeVars.text};
+    margin: 0;
+    line-height: 1.38;
+  }
+
+  .chart-card, .box {
     background: ${themeVars.cardBg};
     border: 1px solid ${themeVars.border};
     border-radius: 7px;
-    padding: 10px 12px;
-    margin-bottom: 11px;
+    padding: 12px 15px;
+    margin-bottom: 14px;
   }
   .box-head {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    font-size: 12px;
+    font-size: 11.8px;
     font-weight: 700;
     color: ${themeVars.text};
-    margin-bottom: 7px;
+    margin-bottom: 8px;
   }
   .legend-row { display: flex; gap: 10px; flex-wrap: wrap; font-size: 10px; font-weight: 500; }
   .legend-item { display: inline-flex; align-items: center; gap: 4px; color: ${themeVars.sub}; }
   .legend-item i { display: inline-block; width: 8px; height: 2.5px; border-radius: 2px; }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 10.8px;
-  }
-  th, td {
-    padding: 5.5px 7px;
-    border-bottom: 1px solid ${themeVars.border};
-    text-align: left;
-  }
-  th {
-    background: ${themeVars.subtleBg};
-    color: ${themeVars.muted};
-    font-weight: 700;
-  }
+  table { width: 100%; border-collapse: collapse; font-size: 10.5px; }
+  th, td { padding: 5.5px 7px; border-bottom: 1px solid ${themeVars.border}; text-align: left; }
+  th { background: ${themeVars.subtleBg}; color: ${themeVars.muted}; font-weight: 700; }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
   .up { color: ${themeVars.up}; }
   .down { color: ${themeVars.down}; }
   .muted { color: ${themeVars.muted}; }
-  .hi-up { color: ${themeVars.up}; background: ${isDark ? 'rgba(248,113,113,0.16)' : 'rgba(220,38,38,0.08)'}; padding: 0 3px; border-radius: 3px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .hi-down { color: ${themeVars.down}; background: ${isDark ? 'rgba(52,211,153,0.16)' : 'rgba(5,150,105,0.08)'}; padding: 0 3px; border-radius: 3px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .hi-num { color: ${isDark ? '#FDE68A' : '#0F1D3A'}; background: ${isDark ? 'rgba(253,230,138,0.12)' : 'rgba(15,23,42,0.06)'}; padding: 0 3px; border-radius: 3px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .hi-key { color: ${isDark ? '#FDE68A' : '#1E3A8A'}; background: ${isDark ? 'rgba(253,230,138,0.14)' : 'rgba(29,78,216,0.08)'}; padding: 0 3px; border-radius: 3px; font-weight: 700; }
-  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .hi-up { color: ${themeVars.up}; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .hi-down { color: ${themeVars.down}; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .hi-num { color: ${isDark ? '#FDE68A' : '#1C1917'}; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .hi-key { color: ${isDark ? '#FDE68A' : '#9A6B2F'}; font-weight: 700; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 11px; }
   .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-  .prose-title { font-size: 13px; font-weight: 800; margin-bottom: 5px; color: ${themeVars.text}; }
-  .prose { font-size: 11.8px; line-height: 1.72; color: ${themeVars.sub}; margin: 0 0 8px 0; }
+  .prose { font-size: 12.2px; line-height: 1.82; color: ${themeVars.sub}; margin: 0 0 10px 0; }
   .pill {
     display: inline-block;
     padding: 1px 7px;
@@ -700,8 +766,8 @@ export function buildPeriodicPdfHtml(
     position: relative;
     height: 10px;
     border-radius: 5px;
-    background: linear-gradient(90deg, #10B981 0%, #F59E0B 50%, #EF4444 100%);
-    margin: 6px 0 4px;
+    background: linear-gradient(90deg, #059669 0%, #D97706 50%, #DC2626 100%);
+    margin: 7px 0 5px;
   }
   .ruler-pin {
     position: absolute;
@@ -709,35 +775,35 @@ export function buildPeriodicPdfHtml(
     width: 12px;
     height: 14px;
     border-radius: 3px;
-    background: ${isDark ? '#F8FAFC' : '#0F172A'};
+    background: ${isDark ? '#F8FAFC' : '#1C1917'};
     border: 2px solid ${isDark ? '#0F172A' : '#FFFFFF'};
   }
   .stance-box {
-    background: ${isDark ? 'rgba(212,180,106,0.12)' : '#FDFBF7'};
-    border: 1px solid ${isDark ? 'rgba(212,180,106,0.38)' : '#E7D4AF'};
-    border-left: 4px solid ${isDark ? '#E5C77A' : '#B45309'};
+    background: ${isDark ? 'rgba(212,180,106,0.12)' : '#FDF8EE'};
+    border: 1px solid ${isDark ? 'rgba(212,180,106,0.38)' : '#E5CCA0'};
+    border-left: 4px solid ${themeVars.accent};
     border-radius: 6px;
-    padding: 10px 13px;
-    font-size: 13.5px;
+    padding: 12px 15px;
+    font-size: 13.8px;
     font-weight: 800;
-    color: ${isDark ? '#FDE68A' : '#92400E'};
-    margin-bottom: 10px;
+    color: ${isDark ? '#FDE68A' : '#78350F'};
+    margin-bottom: 12px;
   }
   .dir-card {
     background: ${themeVars.subtleBg};
     border: 1px solid ${themeVars.border};
     border-radius: 6px;
-    padding: 8px 10px;
+    padding: 10px 12px;
   }
-  .dir-title { font-size: 12px; font-weight: 800; margin-bottom: 3px; }
+  .dir-title { font-size: 12.2px; font-weight: 800; margin-bottom: 4px; color: ${themeVars.text}; }
   .dir-num { color: ${themeVars.accent}; margin-right: 4px; }
-  .dir-body { font-size: 11px; color: ${themeVars.sub}; line-height: 1.58; }
-  .dir-anchor { font-size: 10px; color: ${themeVars.muted}; margin-top: 4px; padding-top: 4px; border-top: 1px dashed ${themeVars.border}; }
-  .call-warn { border-left: 3px solid #D97706; background: ${themeVars.subtleBg}; padding: 8px 10px; border-radius: 5px; font-size: 11.2px; }
-  .call-risk { border-left: 3px solid #DC2626; background: ${themeVars.subtleBg}; padding: 8px 10px; border-radius: 5px; font-size: 11.2px; }
+  .dir-body { font-size: 11.4px; color: ${themeVars.sub}; line-height: 1.66; }
+  .dir-anchor { font-size: 10.2px; color: ${themeVars.muted}; margin-top: 5px; padding-top: 5px; border-top: 1px dashed ${themeVars.border}; }
+  .call-warn { border-left: 3px solid #D97706; background: ${themeVars.subtleBg}; padding: 9px 12px; border-radius: 5px; font-size: 11.5px; }
+  .call-risk { border-left: 3px solid #DC2626; background: ${themeVars.subtleBg}; padding: 9px 12px; border-radius: 5px; font-size: 11.5px; }
   .doc-footer {
-    margin-top: 14px;
-    padding-top: 8px;
+    margin-top: 16px;
+    padding-top: 9px;
     border-top: 1px solid ${themeVars.border};
     display: flex;
     justify-content: space-between;
@@ -745,70 +811,86 @@ export function buildPeriodicPdfHtml(
     font-size: 9.8px;
     color: ${themeVars.muted};
   }
-  ul { margin: 4px 0 0 18px; padding: 0; }
-  li { margin-bottom: 4px; color: ${themeVars.sub}; }
+  ul { margin: 5px 0 0 18px; padding: 0; }
+  li { margin-bottom: 5px; color: ${themeVars.sub}; font-size: 11.6px; }
 </style>
 </head>
 <body>
 
-  <!-- PAGE 1: 机构封面与执行摘要 -->
+  <!-- PAGE 1: 私行杂志封面 + 核心指标条 + 观点导览目录 -->
   <div class="page">
     <div class="cover-banner">
       <div class="cover-kicker">
-        <span>${esc(meta.horizon_tag || '周期战略研报')} · INSTITUTIONAL STRATEGY REPORT</span>
+        <span>${esc(meta.horizon_tag || '见微 · 周期观察')} · ASTOCK LENS</span>
         <span>${esc(cfg.author_tag || '投研服务专席')}</span>
       </div>
       <h1 class="cover-title">${esc(cleanFullTitle)}</h1>
       <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
         <div class="cover-anchor">${esc(anchorText)}</div>
-        ${vipClientName ? `<div class="cover-anchor" style="background:rgba(245,158,11,0.28); border:1px solid rgba(252,211,77,0.65); color:#FEF3C7; font-weight:700;">敬呈：${esc(vipClientName)} 专属定制版</div>` : ''}
+        ${vipClientName ? `<div class="cover-anchor" style="background:rgba(245,158,11,0.28); border:1px solid rgba(252,211,77,0.65); color:#FEF3C7; font-weight:700;">敬呈：${esc(vipClientName)} 专属私享版</div>` : ''}
       </div>
+      ${reportView?.grounding?.passed === false || reportView?.compliance?.passed === false ? '<div class="cover-anchor">待核验草稿 · 请勿对外发布</div>' : ''}
       <div class="cover-summary">${hi(reportView?.executive_summary || '暂无总定调')}</div>
     </div>
 
-    <div class="box avoid-break">
-      <div class="box-head">
-        <span>核心宽基指数区间表现总览（含深证综指）</span>
-        <span class="muted">日均成交 ${turnover?.avg_turnover_yi ? `${Math.round(turnover.avg_turnover_yi)} 亿元` : '--'}${
-          turnover?.diff_pct != null ? `（环比 ${turnover.diff_pct >= 0 ? '+' : ''}${turnover.diff_pct}%）` : ''
-        }</span>
+    ${kpiCardsHtml ? `<div class="kpi-strip avoid-break">${kpiCardsHtml}</div>` : ''}
+
+    <div class="toc-box avoid-break">
+      <div class="toc-head">
+        <span>本期核心观点导览 · EXECUTIVE CONTENTS</span>
+        <span>宏观坐标：${esc(macro.regime_label || '观察期')} · 日均成交 ${turnover?.avg_turnover_yi != null ? `${Math.round(turnover.avg_turnover_yi)}亿` : '--'}</span>
       </div>
-      <table>
-        <thead><tr><th>核心指数</th><th class="num">期末收盘</th><th class="num">区间涨跌</th><th class="num">最大回撤</th><th class="num">区间高/低点</th></tr></thead>
-        <tbody>${idxRowsHtml}</tbody>
-      </table>
+      <div class="toc-item">
+        <div class="toc-num">${esc(labels.review?.num || '01')}</div>
+        <div>
+          <div class="toc-eyebrow">${esc(labels.review?.eyebrow || '核心复盘')}</div>
+          <div class="toc-headline">${esc(rev.headline || '区间走势与核心定价主线')}</div>
+        </div>
+      </div>
+      <div class="toc-item">
+        <div class="toc-num">${esc(labels.macro?.num || '02')}</div>
+        <div>
+          <div class="toc-eyebrow">${esc(labels.macro?.eyebrow || '资金与宏观')}</div>
+          <div class="toc-headline">${esc(mac.headline || '宏观流动性与结构博弈解读')}</div>
+        </div>
+      </div>
+      <div class="toc-item">
+        <div class="toc-num">${esc(labels.outlook?.num || '03')}</div>
+        <div>
+          <div class="toc-eyebrow">${esc(labels.outlook?.eyebrow || '前瞻与催化')}</div>
+          <div class="toc-headline">${esc(out.headline || '下阶段关键催化与情景推演')}</div>
+        </div>
+      </div>
+      <div class="toc-item">
+        <div class="toc-num">${esc(labels.advice?.num || '04')}</div>
+        <div>
+          <div class="toc-eyebrow">${esc(labels.advice?.eyebrow || '应对策略')}</div>
+          <div class="toc-headline">${esc(adv.stance_headline || '资产配置与风险修正线')}</div>
+        </div>
+      </div>
+      <div class="toc-item">
+        <div class="toc-num">附</div>
+        <div>
+          <div class="toc-eyebrow">数据附录 · DATA APPENDIX</div>
+          <div class="toc-headline">宽基与跨资产明细、行业拥挤度榜单、6维宏观斜率台账${vipHoldings.length > 0 ? `及 ${vipClientName || 'VIP'} 持仓体检专页` : ''}</div>
+        </div>
+      </div>
     </div>
 
     ${
-      crossAssets.length > 0
-        ? `<div class="box avoid-break">
-            <div class="box-head"><span>全球大类资产同期坐标（人民币场内 ETF 口径）</span><span class="muted">跨资产比价参照</span></div>
-            <table>
-              <thead><tr><th>大类资产</th><th>资产属性</th><th class="num">区间涨跌</th><th class="num">区间最大回撤</th></tr></thead>
-              <tbody>${crossRowsHtml}</tbody>
-            </table>
+      priorVerif.has_prior
+        ? `<div class="box avoid-break" style="border-left:3px solid ${themeVars.accent};">
+            <div class="box-head"><span>上期观点回溯验真（${esc(priorVerif.prior_date)}）</span><span class="muted">透明复盘</span></div>
+            <div style="font-size:11.5px; color:${themeVars.sub};">前瞻：${esc(priorVerif.prior_thesis)}</div>
+            <div style="font-size:11.8px; font-weight:700; color:${themeVars.text}; margin-top:3px;">${esc(priorVerif.actual_outcome)}</div>
           </div>`
         : ''
     }
-
-    <div class="box avoid-break">
-      <div class="box-head"><span>本期研报导览</span><span class="muted">宏观坐标：${esc(macro.regime_label || '观察期')}</span></div>
-      <div class="grid-2" style="font-size:11px; color:${themeVars.sub};">
-        <div><b>01 谁涨了、谁跌了</b>：宽基指数表现、盈利估值拆解、领涨领跌行业</div>
-        <div><b>02 为什么这么走</b>：大白话宏观解读、资金面与估值赔率对照</div>
-        <div><b>03 接下来看什么</b>：下阶段推演、重点观察信号与关键时间节点${granularity === 'annual' ? '（含赔率矩阵）' : ''}</div>
-        <div><b>04 ${esc(bounds.forecast_short ? `${bounds.forecast_short}操作思路` : '后续操作思路')}</b>：直接结论、重点方向、需要避开的坑与修正线</div>
-        ${vipHoldings.length > 0 ? `<div style="grid-column:1 / -1;"><b>05 VIP 持仓健康度体检</b>：${vipClientName ? `${esc(vipClientName)} ` : ''}专属 ${vipHoldings.length} 只持仓四层基本面与排雷诊断</div>` : ''}
-      </div>
-    </div>
   </div>
 
-  <!-- PAGE 2: 01 谁涨了、谁跌了 -->
+  <!-- PAGE 2: 01 + 02 深度主叙事与核心图表（杂志留白排版） -->
   <div class="page page-break">
-    <div class="section-bar">
-      <h2>01｜谁涨了、谁跌了</h2>
-      <span>${esc(bounds.review_short || '本期')}复盘 · 指数走势 · 行业强弱</span>
-    </div>
+    ${renderEditorialHead('review', rev.headline)}
 
     ${buildNormalizedCurveSvgString(data?.index_chart, isDark)}
 
@@ -816,53 +898,25 @@ export function buildPeriodicPdfHtml(
       attribution?.available
         ? `<div class="box avoid-break">
             <div class="box-head">
-              <span>沪深300 涨跌归因拆解（${esc(attribution.driver_label)}）</span>
-              <span class="num ${pctCls(attribution.total_pct)}"><b>区间总涨跌 ${fmtP(attribution.total_pct)}</b></span>
+              <span>沪深300 涨跌归因（${esc(attribution.driver_label)}）</span>
+              <span class="num ${pctCls(attribution.total_pct)}"><b>区间涨跌 ${fmtP(attribution.total_pct)}</b></span>
             </div>
-            <div class="grid-2">
+            <div class="grid-2" style="font-size:11.5px;">
               <div>估值 PE 贡献：<b class="${pctCls(attribution.pe_contribution_pct)}">${fmtP(attribution.pe_contribution_pct)}</b>（${esc(attribution.start_pe)}x → ${esc(attribution.end_pe)}x）</div>
-              <div>盈利 EPS 贡献：<b class="${pctCls(attribution.eps_contribution_pct)}">${fmtP(attribution.eps_contribution_pct)}</b>（基本面盈利兑现）</div>
+              <div>盈利 EPS 贡献：<b class="${pctCls(attribution.eps_contribution_pct)}">${fmtP(attribution.eps_contribution_pct)}</b></div>
             </div>
           </div>`
         : ''
     }
 
-    ${weeklyRhythmHtml}
-    ${annualQuartersHtml}
-
-    <div class="grid-2 avoid-break" style="margin-bottom:11px;">
-      <div class="box" style="margin-bottom:0;">
-        <div class="box-head"><span class="up">同花顺行业领涨前八（区间复利）</span></div>
-        <table>
-          <thead><tr><th>#</th><th>行业</th><th class="num">复利</th><th class="num">拥挤度</th><th class="num">主力(亿)</th></tr></thead>
-          <tbody>${indTopHtml}</tbody>
-        </table>
-      </div>
-      <div class="box" style="margin-bottom:0;">
-        <div class="box-head"><span class="down">同花顺行业回调靠前（风险释放）</span></div>
-        <table>
-          <thead><tr><th>#</th><th>行业</th><th class="num">复利</th><th class="num">拥挤度</th><th class="num">主力(亿)</th></tr></thead>
-          <tbody>${indBotHtml}</tbody>
-        </table>
-      </div>
-    </div>
-
     <div class="box avoid-break">
-      ${
-        priorVerif.has_prior
-          ? `<div style="margin-bottom:8px; padding:6px 9px; border-left:3px solid ${themeVars.accent}; background:${themeVars.subtleBg}; font-size:11px;">
-              <b>上期观点验真（${esc(priorVerif.prior_date)}）</b>：前瞻「${esc(priorVerif.prior_thesis)}」｜<b>${esc(priorVerif.actual_outcome)}</b>
-            </div>`
-          : ''
-      }
-      <div class="prose-title">${hi(rev.headline || '区间复盘结论')}</div>
       <p class="prose">${hi(rev.recap || '')}</p>
       ${
         styleDiag?.style_tag
-          ? `<div style="font-size:10.8px; color:${themeVars.muted}; margin-bottom:5px;">
-              市场结构诊断：<b>${esc(styleDiag.style_tag)}</b> · ${esc(styleDiag.structure_tag)}（成长-大盘剪刀差 ${fmtP(styleDiag.growth_vs_value)}${
+          ? `<div style="font-size:11px; color:${themeVars.muted}; margin-bottom:6px;">
+              结构坐标：<b>${esc(styleDiag.style_tag)}</b> · ${esc(styleDiag.structure_tag)}（成长-大盘剪刀差 ${fmtP(styleDiag.growth_vs_value)}${
                 styleDiag.industry_dispersion != null ? ` · 行业首尾极差 ${styleDiag.industry_dispersion}%` : ''
-              }${styleDiag.avg_up_ratio_pct != null ? ` · 日均红盘率 ${styleDiag.avg_up_ratio_pct}%` : ''}）
+              }）
             </div>`
           : ''
       }
@@ -873,14 +927,8 @@ export function buildPeriodicPdfHtml(
       }
     </div>
 
-    ${trackRecordHtml}
-  </div>
-
-  <!-- PAGE 3: 02 为什么这么走 -->
-  <div class="page page-break">
-    <div class="section-bar">
-      <h2>02｜为什么这么走</h2>
-      <span>宏观与资金大白话 · ${esc(macro.regime_label || '观察期')}</span>
+    <div style="margin-top:20px;">
+      ${renderEditorialHead('macro', mac.headline)}
     </div>
 
     ${
@@ -902,7 +950,7 @@ export function buildPeriodicPdfHtml(
       (compass.pillars || []).length > 0
         ? `<div class="box avoid-break">
             <div class="box-head"><span>四维宏观定价罗盘（0~100定量评分）</span></div>
-            <div class="grid-4" style="margin-bottom:7px;">
+            <div class="grid-4" style="margin-bottom:6px;">
               ${(compass.pillars || [])
                 .map(
                   (p: any) => `<div style="background:${themeVars.subtleBg}; padding:7px 9px; border-radius:6px;">
@@ -912,10 +960,105 @@ export function buildPeriodicPdfHtml(
                 )
                 .join('')}
             </div>
-            ${compass.core_contradiction ? `<div style="font-size:11.2px; font-weight:700;">${esc(compass.core_contradiction)}</div>` : ''}
           </div>`
         : ''
     }
+
+    <div class="box avoid-break">
+      <p class="prose">${hi(mac.analysis || '')}</p>
+      ${
+        (mac.transmission_points || []).length > 0
+          ? `<ul>${(mac.transmission_points || []).slice(0, 4).map((tp: string) => `<li>${hi(tp)}</li>`).join('')}</ul>`
+          : ''
+      }
+    </div>
+  </div>
+
+  <!-- PAGE 3: 03 + 04 关键催化、应对策略与风险底线 -->
+  <div class="page page-break">
+    ${renderEditorialHead('outlook', out.headline)}
+
+    <div class="box avoid-break">
+      <p class="prose"><b>核心情景推演：</b>${hi(out.base_case || '')}</p>
+      <div class="grid-2">
+        <div class="dir-card"><b class="up">走强确认锚：</b>${hi(out.upside_catalyst || '--')}</div>
+        <div class="call-risk"><b class="down">风险底线：</b>${hi(out.pressure_scenario || '--')}</div>
+      </div>
+    </div>
+
+    ${annualMatrixHtml}
+    ${annualRoadmapHtml}
+    ${calendarHtml}
+
+    <div style="margin-top:20px;">
+      ${renderEditorialHead('advice', adv.stance_headline)}
+    </div>
+
+    <div class="box avoid-break">
+      ${adv.stance_headline ? `<div class="stance-box">${hi(adv.stance_headline)}</div>` : ''}
+      ${adv.primary_playbook ? `<p class="prose" style="color:${themeVars.text}; font-size:12.4px;">${hi(adv.primary_playbook)}</p>` : ''}
+      ${focusDirsHtml ? `<div class="grid-2" style="margin-bottom:11px;">${focusDirsHtml}</div>` : ''}
+      <div class="grid-2">
+        ${adv.trap_to_avoid ? `<div class="call-warn"><b style="color:#D97706;">避坑提醒：</b>${hi(adv.trap_to_avoid)}</div>` : ''}
+        ${adv.wrong_if ? `<div class="call-risk"><b style="color:#DC2626;">证伪与修正线：</b>${hi(adv.wrong_if)}</div>` : ''}
+      </div>
+    </div>
+
+    <div class="doc-footer">
+      <span>${esc(cfg.compliance_footer || '风险提示：以上内容基于公开数据整理，仅供投研交流参考，不构成具体证券买卖建议或收益承诺。')}</span>
+      <span style="white-space:nowrap;"><b>${esc(cfg.author_tag || '投研服务专席')}</b> · ${esc(reportView?.updated_at || '')}</span>
+    </div>
+  </div>
+
+  <!-- PAGE 4: 独立数据附录（将所有高密度明细表后置，保证正文杂志级阅读体验） -->
+  <div class="page page-break">
+    <div class="editorial-sec-head">
+      <div class="sec-eyebrow"><span>APPENDIX · 数据附录</span><span>全量台账与客观测算明细</span></div>
+      <h2 class="sec-title">核心指数、行业拥挤度与宏观二阶导台账</h2>
+    </div>
+
+    <div class="box avoid-break">
+      <div class="box-head">
+        <span>核心宽基指数区间表现明细</span>
+        <span class="muted">日均成交 ${turnover?.avg_turnover_yi != null ? `${Math.round(turnover.avg_turnover_yi)} 亿元` : '--'}</span>
+      </div>
+      <table>
+        <thead><tr><th>核心指数</th><th class="num">期末收盘</th><th class="num">区间涨跌</th><th class="num">最大回撤</th><th class="num">区间高/低点</th></tr></thead>
+        <tbody>${idxRowsHtml}</tbody>
+      </table>
+    </div>
+
+    ${
+      crossAssets.length > 0
+        ? `<div class="box avoid-break">
+            <div class="box-head"><span>全球大类资产同期坐标（场内 ETF 口径）</span></div>
+            <table>
+              <thead><tr><th>大类资产</th><th>资产属性</th><th class="num">区间涨跌</th><th class="num">区间最大回撤</th></tr></thead>
+              <tbody>${crossRowsHtml}</tbody>
+            </table>
+          </div>`
+        : ''
+    }
+
+    <div class="grid-2 avoid-break" style="margin-bottom:14px;">
+      <div class="box" style="margin-bottom:0;">
+        <div class="box-head"><span class="up">同花顺行业领涨前八</span></div>
+        <table>
+          <thead><tr><th>#</th><th>行业</th><th class="num">复利</th><th class="num">拥挤度</th><th class="num">主力(亿)</th></tr></thead>
+          <tbody>${indTopHtml}</tbody>
+        </table>
+      </div>
+      <div class="box" style="margin-bottom:0;">
+        <div class="box-head"><span class="down">同花顺行业回调靠前</span></div>
+        <table>
+          <thead><tr><th>#</th><th>行业</th><th class="num">复利</th><th class="num">拥挤度</th><th class="num">主力(亿)</th></tr></thead>
+          <tbody>${indBotHtml}</tbody>
+        </table>
+      </div>
+    </div>
+
+    ${weeklyRhythmHtml}
+    ${annualQuartersHtml}
 
     <div class="box avoid-break">
       <div class="box-head"><span>6 维宏观二阶导完整监测台账</span></div>
@@ -928,7 +1071,7 @@ export function buildPeriodicPdfHtml(
     ${
       transmission.length > 0
         ? `<div class="box avoid-break">
-            <div class="box-head"><span>宏观象限 → 四大资产/风格传导矩阵</span></div>
+            <div class="box-head"><span>宏观象限 → 资产/风格传导矩阵</span></div>
             <table>
               <thead><tr><th style="width:18%;">资产/风格</th><th style="width:18%;">景气定调</th><th>核心宏观驱动</th><th style="width:28%;">反转观察锚</th></tr></thead>
               <tbody>${transRowsHtml}</tbody>
@@ -937,52 +1080,8 @@ export function buildPeriodicPdfHtml(
         : ''
     }
 
-    <div class="box avoid-break">
-      <div class="prose-title">${hi(mac.headline || '宏观与资金解读')}</div>
-      <p class="prose">${hi(mac.analysis || '')}</p>
-    </div>
-  </div>
-
-  <!-- PAGE 4: 03 接下来看什么 + 04 后续操作思路 -->
-  <div class="page page-break">
-    <div class="section-bar">
-      <h2>03｜接下来看什么</h2>
-      <span>${esc(bounds.forecast_short || '下阶段')}观察重点 · 关键节点</span>
-    </div>
-
-    <div class="box avoid-break">
-      <div class="prose-title">${hi(out.headline || '下阶段核心判断')}</div>
-      <p class="prose"><b>核心判断：</b>${hi(out.base_case || '')}</p>
-      <div class="grid-2">
-        <div class="dir-card"><b class="up">走强信号：</b>${hi(out.upside_catalyst || '--')}</div>
-        <div class="call-risk"><b class="down">风险底线：</b>${hi(out.pressure_scenario || '--')}</div>
-      </div>
-    </div>
-
-    ${annualMatrixHtml}
-    ${annualRoadmapHtml}
-    ${calendarHtml}
+    ${trackRecordHtml}
     ${thesesHtml}
-
-    <div class="section-bar" style="margin-top:14px;">
-      <h2>04｜${esc(bounds.forecast_short ? `${bounds.forecast_short}操作思路` : '后续操作思路')}</h2>
-      <span>直接给结论 · 附风险底线</span>
-    </div>
-
-    <div class="box avoid-break">
-      ${adv.stance_headline ? `<div class="stance-box">${hi(adv.stance_headline)}</div>` : ''}
-      ${adv.primary_playbook ? `<p class="prose" style="color:${themeVars.text}; font-size:12px;">${hi(adv.primary_playbook)}</p>` : ''}
-      ${focusDirsHtml ? `<div class="grid-2" style="margin-bottom:10px;">${focusDirsHtml}</div>` : ''}
-      <div class="grid-2">
-        ${adv.trap_to_avoid ? `<div class="call-warn"><b style="color:#D97706;">需要避开的坑：</b>${hi(adv.trap_to_avoid)}</div>` : ''}
-        ${adv.wrong_if ? `<div class="call-risk"><b style="color:#DC2626;">看错与修正线：</b>${hi(adv.wrong_if)}</div>` : ''}
-      </div>
-    </div>
-
-    <div class="doc-footer">
-      <span>${esc(cfg.compliance_footer || '风险提示：以上内容基于公开数据整理，仅供投研交流参考，不构成具体证券买卖建议或收益承诺。')}</span>
-      <span style="white-space:nowrap;"><b>${esc(cfg.author_tag || '投研服务专席')}</b> · ${esc(reportView?.updated_at || '')}</span>
-    </div>
   </div>
   ${vipPageHtml}
 

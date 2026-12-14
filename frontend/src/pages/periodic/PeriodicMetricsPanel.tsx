@@ -279,9 +279,22 @@ export const PeriodicMetricsPanel: React.FC<PeriodicMetricsPanelProps> = ({ data
                 {macro.regime_label}
               </Tag>
             )}
+            {(macro.data_quality?.stale_count || 0) > 0 && (
+              <Tag color="orange" style={{ margin: 0 }}>
+                {macro.data_quality.stale_count} 项滞后
+              </Tag>
+            )}
           </Space>
         }
       >
+        {(macro.data_quality?.stale_count || 0) > 0 && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 10, fontSize: 12, padding: '6px 10px' }}
+            message={`部分宏观指标滞后于截止日：${(macro.data_quality.stale_indicators || []).map((s: any) => `${s.label}(${s.latest_period || s.latest_date || '缺失'})`).join('、')}，建议点击上方「同步宏观与 ERP」更新。`}
+          />
+        )}
         <Row gutter={[8, 8]} style={{ marginBottom: 12 }}>
           {macroCards.map((c) => (
             <Col key={c.label} xs={12} sm={8}>
@@ -330,41 +343,55 @@ export const PeriodicMetricsPanel: React.FC<PeriodicMetricsPanelProps> = ({ data
       </Card>
 
       {/* 3. 同花顺 90 行业区间复利排名与拥挤度 */}
-      <Card size="small" title="同花顺 90 行业区间复利与拥挤度（DuckDB 台账）">
+      <Card
+        size="small"
+        title={
+          <Space size={8} wrap>
+            <span>同花顺 90 行业区间复利与拥挤度（本地台账）</span>
+            {industries.coverage_ratio != null && (
+              <Tag color={industries.coverage_tier === 'full' ? 'green' : industries.coverage_tier === 'high' ? 'blue' : 'orange'} style={{ margin: 0 }}>
+                覆盖率 {Math.round(Number(industries.coverage_ratio) * 100)}%
+              </Tag>
+            )}
+          </Space>
+        }
+      >
         {industries.source_note && (
           <Alert
-            type={industries.days_covered >= 3 ? 'info' : 'warning'}
+            type={industries.coverage_tier === 'full' ? 'info' : 'warning'}
             showIcon
             message={industries.source_note}
-            style={{ marginBottom: 10, fontSize: 12, padding: '6px 10px' }}
+            style={{ marginBottom: industries.can_rank === false ? 0 : 10, fontSize: 12, padding: '6px 10px' }}
           />
         )}
-        <Tabs
-          size="small"
-          items={[
-            {
-              key: 'top',
-              label: `领涨前排 (${(industries.top || []).length})`,
-              children: (
-                <Table size="small" pagination={false} rowKey="name" columns={indColumns} dataSource={industries.top || []} />
-              ),
-            },
-            {
-              key: 'bottom',
-              label: `回调靠前 (${(industries.bottom || []).length})`,
-              children: (
-                <Table size="small" pagination={false} rowKey="name" columns={indColumns} dataSource={industries.bottom || []} />
-              ),
-            },
-            {
-              key: 'crowding',
-              label: `成交拥挤度 (${(industries.crowding_top || []).length})`,
-              children: (
-                <Table size="small" pagination={false} rowKey="name" columns={indColumns} dataSource={industries.crowding_top || []} />
-              ),
-            },
-          ]}
-        />
+        {industries.can_rank === false ? null : (
+          <Tabs
+            size="small"
+            items={[
+              {
+                key: 'top',
+                label: `领涨前排 (${(industries.top || []).length})`,
+                children: (
+                  <Table size="small" pagination={false} rowKey="name" columns={indColumns} dataSource={industries.top || []} />
+                ),
+              },
+              {
+                key: 'bottom',
+                label: `回调靠前 (${(industries.bottom || []).length})`,
+                children: (
+                  <Table size="small" pagination={false} rowKey="name" columns={indColumns} dataSource={industries.bottom || []} />
+                ),
+              },
+              {
+                key: 'crowding',
+                label: `成交拥挤度 (${(industries.crowding_top || []).length})`,
+                children: (
+                  <Table size="small" pagination={false} rowKey="name" columns={indColumns} dataSource={industries.crowding_top || []} />
+                ),
+              },
+            ]}
+          />
+        )}
       </Card>
 
       {/* 4A. 周报专属：上周逐日节奏表 + 下周打新雷达 */}
@@ -439,13 +466,21 @@ export const PeriodicMetricsPanel: React.FC<PeriodicMetricsPanelProps> = ({ data
         <Card size="small" title={`投研逻辑库跟踪主线 (${thesesBrief.length})`}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {thesesBrief.slice(0, 5).map((t: any, i: number) => (
-              <div key={i} style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 6, padding: '7px 10px', fontSize: 12 }}>
+              <div key={t.code || i} style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 6, padding: '7px 10px', fontSize: 12 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
-                  <Text strong style={{ fontSize: 12.5 }}>{t.title}</Text>
-                  <Tag color="geekblue" style={{ margin: 0 }}>{t.status || '跟踪中'}</Tag>
+                  <Space size={6}>
+                    <Text strong style={{ fontSize: 12.5 }}>{t.name || t.title || t.code}</Text>
+                    {t.code && <Text type="secondary" style={{ fontSize: 11 }}>{t.code}</Text>}
+                  </Space>
+                  <Tag color={t.trigger_status === 'falsified' ? 'red' : 'geekblue'} style={{ margin: 0 }}>
+                    {t.stance || t.status || '跟踪中'}
+                  </Tag>
                 </div>
-                {(t.summary || t.core_logic) && (
-                  <div style={{ color: '#475569', lineHeight: 1.5 }}>{t.summary || t.core_logic}</div>
+                {(t.core_thesis || t.summary || t.core_logic) && (
+                  <div style={{ color: '#475569', lineHeight: 1.5 }}>{t.core_thesis || t.summary || t.core_logic}</div>
+                )}
+                {t.verify_signposts && (
+                  <div style={{ color: '#64748B', fontSize: 11.5, marginTop: 2 }}>验证路标：{t.verify_signposts}</div>
                 )}
               </div>
             ))}

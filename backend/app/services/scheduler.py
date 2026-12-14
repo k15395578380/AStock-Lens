@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 from datetime import datetime
 from typing import Any
 
@@ -196,13 +196,14 @@ def periodic_monthly_auto_job() -> None:
         log.warning("月度战略研报自动成稿异常: %s", e)
 
 
-def sync_after_market_job(manual: bool = False) -> dict[str, Any]:
-    """精简版盘后同步流水线：盘后复盘快照 -> 最新快讯同步 -> 过期缓存清理。"""
+def sync_after_market_job(manual: bool = False, aux_timeout_sec: float = 25.0) -> dict[str, Any]:
+    """精简版盘后同步流水线：盘后复盘快照 -> 宏观/快讯/模拟盘并发非阻塞 -> 过期缓存清理。"""
     if not _sync_lock.acquire(blocking=False):
         return {"status": "running", "message": "已有同步任务正在运行中，请稍候查看日志"}
 
     task_title = "手动全量同步" if manual else "盘后定时同步(15:35)"
     log_id = _log_start(task_title)
+    t_job0 = time.monotonic()
     try:
         today_str = datetime.now().strftime("%Y-%m-%d")
         if not manual and not is_trade_date(today_str):
@@ -219,36 +220,61 @@ def sync_after_market_job(manual: bool = False) -> dict[str, Any]:
 
         def _run_sim_nav():
             from .sim_portfolio_service import get_portfolio_dashboard
-            return get_portfolio_dashboard()
+            return get_portfolio_dashboard(persist_nav=True)
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            fut_review = pool.submit(build_market_review_data, ref_date, True)
-            fut_macro = pool.submit(_run_macro)
-            fut_news = pool.submit(poll_telegraph_news)
-            fut_sim = pool.submit(_run_sim_nav)
+        def _timed(fn, *args, **kwargs):
+            t0 = time.monotonic()
+            return fn(*args, **kwargs), round(time.monotonic() - t0, 1)
 
-            review = fut_review.result()
-            steps_done.append(f"盘后复盘({ref_date}, 情绪{review['sentiment']['temperature']}℃)")
+        pool = ThreadPoolExecutor(max_workers=4)
+        try:
+            fut_review = pool.submit(_timed, build_market_review_data, ref_date, True)
+            fut_macro = pool.submit(_timed, _run_macro)
+            fut_news = pool.submit(_timed, poll_telegraph_news)
+            fut_sim = pool.submit(_timed, _run_sim_nav)
 
-            try:
-                m_res = fut_macro.result()
-                steps_done.append(f"宏观与ERP台账({len(m_res.get('synced') or [])}项更新)")
-            except Exception as e:
-                log.warning("盘后宏观与ERP台账同步异常: %s", e)
+            review, rev_s = fut_review.result()
+            steps_done.append(f"盘后复盘({ref_date}, 情绪{review['sentiment']['temperature']}℃, {rev_s:.1f}s)")
 
-            try:
-                tel_r = fut_news.result()
-                steps_done.append(f"快讯+{tel_r.get('inserted', 0)}")
-            except Exception as e:
-                log.warning("盘后快讯同步异常: %s", e)
+            rem = max(0.2, float(aux_timeout_sec) - (time.monotonic() - t_job0))
+            done_aux, _ = futures_wait({fut_macro, fut_news, fut_sim}, timeout=rem)
 
-            try:
-                sim_res = fut_sim.result()
-                nav = sim_res.get("account", {}).get("nav")
-                if nav is not None:
-                    steps_done.append(f"模拟盘净值({nav:.4f})")
-            except Exception as e:
-                log.warning("盘后模拟盘净值快照异常: %s", e)
+            if fut_macro in done_aux:
+                try:
+                    m_res, m_s = fut_macro.result()
+                    steps_done.append(f"宏观与ERP台账({len(m_res.get('synced') or [])}项更新, {m_s:.1f}s)")
+                except Exception as e:
+                    log.warning("盘后宏观与ERP台账同步异常: %s", e)
+            else:
+                fut_macro.cancel()
+                steps_done.append(f"宏观与ERP台账(超时跳过>{aux_timeout_sec:g}s)")
+                log.warning("盘后宏观与ERP台账同步超时跳过 (>%gs)", aux_timeout_sec)
+
+            if fut_news in done_aux:
+                try:
+                    tel_r, n_s = fut_news.result()
+                    steps_done.append(f"快讯+{tel_r.get('inserted', 0)}({n_s:.1f}s)")
+                except Exception as e:
+                    log.warning("盘后快讯同步异常: %s", e)
+            else:
+                fut_news.cancel()
+                steps_done.append(f"快讯(超时跳过>{aux_timeout_sec:g}s)")
+                log.warning("盘后快讯同步超时跳过 (>%gs)", aux_timeout_sec)
+
+            if fut_sim in done_aux:
+                try:
+                    sim_res, s_s = fut_sim.result()
+                    nav = sim_res.get("account", {}).get("nav")
+                    if nav is not None:
+                        steps_done.append(f"模拟盘净值({nav:.4f}, {s_s:.1f}s)")
+                except Exception as e:
+                    log.warning("盘后模拟盘净值快照异常: %s", e)
+            else:
+                fut_sim.cancel()
+                steps_done.append(f"模拟盘净值(超时跳过>{aux_timeout_sec:g}s)")
+                log.warning("盘后模拟盘净值快照超时跳过 (>%gs)", aux_timeout_sec)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         cfg = llm.get_llm_config(masked=False)
         if cfg.get("auto_review_ai") and llm.available("market_review"):
@@ -263,15 +289,20 @@ def sync_after_market_job(manual: bool = False) -> dict[str, Any]:
             threading.Thread(target=_bg_review_ai, args=(ref_date,), daemon=True).start()
             steps_done.append("AI复盘(已转后台异步)")
 
-        # 顺带后台预热四维下周作战日历（6h 持久化）
-        def _bg_cal_preheat() -> None:
+        # 顺带后台预热四维下周作战日历（6h 持久化）+ 事件驱动预计算周报/月报版本化事实快照
+        def _bg_cal_and_periodic_preheat() -> None:
             try:
                 from .unified_calendar_service import get_unified_combat_calendar
                 get_unified_combat_calendar(days_ahead=10, force=False)
             except Exception:
                 pass
+            try:
+                from .periodic_report_service import precompute_periodic_snapshots
+                precompute_periodic_snapshots(granularities=("weekly", "monthly"))
+            except Exception as exc:
+                log.debug("盘后周期事实快照预计算跳过: %s", exc)
 
-        threading.Thread(target=_bg_cal_preheat, daemon=True).start()
+        threading.Thread(target=_bg_cal_and_periodic_preheat, daemon=True).start()
 
         try:
             d_res = flush_p2_alert_digest(slot_label="盘后15:35")
@@ -286,6 +317,7 @@ def sync_after_market_job(manual: bool = False) -> dict[str, Any]:
         if cleaned or pruned_total:
             steps_done.append(f"清理缓存({cleaned}条)与旧日志/电报({pruned_total}条)")
 
+        steps_done.append(f"总耗时{time.monotonic() - t_job0:.1f}s")
         summary = " | ".join(steps_done)
         _log_finish(log_id, "success", summary)
         return {"status": "success", "message": summary, "benchmark_date": ref_date}
@@ -372,7 +404,7 @@ def start_scheduler() -> None:
     _scheduler.add_job(
         periodic_weekly_auto_job,
         trigger="cron",
-        day_of_week="fri",
+        day_of_week="mon-fri",
         hour=15,
         minute=50,
         id="periodic_weekly_fri_1550",

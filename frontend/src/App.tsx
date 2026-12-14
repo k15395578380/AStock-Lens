@@ -12,40 +12,53 @@ import {
   SettingOutlined,
   SoundOutlined,
 } from '@ant-design/icons';
-import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { BrowserRouter, useLocation, useNavigate } from 'react-router-dom';
 import { apiFetch } from './api';
+import { PageErrorBoundary } from './components/PageErrorBoundary';
 
-const loadMorningBrief = () => import('./pages/MorningBriefPage').then((m) => ({ default: m.MorningBriefPage }));
-const loadIntradayCockpit = () => import('./pages/IntradayCockpitPage').then((m) => ({ default: m.IntradayCockpitPage }));
-const loadReview = () => import('./pages/ReviewPage').then((m) => ({ default: m.ReviewPage }));
-const loadPeriodicReports = () => import('./pages/PeriodicReportPage').then((m) => ({ default: m.PeriodicReportPage }));
-const loadSimPortfolio = () => import('./pages/SimPortfolioPage').then((m) => ({ default: m.SimPortfolioPage }));
-const loadSectorLens = () => import('./pages/SectorLensPage').then((m) => ({ default: m.SectorLensPage }));
-const loadStockResearch = () => import('./pages/StockResearchPage').then((m) => ({ default: m.StockResearchPage }));
-const loadIpoRadar = () => import('./pages/IpoRadarPage').then((m) => ({ default: m.IpoRadarPage }));
-const loadSettings = () => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }));
+type PageLoader = () => Promise<{ default: React.ComponentType<any> }>;
 
-const MorningBriefPage = lazy(loadMorningBrief);
-const IntradayCockpitPage = lazy(loadIntradayCockpit);
-const ReviewPage = lazy(loadReview);
-const PeriodicReportPage = lazy(loadPeriodicReports);
-const SimPortfolioPage = lazy(loadSimPortfolio);
-const SectorLensPage = lazy(loadSectorLens);
-const StockResearchPage = lazy(loadStockResearch);
-const IpoRadarPage = lazy(loadIpoRadar);
-const SettingsPage = lazy(loadSettings);
+function withChunkRetry(loader: PageLoader, delays = [350, 900]): PageLoader {
+  return async () => {
+    let lastErr: any;
+    for (let i = 0; i <= delays.length; i += 1) {
+      try {
+        return await loader();
+      } catch (err) {
+        lastErr = err;
+        if (i < delays.length) {
+          await new Promise((r) => window.setTimeout(r, delays[i]));
+        }
+      }
+    }
+    throw lastErr;
+  };
+}
 
-const PREFETCH_MAP: Record<string, () => Promise<any>> = {
-  '/morning-brief': loadMorningBrief,
-  '/intraday-cockpit': loadIntradayCockpit,
-  '/review': loadReview,
-  '/periodic-reports': loadPeriodicReports,
-  '/sim-portfolio': loadSimPortfolio,
-  '/sector-lens': loadSectorLens,
-  '/stock-research': loadStockResearch,
-  '/ipo-radar': loadIpoRadar,
-  '/settings': loadSettings,
+const PAGE_LOADERS: Record<string, PageLoader> = {
+  '/morning-brief': () => import('./pages/MorningBriefPage').then((m) => ({ default: m.MorningBriefPage })),
+  '/intraday-cockpit': () => import('./pages/IntradayCockpitPage').then((m) => ({ default: m.IntradayCockpitPage })),
+  '/review': () => import('./pages/ReviewPage').then((m) => ({ default: m.ReviewPage })),
+  '/periodic-reports': () => import('./pages/PeriodicReportPage').then((m) => ({ default: m.PeriodicReportPage })),
+  '/sim-portfolio': () => import('./pages/SimPortfolioPage').then((m) => ({ default: m.SimPortfolioPage })),
+  '/sector-lens': () => import('./pages/SectorLensPage').then((m) => ({ default: m.SectorLensPage })),
+  '/stock-research': () => import('./pages/StockResearchPage').then((m) => ({ default: m.StockResearchPage })),
+  '/ipo-radar': () => import('./pages/IpoRadarPage').then((m) => ({ default: m.IpoRadarPage })),
+  '/settings': () => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
 };
+
+function createLazyPage(path: string): React.LazyExoticComponent<React.ComponentType<any>> {
+  const loader = PAGE_LOADERS[path];
+  return lazy(withChunkRetry(loader));
+}
+
+const PAGE_COMPONENTS: Record<string, React.LazyExoticComponent<React.ComponentType<any>>> = Object.fromEntries(
+  Object.keys(PAGE_LOADERS).map((p) => [p, createLazyPage(p)])
+);
+
+const PREFETCH_MAP: Record<string, () => Promise<any>> = Object.fromEntries(
+  Object.entries(PAGE_LOADERS).map(([p, loader]) => [p, () => loader().catch(() => {})])
+);
 
 interface WorkbenchTab {
   path: string;
@@ -155,6 +168,7 @@ const WORKBENCHES: WorkbenchGroup[] = [
 ];
 
 const ALL_TABS: WorkbenchTab[] = WORKBENCHES.flatMap((w) => w.tabs);
+const TAB_BY_PATH: Record<string, WorkbenchTab> = Object.fromEntries(ALL_TABS.map((t) => [t.path, t]));
 
 const { Header, Sider, Content, Footer } = Layout;
 const { Text } = Typography;
@@ -164,6 +178,24 @@ const MainShell: React.FC = () => {
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(false);
   const [health, setHealth] = useState<any>(null);
+
+  const matchedTab = ALL_TABS.find((t) => location.pathname.startsWith(t.path));
+  const activeTab = matchedTab || ALL_TABS[2];
+  const activeWorkbench =
+    WORKBENCHES.find((w) => w.tabs.some((t) => t.path === activeTab.path)) || WORKBENCHES[0];
+
+  const [remountVersions, setRemountVersions] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    if (!matchedTab) {
+      navigate('/review', { replace: true });
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeTab.path, matchedTab, navigate]);
 
   useEffect(() => {
     const pullHealth = () => {
@@ -177,12 +209,16 @@ const MainShell: React.FC = () => {
     return () => window.clearInterval(timer);
   }, []);
 
-  const activeTab = ALL_TABS.find((t) => location.pathname.startsWith(t.path)) || ALL_TABS[2];
-  const activeWorkbench =
-    WORKBENCHES.find((w) => w.tabs.some((t) => t.path === activeTab.path)) || WORKBENCHES[0];
-
   const prefetchWorkbench = (wb: WorkbenchGroup) => {
-    wb.tabs.forEach((t) => PREFETCH_MAP[t.path]?.().catch(() => {}));
+    PREFETCH_MAP[wb.defaultPath]?.().catch(() => {});
+  };
+
+  const bumpRemount = (path: string) => {
+    if (PAGE_LOADERS[path]) {
+      // 重建 React.lazy 实例，避免复用上一次失败后被 React 永久缓存的 rejected Promise
+      PAGE_COMPONENTS[path] = createLazyPage(path);
+    }
+    setRemountVersions((prev) => ({ ...prev, [path]: (prev[path] || 0) + 1 }));
   };
 
   return (
@@ -293,6 +329,7 @@ const MainShell: React.FC = () => {
         >
           <Space size={14} align="center" wrap={false}>
             <Segmented
+              key={activeWorkbench.key}
               value={activeTab.path}
               onChange={(val) => navigate(String(val))}
               options={activeWorkbench.tabs.map((t) => ({
@@ -350,40 +387,48 @@ const MainShell: React.FC = () => {
                 padding: '2px 10px',
                 borderRadius: 999,
                 fontWeight: 500,
-                background: health?.ai_configured ? 'rgba(29, 78, 216, 0.1)' : 'rgba(217, 119, 6, 0.12)',
-                color: health?.ai_configured ? '#1D4ED8' : '#B45309',
+                background:
+                  health === null
+                    ? '#F1F5F9'
+                    : health.ai_configured
+                      ? 'rgba(29, 78, 216, 0.1)'
+                      : 'rgba(217, 119, 6, 0.12)',
+                color:
+                  health === null ? '#64748B' : health.ai_configured ? '#1D4ED8' : '#B45309',
               }}
               onClick={() => navigate('/settings')}
             >
-              {health?.ai_configured ? '● AI 引擎就绪' : '点击配置 AI Key'}
+              {health === null
+                ? '状态检测中...'
+                : health.ai_configured
+                  ? '● AI 引擎就绪'
+                  : '点击配置 AI Key'}
             </Tag>
           </Space>
         </Header>
 
         <Content style={{ margin: '18px 22px 0', minHeight: 360 }}>
-          <div key={activeTab.path} className="astock-page-stage">
-            <Suspense
-              fallback={
-                <div style={{ textAlign: 'center', padding: '90px 0' }}>
-                  <Spin size="large" tip="页面模块加载中..." />
-                </div>
-              }
-            >
-              <Routes>
-                <Route path="/" element={<Navigate to="/review" replace />} />
-                <Route path="/morning-brief" element={<MorningBriefPage />} />
-                <Route path="/intraday-cockpit" element={<IntradayCockpitPage />} />
-                <Route path="/review" element={<ReviewPage />} />
-                <Route path="/periodic-reports" element={<PeriodicReportPage />} />
-                <Route path="/sim-portfolio" element={<SimPortfolioPage />} />
-                <Route path="/sector-lens" element={<SectorLensPage />} />
-                <Route path="/stock-research" element={<StockResearchPage />} />
-                <Route path="/ipo-radar" element={<IpoRadarPage />} />
-                <Route path="/settings" element={<SettingsPage />} />
-                <Route path="*" element={<Navigate to="/review" replace />} />
-              </Routes>
-            </Suspense>
-          </div>
+          {(() => {
+            const path = activeTab.path;
+            const PageComp = PAGE_COMPONENTS[path];
+            const tab = TAB_BY_PATH[path];
+            if (!PageComp || !tab) return null;
+            return (
+              <div key={path} className="astock-page-stage">
+                <PageErrorBoundary pageLabel={tab.label} onRetry={() => bumpRemount(path)}>
+                  <Suspense
+                    fallback={
+                      <div style={{ textAlign: 'center', padding: '90px 0' }}>
+                        <Spin size="large" tip="页面模块加载中..." />
+                      </div>
+                    }
+                  >
+                    <PageComp key={remountVersions[path] || 0} />
+                  </Suspense>
+                </PageErrorBoundary>
+              </div>
+            );
+          })()}
         </Content>
 
         <Footer style={{ textAlign: 'center', color: '#94A3B8', fontSize: 12, padding: '16px 24px', background: 'transparent' }}>

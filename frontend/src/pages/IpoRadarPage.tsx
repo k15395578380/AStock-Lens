@@ -7,6 +7,7 @@ import {
   Col,
   Empty,
   Input,
+  Result,
   Row,
   Segmented,
   Space,
@@ -59,6 +60,7 @@ export const IpoRadarPage: React.FC = () => {
   const [ws, setWs] = useState<any>(null);
   const [weekOffset, setWeekOffset] = useState<number | undefined>(undefined);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string>('');
   const [savingCfg, setSavingCfg] = useState<boolean>(false);
   const [pushing, setPushing] = useState<boolean>(false);
   const [aiLoading, setAiLoading] = useState<boolean>(false);
@@ -68,6 +70,7 @@ export const IpoRadarPage: React.FC = () => {
 
   const loadData = async (offset?: number, force = false) => {
     setLoading(true);
+    setLoadError('');
     try {
       const params = new URLSearchParams();
       if (offset !== undefined) params.set('week_offset', String(offset));
@@ -75,11 +78,14 @@ export const IpoRadarPage: React.FC = () => {
       const qs = params.toString() ? `?${params.toString()}` : '';
       const data = await apiFetch(`/api/ipo-radar${qs}`);
       setWs(data);
+      setLoadError('');
       if (typeof data?.week_offset === 'number') {
         setWeekOffset(data.week_offset);
       }
     } catch (e: any) {
-      message.error(e?.message || '打新雷达数据加载失败');
+      const msg = e?.message || '打新雷达数据加载失败';
+      setLoadError(msg);
+      message.error(msg);
     } finally {
       setLoading(false);
     }
@@ -326,6 +332,23 @@ export const IpoRadarPage: React.FC = () => {
       />
     );
   };
+
+  if (!ws && !loading) {
+    return (
+      <Card style={{ marginTop: 12 }}>
+        <Result
+          status="warning"
+          title="打新雷达数据暂未加载成功"
+          subTitle={loadError || '后端连接暂时中断或响应超时，请点击下方按钮重试。'}
+          extra={
+            <Button type="primary" icon={<ReloadOutlined />} onClick={() => loadData(weekOffset, false)}>
+              重新加载
+            </Button>
+          }
+        />
+      </Card>
+    );
+  }
 
   return (
     <Spin spinning={loading && !ws} tip="正在并发拉取 A股/北交所/可转债 打新数据...">

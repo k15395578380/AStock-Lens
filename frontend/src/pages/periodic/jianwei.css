@@ -1,0 +1,29 @@
+.jw{--ink:#112f51;--jade:#006b78;--red:#ad3924;color:var(--ink);background:white;border-top:5px solid var(--red);font:16px/1.75 system-ui,sans-serif;overflow-wrap:anywhere}
+.jw header,.jw section,.jw footer,.jw aside,.jw-stats{padding:18px clamp(18px,3vw,46px)}
+.jw header,.jw-lead{background:#f6f1e6}
+.jw header{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;border-bottom:1px solid #ddd5c5}
+.jw header strong,.jw h1,.jw h2{font-family:'Songti SC','STSong',serif;font-weight:700;color:#20251e}
+.jw header strong{font-size:22px}
+.jw header span,.jw small{font-size:13px;color:#506578}
+.jw h1{font-size:clamp(27px,3.2vw,48px);line-height:1.24;margin:14px 0;letter-spacing:-.025em}
+.jw h2{font-size:22px;margin:0 0 10px}
+.jw p{margin:7px 0}
+.jw b,.jw-lead small{color:var(--red)}
+.jw-lead{display:flex;flex-wrap:wrap;gap:24px;align-items:center}
+.jw-lead>div,.jw figure{flex:1 1 360px;min-width:0}
+.jw figure{margin:0;background:#102331;color:#fff;padding:18px;border-radius:4px}
+.jw figcaption{font-size:14px}
+.jw figure b{color:#72e1c7}
+.jw figure span{color:#b2ccda}
+.jw svg{width:100%;display:block}
+.jw text{font:15px system-ui;fill:#f5f5f5;text-anchor:middle}
+.jw-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(155px,100%),1fr));gap:14px}
+.jw summary{cursor:pointer;color:var(--jade);font-size:14px}
+.jw details{border-bottom:1px solid #dce6e8;padding:8px 0;break-inside:avoid}
+.jw summary strong{display:block;color:var(--ink);font-size:25px;font-variant-numeric:tabular-nums}
+.jw aside{background:#eef6f6;color:#25535d;font-size:14px}
+.jw footer{border-top:1px solid #dce6e8}
+@media(max-width:600px){.jw{font-size:15px}.jw-stats{grid-template-columns:1fr 1fr}.jw figure{padding:10px}.jw text{font-size:19px}}
+@media print{@page{size:A4;margin:16mm}.jw{print-color-adjust:exact;-webkit-print-color-adjust:exact;font-size:11pt}.jw h1{font-size:26pt}.jw h2{break-after:avoid}.jw figure,.jw p,.jw footer,.jw aside{break-inside:avoid}.jw figure{flex-basis:100%}.jw svg{max-height:46mm}.jw-stats{display:block}.jw summary{list-style:none}}
+@media(max-width:430px){.jw-stats{grid-template-columns:1fr}.jw summary strong{font-size:22px}.jw figure{box-sizing:border-box;width:100%}}
+@media print{.jw header,.jw section,.jw footer,.jw aside,.jw-stats{padding:9px 12px}.jw-stats{display:grid;grid-template-columns:1fr 1fr}.jw summary strong{font-size:18px}.jw small{font-size:9pt}.jw details{padding:4px 0}.jw h2{font-size:15pt}.jw-lead{gap:10px}}

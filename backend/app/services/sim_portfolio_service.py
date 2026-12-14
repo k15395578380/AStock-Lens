@@ -13,8 +13,9 @@ from typing import Any
 from sqlalchemy import asc, desc, select
 
 from ..datasource.akshare_source import is_etf_code, source
-from . import market_facts
+from . import cache, market_facts
 from ..db import InvestmentThesis, SessionLocal, SimAccount, SimNavHistory, SimPosition, SimTrade
+from .market_calendar import market_phase_label
 from .utils import clean_json
 
 log = logging.getLogger(__name__)
@@ -90,10 +91,11 @@ def _fetch_live_quotes(codes: list[str]) -> dict[str, dict[str, Any]]:
         return {}
 
 
-def _fetch_benchmark_point(benchmark_code: str = "000300") -> tuple[float | None, float | None]:
-    """从统一指数接口获取基准指数当前点位与当日涨跌幅。"""
+def _fetch_benchmark_point(benchmark_code: str = "000300", *, use_live: bool = True) -> tuple[float | None, float | None]:
+    """从统一指数接口获取基准指数当前点位与当日涨跌幅（休市只读复用 300s 缓存）。"""
     try:
-        df = market_facts.Fact("index_spot").live()
+        fact = market_facts.Fact("index_spot")
+        df = fact.live() if use_live else fact.read(300)
         if df is not None and not df.empty:
             hit = df[df["code"].astype(str) == str(benchmark_code).zfill(6)]
             if not hit.empty:
@@ -184,9 +186,10 @@ def _upsert_today_nav(
     s.commit()
 
 
-def get_portfolio_dashboard() -> dict[str, Any]:
-    """获取知行合一模拟盘完整看板数据（自动 T+1 解冻、实时估值与净值快照）。"""
+def get_portfolio_dashboard(persist_nav: bool | None = None) -> dict[str, Any]:
+    """获取知行合一模拟盘完整看板数据（自动 T+1 解冻、读写分离：休市只读复用缓存且不重复写净值）。"""
     today_str = datetime.now().strftime("%Y-%m-%d")
+    is_open = bool(market_phase_label().get("is_market_open"))
     with SessionLocal() as s:
         acc = _get_or_create_default_account(s)
         _refresh_t1_if_needed(s, acc, today_str)
@@ -197,9 +200,33 @@ def get_portfolio_dashboard() -> dict[str, Any]:
             .order_by(desc(SimPosition.shares))
         ).scalars().all()
 
+        has_today_nav = (
+            s.execute(
+                select(SimNavHistory.id).where(
+                    SimNavHistory.account_id == acc.id,
+                    SimNavHistory.nav_date == today_str,
+                )
+            ).scalar_one_or_none()
+            is not None
+        )
+        should_persist_nav = bool(persist_nav is True or (persist_nav is None and (is_open or not has_today_nav)))
+
         codes = [p.code for p in positions]
-        quotes = _fetch_live_quotes(codes)
-        bench_px, bench_day_pct = _fetch_benchmark_point(acc.benchmark_code or "000300")
+        if not codes:
+            quotes = {}
+        elif is_open or persist_nav is True:
+            quotes = _fetch_live_quotes(codes)
+        else:
+            q_key = f"sim:closed_quotes_v1:{','.join(sorted(codes))}"
+            quotes = cache.cached(q_key, ttl=300, fn=lambda: _fetch_live_quotes(codes)) or {}
+
+        if not is_open and not codes and has_today_nav and persist_nav is not True:
+            bench_px, bench_day_pct = acc.benchmark_start_nav, None
+        else:
+            bench_px, bench_day_pct = _fetch_benchmark_point(
+                acc.benchmark_code or "000300",
+                use_live=bool(is_open or persist_nav is True),
+            )
 
         thesis_map: dict[str, InvestmentThesis] = {}
         if codes:
@@ -267,7 +294,8 @@ def get_portfolio_dashboard() -> dict[str, Any]:
             item["weight_pct"] = round((item["market_value"] / total_assets * 100.0) if total_assets > 0 else 0.0, 1)
         pos_list.sort(key=lambda x: x["market_value"], reverse=True)
 
-        _upsert_today_nav(s, acc, today_str, total_assets, total_mv, bench_px)
+        if should_persist_nav:
+            _upsert_today_nav(s, acc, today_str, total_assets, total_mv, bench_px)
 
         nav_rows = s.execute(
             select(SimNavHistory)
@@ -511,7 +539,7 @@ def execute_sim_trade(payload: dict[str, Any]) -> dict[str, Any]:
         except Exception as e:  # noqa: BLE001
             log.warning("模拟盘买入同步逻辑证伪账本跳过(%s): %s", code, e)
 
-    return get_portfolio_dashboard()
+    return get_portfolio_dashboard(persist_nav=True)
 
 
 def update_sim_account(payload: dict[str, Any]) -> dict[str, Any]:
@@ -522,7 +550,7 @@ def update_sim_account(payload: dict[str, Any]) -> dict[str, Any]:
         if payload.get("philosophy") is not None:
             acc.philosophy = str(payload["philosophy"]).strip()
         s.commit()
-    return get_portfolio_dashboard()
+    return get_portfolio_dashboard(persist_nav=True)
 
 
 def reset_sim_account(payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -543,4 +571,4 @@ def reset_sim_account(payload: dict[str, Any] | None = None) -> dict[str, Any]:
         if p.get("philosophy"):
             acc.philosophy = str(p["philosophy"]).strip()
         s.commit()
-    return get_portfolio_dashboard()
+    return get_portfolio_dashboard(persist_nav=True)

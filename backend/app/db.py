@@ -319,6 +319,35 @@ class SimNavHistory(Base):
     position_pct = Column(Float, default=0.0)
 
 
+class PeriodicFactSnapshot(Base):
+    """周期战略研报版本化事实快照（app.db 独立存储，与手工/AI 研报正文解耦）。"""
+    __tablename__ = "periodic_fact_snapshots"
+    __table_args__ = (UniqueConstraint("granularity", "period_key", "fact_version"),)
+    id = Column(Integer, primary_key=True)
+    granularity = Column(String(20), index=True)     # weekly / monthly / annual
+    period_key = Column(String(20), index=True)      # review_key_date e.g. 2026-12-11
+    as_of_date = Column(String(20), index=True)      # review_end 实际截止日
+    fact_version = Column(Integer, default=1)
+    fact_hash = Column(String(64), index=True)
+    schema_version = Column(String(16), default="v2")
+    is_complete = Column(Integer, default=0)         # 1=已收盘且核心数据完整
+    is_latest = Column(Integer, default=1, index=True)
+    payload_json = Column(Text)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class IntradayTimeseries(Base):
+    """盘中高频时序大块数据（行业分时快照序列、分时量能占比曲线等），与 settings 轻量配置表隔离。"""
+    __tablename__ = "intraday_timeseries"
+    __table_args__ = (UniqueConstraint("kind", "series_date"),)
+    id = Column(Integer, primary_key=True)
+    kind = Column(String(40), index=True)         # ths_ind_series / vol_curve
+    series_date = Column(String(12), index=True)  # YYYY-MM-DD
+    payload_json = Column(Text)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
 def init_db() -> None:
     Base.metadata.create_all(engine)
     # 旧审计记录保留 NULL，避免把未测量的延迟计为零。
@@ -411,36 +440,227 @@ def init_db() -> None:
             ]
             s.add_all(preset_rules)
             s.commit()
+    migrate_settings_timeseries_blobs()
 
 
-# ---------- settings helpers ----------
+# ---------- settings helpers (thread-safe hot memory cache + write-through) ----------
+_SETTINGS_MISSING = object()
+_SETTINGS_CACHE_TTL_SEC = 60.0
+_settings_cache_lock = __import__("threading").RLock()
+_settings_cache: dict[str, tuple[float, Any]] = {}
+
+
+def invalidate_settings_cache(key: str | None = None) -> None:
+    """清除 settings 进程内热缓存（单键或全量）。"""
+    with _settings_cache_lock:
+        if key is None:
+            _settings_cache.clear()
+        else:
+            from .tenant import scoped_setting_key
+            _settings_cache.pop(scoped_setting_key(key), None)
+            _settings_cache.pop(key, None)
+
+
+def _clone_setting_value(val: Any) -> Any:
+    if val is None or isinstance(val, (str, int, float, bool)):
+        return val
+    return __import__("copy").deepcopy(val)
+
+
 def get_setting(key: str, default: Any = None) -> Any:
+    from .tenant import scoped_setting_key
+
+    eff_key = scoped_setting_key(key)
+    now = __import__("time").monotonic()
+    with _settings_cache_lock:
+        hit = _settings_cache.get(eff_key)
+        if hit is not None and hit[0] > now:
+            cached_val = hit[1]
+            return default if cached_val is _SETTINGS_MISSING else _clone_setting_value(cached_val)
+
     with SessionLocal() as s:
-        row = s.get(Setting, key)
+        row = s.get(Setting, eff_key)
         if row is None or row.value is None:
+            with _settings_cache_lock:
+                _settings_cache[eff_key] = (now + _SETTINGS_CACHE_TTL_SEC, _SETTINGS_MISSING)
             return default
         try:
-            return json.loads(row.value)
+            parsed = json.loads(row.value)
+        except Exception:
+            return default
+        with _settings_cache_lock:
+            _settings_cache[eff_key] = (now + _SETTINGS_CACHE_TTL_SEC, _clone_setting_value(parsed))
+        return parsed
+
+
+def set_setting(key: str, value: Any) -> None:
+    from .tenant import scoped_setting_key
+
+    eff_key = scoped_setting_key(key)
+    with SessionLocal() as s:
+        row = s.get(Setting, eff_key)
+        data = json.dumps(value, ensure_ascii=False)
+        if row is None:
+            s.add(Setting(key=eff_key, value=data))
+        else:
+            row.value = data
+        s.commit()
+    with _settings_cache_lock:
+        _settings_cache[eff_key] = (__import__("time").monotonic() + _SETTINGS_CACHE_TTL_SEC, _clone_setting_value(value))
+
+
+def delete_setting(key: str) -> bool:
+    from .tenant import scoped_setting_key
+
+    eff_key = scoped_setting_key(key)
+    with SessionLocal() as s:
+        row = s.get(Setting, eff_key)
+        if row is None:
+            with _settings_cache_lock:
+                _settings_cache.pop(eff_key, None)
+            return False
+        s.delete(row)
+        s.commit()
+    with _settings_cache_lock:
+        _settings_cache.pop(eff_key, None)
+    return True
+
+
+# ---------- intraday_timeseries helpers (isolate large blobs from settings) ----------
+def get_intraday_timeseries(kind: str, series_date: str, default: Any = None) -> Any:
+    with SessionLocal() as s:
+        row = s.execute(
+            select(IntradayTimeseries).where(
+                IntradayTimeseries.kind == kind,
+                IntradayTimeseries.series_date == series_date,
+            )
+        ).scalar_one_or_none()
+        if row is None or not row.payload_json:
+            return default
+        try:
+            return json.loads(row.payload_json)
         except Exception:
             return default
 
 
-def set_setting(key: str, value: Any) -> None:
+def list_intraday_timeseries(kind: str, limit_days: int = 6) -> dict[str, Any]:
     with SessionLocal() as s:
-        row = s.get(Setting, key)
-        data = json.dumps(value, ensure_ascii=False)
+        rows = s.execute(
+            select(IntradayTimeseries)
+            .where(IntradayTimeseries.kind == kind)
+            .order_by(IntradayTimeseries.series_date.desc())
+            .limit(max(1, int(limit_days)))
+        ).scalars().all()
+    out: dict[str, Any] = {}
+    for r in reversed(rows):
+        if not r.payload_json:
+            continue
+        try:
+            out[str(r.series_date)] = json.loads(r.payload_json)
+        except Exception:
+            continue
+    return out
+
+
+def set_intraday_timeseries(kind: str, series_date: str, value: Any) -> None:
+    data = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    now = datetime.now()
+    with SessionLocal() as s:
+        row = s.execute(
+            select(IntradayTimeseries).where(
+                IntradayTimeseries.kind == kind,
+                IntradayTimeseries.series_date == series_date,
+            )
+        ).scalar_one_or_none()
         if row is None:
-            s.add(Setting(key=key, value=data))
+            s.add(IntradayTimeseries(kind=kind, series_date=series_date, payload_json=data, updated_at=now))
         else:
-            row.value = data
+            row.payload_json = data
+            row.updated_at = now
         s.commit()
 
 
-def delete_setting(key: str) -> bool:
+def prune_intraday_timeseries(kind: str, keep_days: int = 5) -> int:
+    keep = max(1, int(keep_days))
     with SessionLocal() as s:
-        row = s.get(Setting, key)
-        if row is None:
-            return False
-        s.delete(row)
+        rows = s.execute(
+            select(IntradayTimeseries)
+            .where(IntradayTimeseries.kind == kind)
+            .order_by(IntradayTimeseries.series_date.asc())
+        ).scalars().all()
+        if len(rows) <= keep:
+            return 0
+        removed = 0
+        for old_row in rows[:-keep]:
+            s.delete(old_row)
+            removed += 1
         s.commit()
-        return True
+        return removed
+
+
+def migrate_settings_timeseries_blobs() -> dict[str, int]:
+    """一次性将 settings 表中的大块盘中时序 JSON 迁移至 intraday_timeseries 表并清理原键。"""
+    migrated = {"ths_ind_series": 0, "vol_curve": 0, "deleted_settings": 0}
+    try:
+        with SessionLocal() as s:
+            ths_rows = s.execute(
+                select(Setting).where(Setting.key.like("intraday_ths_ind_series_v1:%"))
+            ).scalars().all()
+            deleted_keys: list[str] = []
+            for r in ths_rows:
+                date_part = str(r.key).split(":", 1)[1][:10]
+                if date_part and r.value:
+                    exists = s.execute(
+                        select(IntradayTimeseries.id).where(
+                            IntradayTimeseries.kind == "ths_ind_series",
+                            IntradayTimeseries.series_date == date_part,
+                        )
+                    ).scalar_one_or_none()
+                    if exists is None:
+                        s.add(IntradayTimeseries(
+                            kind="ths_ind_series",
+                            series_date=date_part,
+                            payload_json=r.value,
+                            updated_at=r.updated_at or datetime.now(),
+                        ))
+                        migrated["ths_ind_series"] += 1
+                deleted_keys.append(str(r.key))
+                s.delete(r)
+
+            vol_row = s.get(Setting, "intraday_vol_curves")
+            if vol_row is not None:
+                if vol_row.value:
+                    try:
+                        vol_map = json.loads(vol_row.value)
+                    except Exception:
+                        vol_map = {}
+                    if isinstance(vol_map, dict):
+                        for d_key, cmap in vol_map.items():
+                            d_str = str(d_key)[:10]
+                            if not d_str or not isinstance(cmap, dict):
+                                continue
+                            exists = s.execute(
+                                select(IntradayTimeseries.id).where(
+                                    IntradayTimeseries.kind == "vol_curve",
+                                    IntradayTimeseries.series_date == d_str,
+                                )
+                            ).scalar_one_or_none()
+                            if exists is None:
+                                s.add(IntradayTimeseries(
+                                    kind="vol_curve",
+                                    series_date=d_str,
+                                    payload_json=json.dumps(cmap, ensure_ascii=False, separators=(",", ":")),
+                                    updated_at=vol_row.updated_at or datetime.now(),
+                                ))
+                                migrated["vol_curve"] += 1
+                deleted_keys.append("intraday_vol_curves")
+                s.delete(vol_row)
+
+            if deleted_keys:
+                s.commit()
+                migrated["deleted_settings"] = len(deleted_keys)
+                for k in deleted_keys:
+                    invalidate_settings_cache(k)
+    except Exception:
+        pass
+    return migrated

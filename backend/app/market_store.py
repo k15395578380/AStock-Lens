@@ -516,6 +516,102 @@ class MarketStore:
             ).fetchall()
         return pd.DataFrame(rows, columns=cols)
 
+    def get_daily_bars_batch(
+        self,
+        codes: list[str],
+        start: str = "2020-01-01",
+        end: str = "2099-12-31",
+        include_prev_close: bool = True,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """单次批量 SQL 读取多标的日线（可选携带 start 前最近一个有效交易日作为昨收基准，零 DataFrame 开销）。"""
+        norm = list(dict.fromkeys(str(c).strip() for c in codes if c))
+        if not norm:
+            return {}
+        start_s = str(start)[:10]
+        end_s = str(end)[:10]
+        query_start = start_s
+        if include_prev_close:
+            try:
+                query_start = (datetime.strptime(start_s, "%Y-%m-%d") - timedelta(days=15)).strftime("%Y-%m-%d")
+            except Exception:
+                query_start = start_s
+
+        placeholders = ",".join("?" for _ in norm)
+        out: dict[str, list[dict[str, Any]]] = {c: [] for c in norm}
+        with self._read_cursor() as cur:
+            rows = cur.execute(
+                f"""
+                SELECT code, date, open, high, low, close, volume, amount, pct, turnover
+                FROM daily_bars
+                WHERE code IN ({placeholders}) AND date >= ? AND date <= ?
+                ORDER BY code ASC, date ASC
+                """,
+                (*norm, query_start, end_s),
+            ).fetchall()
+            for r in rows:
+                out[str(r[0])].append({
+                    "date": str(r[1]),
+                    "open": r[2],
+                    "high": r[3],
+                    "low": r[4],
+                    "close": r[5],
+                    "volume": r[6],
+                    "amount": r[7],
+                    "pct": r[8],
+                    "turnover": r[9],
+                })
+
+            if include_prev_close:
+                missing_prev = [
+                    c for c, bars in out.items()
+                    if bars and not any(b["date"] < start_s for b in bars)
+                ]
+                for c in missing_prev:
+                    prow = cur.execute(
+                        """
+                        SELECT date, open, high, low, close, volume, amount, pct, turnover
+                        FROM daily_bars
+                        WHERE code = ? AND date < ?
+                        ORDER BY date DESC
+                        LIMIT 1
+                        """,
+                        (c, start_s),
+                    ).fetchone()
+                    if prow:
+                        out[c].insert(0, {
+                            "date": str(prow[0]),
+                            "open": prow[1],
+                            "high": prow[2],
+                            "low": prow[3],
+                            "close": prow[4],
+                            "volume": prow[5],
+                            "amount": prow[6],
+                            "pct": prow[7],
+                            "turnover": prow[8],
+                        })
+        return out
+
+    def get_daily_bars_bounds_batch(self, codes: list[str]) -> dict[str, tuple[str | None, str | None, int]]:
+        """批量查询多标的在 daily_bars 中的起止日期与条数。"""
+        norm = list(dict.fromkeys(str(c).strip() for c in codes if c))
+        if not norm:
+            return {}
+        placeholders = ",".join("?" for _ in norm)
+        out: dict[str, tuple[str | None, str | None, int]] = {c: (None, None, 0) for c in norm}
+        with self._read_cursor() as cur:
+            rows = cur.execute(
+                f"""
+                SELECT code, MIN(date), MAX(date), COUNT(*)
+                FROM daily_bars
+                WHERE code IN ({placeholders})
+                GROUP BY code
+                """,
+                norm,
+            ).fetchall()
+        for r in rows:
+            out[str(r[0])] = (r[1], r[2], int(r[3] or 0))
+        return out
+
     def last_bar_date(self, code: str) -> str | None:
         c = str(code).zfill(6)
         with self._read_cursor() as cur:
@@ -637,8 +733,8 @@ class MarketStore:
                 _none_if_nan(r.get("pct")),
                 _none_if_nan(r.get("amount_yi")),
                 _none_if_nan(r.get("net_inflow_yi")),
-                int(r.get("up_count") or r.get("up") or 0),
-                int(r.get("down_count") or r.get("down") or 0),
+                _none_if_nan(r.get("up_count", r.get("up"))),
+                _none_if_nan(r.get("down_count", r.get("down"))),
                 str(r.get("leader") or "").strip(),
                 _none_if_nan(r.get("leader_pct")),
                 _none_if_nan(r.get("crowding_pct")),
@@ -707,10 +803,10 @@ class MarketStore:
                     board_name AS name,
                     MAX(l1_name) AS l1_name,
                     COUNT(*) AS sample_days,
-                    ROUND((EXP(SUM(LN(MAX(0.5, 1.0 + COALESCE(pct, 0.0) / 100.0)))) - 1.0) * 100.0, 2) AS period_pct,
+                    CASE WHEN COUNT(pct)=COUNT(*) AND MIN(pct)>-100 THEN ROUND((EXP(SUM(LN(1.0 + pct / 100.0))) - 1.0) * 100.0, 2) END AS period_pct,
                     SUM(CASE WHEN pct > 0 THEN 1 ELSE 0 END) AS up_days,
                     ROUND(AVG(amount_yi), 1) AS avg_amount_yi,
-                    ROUND(SUM(COALESCE(net_inflow_yi, 0.0)), 2) AS sum_net_inflow_yi,
+                    CASE WHEN COUNT(net_inflow_yi)=COUNT(*) THEN ROUND(SUM(net_inflow_yi), 2) END AS sum_net_inflow_yi,
                     ROUND(AVG(crowding_pct), 2) AS avg_crowding_pct,
                     ROUND(MAX(crowding_pct), 2) AS max_crowding_pct
                 FROM industry_daily_facts
@@ -763,6 +859,23 @@ class MarketStore:
             )
         return len(clean_rows)
 
+    def erp_observations(self, cutoff):
+        """As-of join on the local (series_key, period) index, never a later yield."""
+        with self._read_cursor() as cur:
+            rows = cur.execute("""
+                SELECT p.period, p.val1, (SELECT b.val1 FROM macro_series b
+                    WHERE b.series_key='bond_yields' AND b.period <= p.period
+                    AND b.period >= date(p.period, '-10 days') AND b.val1 IS NOT NULL
+                    ORDER BY b.period DESC LIMIT 1)
+                FROM macro_series p WHERE p.series_key='csi300_pe'
+                AND p.period BETWEEN date(?, '-5 years') AND ?
+                ORDER BY p.period DESC LIMIT 1500""", (cutoff, cutoff)).fetchall()
+            bonds = cur.execute("""SELECT period,val1,val2,val3,meta_json FROM macro_series
+                WHERE series_key='bond_yields' AND period <= ?
+                ORDER BY period DESC LIMIT 6""", (cutoff,)).fetchall()
+        return ([dict(period=r[0], val1=r[1], val2=r[2], val3=r[3], meta=r[4]) for r in reversed(bonds)],
+                [dict(period=r[0], val1=r[1], yield_at_close=r[2]) for r in reversed(rows)])
+
     def get_macro_series(self, series_key: str, limit: int = 36) -> list[dict[str, Any]]:
         with self._read_cursor() as cur:
             rows = cur.execute(
@@ -800,6 +913,31 @@ class MarketStore:
         except Exception:
             return None
         return max(0.0, (datetime.now() - ts).total_seconds() / 3600.0)
+
+    def record_research_change(self, code, kind, values):
+        stamp = datetime.now().isoformat(timespec="seconds")
+        with self._write_conn() as con:
+            row = con.execute("SELECT payload_json FROM fundamental_ledger WHERE canonical=? AND dataset='observations'", (code,)).fetchone()
+            data = json.loads(row[0]) if row else {}
+            history = data.setdefault(kind, [])
+            if history and {k: v for k, v in history[-1].items() if k != "at"} == values:
+                return
+            data[kind] = history[-7:] + [dict(values, at=stamp)]
+            con.execute("INSERT OR REPLACE INTO fundamental_ledger (canonical,dataset,report_period,payload_json,updated_at) VALUES (?,'observations',?,?,?)",
+                        (code, values.get("report_period", ""), json.dumps(data, separators=(",", ":"), allow_nan=False), stamp))
+
+    def research_rows(self, codes, cutoff):
+        keys = ["A:" + code for code in codes]
+        result = {}
+        with self._read_cursor() as cur:
+            for key, dataset, payload, stamp in cur.execute(
+                f"""SELECT canonical,dataset,payload_json,updated_at FROM fundamental_ledger
+                    WHERE canonical IN ({",".join("?" for _ in keys)})
+                    AND (dataset='observations' OR (dataset IN ('deep_f10_v1','deep_f10_v2')
+                    AND length(updated_at)>=10 AND updated_at < ?)) ORDER BY dataset DESC""",
+                (*keys, cutoff + "Z")):
+                result.setdefault(key, []).append((dataset, payload, stamp))
+        return result
 
     def upsert_fundamental_ledger(
         self,
@@ -938,6 +1076,44 @@ class MarketStore:
             return None
         return None
 
+    # ---------- 旧版 DuckDB 核验与安全清理 ----------
+    def is_legacy_duckdb_verified(self) -> bool:
+        try:
+            with self._read_cursor() as cur:
+                row = cur.execute(
+                    "SELECT 1 FROM _store_meta WHERE key = 'duckdb_verified_v2' AND value = '1'"
+                ).fetchone()
+                return bool(row)
+        except Exception:
+            return False
+
+    def cleanup_verified_legacy_duckdb(self, duckdb_path: Path | None = None) -> dict[str, Any]:
+        """仅在 _store_meta 已记录 duckdb_verified_v2='1' 时安全删除旧版 market.duckdb 及其伴随文件。"""
+        target = Path(duckdb_path) if duckdb_path is not None else (self.db_path.parent / DUCKDB_PATH.name)
+        candidates = [target, Path(f"{target}.wal"), Path(f"{target}.tmp")]
+        existing = [p for p in candidates if p.exists() and p.is_file()]
+        if not existing:
+            return {"cleaned": False, "reason": "not_found", "freed_mb": 0.0, "removed_files": []}
+        if not self.is_legacy_duckdb_verified():
+            return {"cleaned": False, "reason": "unverified", "freed_mb": 0.0, "removed_files": []}
+
+        removed: list[str] = []
+        freed_bytes = 0
+        for p in existing:
+            try:
+                sz = p.stat().st_size
+                p.unlink(missing_ok=True)
+                removed.append(p.name)
+                freed_bytes += sz
+            except OSError as e:
+                log.warning("清理旧版 DuckDB 文件 %s 失败: %s", p, e)
+        return {
+            "cleaned": bool(removed),
+            "reason": "ok" if removed else "remove_failed",
+            "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+            "removed_files": removed,
+        }
+
     # ---------- 磁盘与统计 ----------
     def storage_stats(self) -> dict[str, Any]:
         def _size_mb(p: Path) -> float:
@@ -961,6 +1137,10 @@ class MarketStore:
         except Exception as e:
             log.debug("MarketStore storage_stats 查询异常: %s", e)
 
+        legacy_duck = self.db_path.parent / DUCKDB_PATH.name
+        legacy_duck_mb = round(_size_mb(legacy_duck) + _size_mb(Path(f"{legacy_duck}.wal")), 2)
+        legacy_verified = self.is_legacy_duckdb_verified()
+
         sqlite_mb = _size_mb(SQLITE_PATH)
         market_db_mb = _size_mb(self.db_path)
         cache_mb = _size_mb(CACHE_DIR_DEFAULT)
@@ -970,6 +1150,8 @@ class MarketStore:
             "duckdb_mb": market_db_mb,  # 兼容前端旧字段名，实际为无锁 SQLite WAL market.db
             "market_db_mb": market_db_mb,
             "market_engine": "sqlite_wal",
+            "legacy_duckdb_mb": legacy_duck_mb,
+            "legacy_duckdb_verified": legacy_verified,
             "cache_mb": cache_mb,
             "total_data_mb": total_mb,
             "stocks_count": stock_n,

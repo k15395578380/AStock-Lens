@@ -5,6 +5,7 @@ import {
   Col,
   Divider,
   Input,
+  Result,
   Row,
   Space,
   Spin,
@@ -25,6 +26,7 @@ const { Title } = Typography;
 
 export const MorningBriefPage: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string>('');
   const [ws, setWs] = useState<any>(null);
 
   const [columnTitle, setColumnTitle] = useState<string>('盘前速递');
@@ -120,9 +122,13 @@ export const MorningBriefPage: React.FC = () => {
         }
       }
     }
-    if (!silent && !hasSwrCache) setLoading(true);
+    if (!silent && !hasSwrCache) {
+      setLoading(true);
+      setLoadError('');
+    }
     try {
       const res = await apiFetch(url);
+      setLoadError('');
       applyWorkspaceData(res, silent || hasSwrCache);
       if (res?.ai_pending && pollAttempt < 1) {
         pollTimerRef.current = window.setTimeout(() => {
@@ -132,7 +138,11 @@ export const MorningBriefPage: React.FC = () => {
         }, 8000);
       }
     } catch (e: any) {
-      if (!silent && !hasSwrCache) message.error(e.message || '加载盘前对客工作台失败');
+      const msg = e?.message || '加载盘前对客工作台失败';
+      if (!silent && !hasSwrCache) {
+        setLoadError(msg);
+        message.error(msg);
+      }
     } finally {
       if (!silent) setLoading(false);
     }
@@ -274,6 +284,23 @@ export const MorningBriefPage: React.FC = () => {
       <div style={{ textAlign: 'center', padding: '90px 0' }}>
         <Spin size="large" tip="正在拉取隔夜美股/港股真实分时曲线、汇率利率与核心要闻..." />
       </div>
+    );
+  }
+
+  if (!ws && !loading) {
+    return (
+      <Card style={{ marginTop: 12 }}>
+        <Result
+          status="warning"
+          title="盘前对客工作台暂未加载成功"
+          subTitle={loadError || '后端连接暂时中断或响应超时，请点击下方按钮重试。'}
+          extra={
+            <Button type="primary" icon={<ReloadOutlined />} onClick={() => loadWorkspace(false)}>
+              重新加载
+            </Button>
+          }
+        />
+      </Card>
     );
   }
 

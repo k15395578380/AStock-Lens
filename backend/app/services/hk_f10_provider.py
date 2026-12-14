@@ -227,6 +227,18 @@ def compute_a_ttm_dividend_yield(code: str, price: float | None) -> dict[str, An
     c = str(code).zfill(6)
     day_key = datetime.now().strftime("%Y-%m-%d")
 
+    from .research_observations import observe
+
+    def record(records, provider):
+        # Only dated, implemented payments. Never aggregate across providers or years.
+        paid = {(x["ex_date"], x["report_date"]): x["dps"] for x in records
+                if x.get("ex_date") and len(x["ex_date"]) == 10 and x["ex_date"] <= day_key
+                and x.get("report_date") and len(x["report_date"]) == 10}
+        if paid:
+            year = max(period for _, period in paid)[:4]
+            amount = sum(v for (_, period), v in paid.items() if period.startswith(year))
+            observe(c, "dividend", {"year": year, "dps": round(amount, 5), "provider": provider})
+
     def _load() -> dict[str, Any]:
         # 优先源：东财数据中心结构化分红明细 RPT_SHAREBONUS_DET（无需正则，带精确除权除息日）
         em_records: list[dict[str, Any]] = []
@@ -264,6 +276,7 @@ def compute_a_ttm_dividend_yield(code: str, price: float | None) -> dict[str, An
             log.debug("东财分红明细 %s 跳过: %s", c, e)
 
         if em_records:
+            record(em_records, "东财")
             agg = _aggregate_ttm_dividends(em_records)
             if agg.get("dps"):
                 return {**agg, "source": "东财分红TTM(除权日滚动12M)"}
@@ -298,6 +311,7 @@ def compute_a_ttm_dividend_yield(code: str, price: float | None) -> dict[str, An
             log.debug("同花顺分红明细 %s 跳过: %s", c, e)
 
         if ths_records:
+            record(ths_records, "同花顺")
             agg = _aggregate_ttm_dividends(ths_records)
             if agg.get("dps"):
                 return {**agg, "source": "同花顺分红TTM(除权日滚动12M)"}

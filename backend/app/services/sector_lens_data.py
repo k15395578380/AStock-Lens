@@ -134,6 +134,10 @@ def get_sector_lens_config() -> dict[str, Any]:
     return {**DEFAULT_LENS_CONFIG, **saved}
 
 
+def invalidate_sector_catalog_cache() -> None:
+    cache.invalidate("lens:ths_catalog_v1")
+
+
 def save_sector_lens_config(payload: dict[str, Any]) -> dict[str, Any]:
     cur = get_sector_lens_config()
     for k in ("card_title", "author_tag", "template", "compliance_footer"):
@@ -142,6 +146,7 @@ def save_sector_lens_config(payload: dict[str, Any]) -> dict[str, Any]:
     if cur["template"] not in ("classic", "blackgold", "wechat"):
         cur["template"] = "classic"
     set_setting(LENS_CONFIG_KEY, cur)
+    invalidate_sector_catalog_cache()
     return cur
 
 
@@ -178,12 +183,14 @@ def save_basket_groups(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not cleaned:
         cleaned = copy.deepcopy(DEFAULT_PRESET_GROUPS)
     set_setting(LENS_PRESETS_KEY, cleaned)
+    invalidate_sector_catalog_cache()
     return cleaned
 
 
 def reset_basket_groups() -> list[dict[str, Any]]:
     fresh = copy.deepcopy(DEFAULT_PRESET_GROUPS)
     set_setting(LENS_PRESETS_KEY, fresh)
+    invalidate_sector_catalog_cache()
     return fresh
 
 
@@ -306,89 +313,10 @@ def fetch_tx_recent_kline(symbol_or_code: str, start_date: str = "2026-01-01", i
 
 def fetch_stock_fundamental(code: str, quote: dict[str, Any] | None = None) -> dict[str, Any]:
     """拉取单只股票同花顺最新季报核心指标 + 机构一致预期 EPS 增速（12小时缓存）。"""
-    c = str(code).zfill(6)
-    q = quote or {}
-    day_key = datetime.now().strftime("%Y-%m-%d")
-    fin_cache_key = f"lens:ths_fin_v1:{c}:{day_key}"
+    from .stock_research_service import _fetch_a_fundamental_and_trends
 
-    def _load_ths_fin() -> dict[str, Any]:
-        res: dict[str, Any] = {
-            "report_period": None,
-            "rev_yoy": None,
-            "profit_yoy": None,
-            "gross_margin": None,
-            "net_margin": None,
-            "roe": None,
-            "cur_fy": None,
-            "cur_eps": None,
-            "next_eps": None,
-            "fwd_eps_growth": None,
-            "analyst_count": None,
-        }
-        try:
-            fa = source.financial_abstract(c)
-            if fa is not None and not fa.empty and "报告期" in fa.columns:
-                fa_sorted = fa.sort_values("报告期")
-                last = fa_sorted.iloc[-1]
-                res["report_period"] = str(last.get("报告期") or "")
-                res["rev_yoy"] = safe_round(parse_cn_num(last.get("营业总收入同比增长率")), 2)
-                res["profit_yoy"] = safe_round(parse_cn_num(last.get("净利润同比增长率")), 2)
-                res["gross_margin"] = safe_round(parse_cn_num(last.get("销售毛利率")), 2)
-                res["net_margin"] = safe_round(parse_cn_num(last.get("销售净利率")), 2)
-                roe_v = parse_cn_num(last.get("净资产收益率"))
-                if roe_v is None:
-                    roe_v = parse_cn_num(last.get("净资产收益率-摊薄"))
-                res["roe"] = safe_round(roe_v, 2)
-        except Exception as e:
-            log.debug("同花顺财务摘要 %s 跳过: %s", c, e)
-
-        try:
-            ep = source.consensus_eps_forecast(c)
-            if ep is not None and not ep.empty and "年度" in ep.columns and "均值" in ep.columns:
-                ep_s = ep.sort_values("年度").reset_index(drop=True)
-                r0 = ep_s.iloc[0]
-                eps0 = parse_cn_num(r0.get("均值"))
-                cnt0 = parse_cn_num(r0.get("预测机构数"))
-                res["cur_fy"] = str(r0.get("年度") or "")
-                res["cur_eps"] = eps0
-                res["analyst_count"] = int(cnt0) if cnt0 is not None else None
-                if len(ep_s) >= 2:
-                    eps1 = parse_cn_num(ep_s.iloc[1].get("均值"))
-                    res["next_eps"] = eps1
-                    if eps0 is not None and eps1 is not None and abs(eps0) > 0.02:
-                        res["fwd_eps_growth"] = safe_round((eps1 - eps0) / abs(eps0) * 100.0, 1)
-        except Exception as e:
-            log.debug("同花顺一致预期 %s 跳过: %s", c, e)
-        return res
-
-    fin = cache.cached(fin_cache_key, ttl=43200, fn=_load_ths_fin) or {}
-    px = parse_cn_num(q.get("price"))
-    cur_eps = fin.get("cur_eps")
-    fwd_pe = safe_round(px / cur_eps, 1) if (px and cur_eps and cur_eps > 0) else None
-    mkt_cap = q.get("mkt_cap")
-    amt = q.get("amount")
-    nm = str(q.get("name") or "").strip() or (market_store.get_stock_names([c]).get(c) or c)
-
-    return {
-        "code": c,
-        "name": nm,
-        "price": safe_round(px, 2),
-        "pct": safe_round(q.get("pct"), 2),
-        "turnover": safe_round(q.get("turnover"), 2),
-        "amount_yi": safe_round(float(amt) / 1e8, 2) if amt is not None and pd.notna(amt) else None,
-        "mkt_cap_yi": safe_round(float(mkt_cap) / 1e8, 1) if mkt_cap is not None and pd.notna(mkt_cap) else None,
-        "pe": safe_round(q.get("pe"), 1),
-        "pb": safe_round(q.get("pb"), 2),
-        "fwd_pe": fwd_pe,
-        "report_period": fin.get("report_period"),
-        "rev_yoy": fin.get("rev_yoy"),
-        "profit_yoy": fin.get("profit_yoy"),
-        "gross_margin": fin.get("gross_margin"),
-        "net_margin": fin.get("net_margin"),
-        "roe": fin.get("roe"),
-        "fwd_eps_growth": fin.get("fwd_eps_growth"),
-        "analyst_count": fin.get("analyst_count"),
-    }
+    base, _, _ = _fetch_a_fundamental_and_trends(code, quote)
+    return {k: v for k, v in base.items() if k not in ("ocfps", "debt_asset_ratio")}
 
 
 def safe_median(vals: list[float | None], ndigits: int = 2) -> float | None:
@@ -399,55 +327,66 @@ def safe_median(vals: list[float | None], ndigits: int = 2) -> float | None:
 
 
 def list_ths_industries_catalog() -> dict[str, Any]:
-    """返回同花顺一级大类（如食品饮料）与二级细分行业目录及今日实时表现。"""
-    mapping = _load_ths_mapping()
-    by_l2: dict[str, list[dict[str, str]]] = mapping.get("by_l2") or {}
-    l1_groups: dict[str, set[str]] = {}
-    l1_counts: dict[str, int] = {}
-    for l2_name, items in by_l2.items():
-        for it in items:
-            l1 = it.get("l1") or ""
-            if l1:
-                l1_groups.setdefault(l1, set()).add(l2_name)
-                l1_counts[l1] = l1_counts.get(l1, 0) + 1
+    """返回同花顺一级大类（如食品饮料）与二级细分行业目录及今日实时表现（带本地短缓存）。"""
+    from .market_calendar import market_phase_label
 
-    board_map: dict[str, dict[str, Any]] = {}
-    try:
-        bdf = market_facts.Fact("industry_boards").read(90)
-        if bdf is not None and not bdf.empty:
-            for _, r in bdf.iterrows():
-                nm = str(r.get("name") or "").strip()
-                if nm:
-                    board_map[nm] = {
-                        "pct": safe_round(r.get("pct"), 2),
-                        "amount_yi": safe_round(float(r["amount"]) / 1e8, 1) if pd.notna(r.get("amount")) else None,
-                        "net_inflow_yi": safe_round(float(r["net_inflow"]) / 1e8, 2) if pd.notna(r.get("net_inflow")) else None,
-                    }
-    except Exception:
-        pass
+    ttl = 60.0 if market_phase_label().get("is_market_open") else 600.0
 
-    l1_list = []
-    for l1_name, sub_l2s in sorted(l1_groups.items(), key=lambda x: -l1_counts.get(x[0], 0)):
-        sub_pcts = [board_map[s]["pct"] for s in sub_l2s if s in board_map and board_map[s].get("pct") is not None]
-        l1_list.append({
-            "name": l1_name,
-            "level": "L1",
-            "stock_count": l1_counts.get(l1_name, 0),
-            "sub_industries": sorted(sub_l2s),
-            "pct": safe_round(sum(sub_pcts) / len(sub_pcts), 2) if sub_pcts else None,
-        })
+    def _build() -> dict[str, Any]:
+        mapping = _load_ths_mapping()
+        by_l2: dict[str, list[dict[str, str]]] = mapping.get("by_l2") or {}
+        l1_groups: dict[str, set[str]] = {}
+        l1_counts: dict[str, int] = {}
+        for l2_name, items in by_l2.items():
+            for it in items:
+                l1 = it.get("l1") or ""
+                if l1:
+                    l1_groups.setdefault(l1, set()).add(l2_name)
+                    l1_counts[l1] = l1_counts.get(l1, 0) + 1
 
-    l2_list = []
-    for l2_name, items in by_l2.items():
-        bm = board_map.get(l2_name) or {}
-        l2_list.append({
-            "name": l2_name,
-            "level": "L2",
-            "l1": items[0].get("l1") if items else "",
-            "stock_count": len(items),
-            "pct": bm.get("pct"),
-            "amount_yi": bm.get("amount_yi"),
-            "net_inflow_yi": bm.get("net_inflow_yi"),
-        })
-    l2_list.sort(key=lambda x: (x["pct"] is not None, x["pct"] if x["pct"] is not None else -999.0), reverse=True)
-    return {"l1": l1_list, "l2": l2_list}
+        board_map: dict[str, dict[str, Any]] = {}
+        try:
+            bdf = market_facts.Fact("industry_boards").read(90)
+            if bdf is not None and not bdf.empty:
+                names = bdf["name"].tolist() if "name" in bdf.columns else []
+                pcts = bdf["pct"].tolist() if "pct" in bdf.columns else [None] * len(names)
+                amts = bdf["amount"].tolist() if "amount" in bdf.columns else [None] * len(names)
+                inflows = bdf["net_inflow"].tolist() if "net_inflow" in bdf.columns else [None] * len(names)
+                for raw_nm, raw_pct, raw_amt, raw_inf in zip(names, pcts, amts, inflows):
+                    nm = str(raw_nm or "").strip()
+                    if nm:
+                        board_map[nm] = {
+                            "pct": safe_round(raw_pct, 2),
+                            "amount_yi": safe_round(float(raw_amt) / 1e8, 1) if pd.notna(raw_amt) else None,
+                            "net_inflow_yi": safe_round(float(raw_inf) / 1e8, 2) if pd.notna(raw_inf) else None,
+                        }
+        except Exception:
+            pass
+
+        l1_list = []
+        for l1_name, sub_l2s in sorted(l1_groups.items(), key=lambda x: -l1_counts.get(x[0], 0)):
+            sub_pcts = [board_map[s]["pct"] for s in sub_l2s if s in board_map and board_map[s].get("pct") is not None]
+            l1_list.append({
+                "name": l1_name,
+                "level": "L1",
+                "stock_count": l1_counts.get(l1_name, 0),
+                "sub_industries": sorted(sub_l2s),
+                "pct": safe_round(sum(sub_pcts) / len(sub_pcts), 2) if sub_pcts else None,
+            })
+
+        l2_list = []
+        for l2_name, items in by_l2.items():
+            bm = board_map.get(l2_name) or {}
+            l2_list.append({
+                "name": l2_name,
+                "level": "L2",
+                "l1": items[0].get("l1") if items else "",
+                "stock_count": len(items),
+                "pct": bm.get("pct"),
+                "amount_yi": bm.get("amount_yi"),
+                "net_inflow_yi": bm.get("net_inflow_yi"),
+            })
+        l2_list.sort(key=lambda x: (x["pct"] is not None, x["pct"] if x["pct"] is not None else -999.0), reverse=True)
+        return {"l1": l1_list, "l2": l2_list}
+
+    return cache.cached("lens:ths_catalog_v1", ttl=ttl, fn=_build)

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import logging
 from datetime import datetime
@@ -856,11 +857,54 @@ def _compose_structured_client_copy(
     }
 
 
+def _is_morning_live_window(now: datetime | None = None) -> bool:
+    cur = now or datetime.now()
+    today_str = cur.strftime("%Y-%m-%d")
+    if not is_trade_date(today_str):
+        return False
+    hm = cur.hour * 100 + cur.minute
+    return 700 <= hm <= 940
+
+
+def _morning_snapshot_sig(
+    cfg: dict[str, Any],
+    custom_news: list[dict[str, Any]],
+    saved_sc: dict[str, Any],
+    bench_date: str,
+) -> str:
+    raw = json.dumps(
+        {
+            "cfg": cfg,
+            "custom_news": custom_news,
+            "saved_sc": saved_sc,
+            "bench_date": bench_date,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.blake2b(raw.encode("utf-8"), digest_size=12).hexdigest()
+
+
 def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
     cfg = get_morning_brief_config()
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    now = datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    custom_news = list_custom_morning_news(today_str)
+    saved_sc = get_saved_morning_scenarios(today_str) or {}
+    bench_date = latest_trade_date()
+    is_live_win = _is_morning_live_window(now)
+    frozen_key = f"morning:workspace_frozen_v1:{today_str}"
+    snap_sig = _morning_snapshot_sig(cfg, custom_news, saved_sc, bench_date)
+
+    if not force and not is_live_win:
+        cached_ws = cache.get(frozen_key)
+        if isinstance(cached_ws, dict) and cached_ws.get("_snapshot_sig") == snap_sig:
+            return {k: v for k, v in cached_ws.items() if k != "_snapshot_sig"}
+
     if force:
         cache.set("morning:overseas_intraday:tx_v2", None, -1)
+        cache.set(frozen_key, None, -1)
 
     from .ipo_radar_service import get_today_ipo_banner
 
@@ -887,7 +931,6 @@ def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
         ind_rank = _yesterday_industry_rank(rev)
 
     # 若东财全球快照受限，自动用腾讯真实分时收盘快照补齐外盘锚点
-    existing_names = {a["name"] for a in anchors}
     merged_anchors: list[dict[str, Any]] = []
     for it in intraday:
         merged_anchors.append({
@@ -901,7 +944,6 @@ def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
             merged_anchors.append(a)
     anchors = merged_anchors[:8]
 
-    custom_news = list_custom_morning_news(today_str)
     if custom_news:
         news_list = custom_news + [n for n in news_list if n.get("headline") not in {c.get("headline") for c in custom_news}]
 
@@ -909,18 +951,19 @@ def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
     key_points = _build_key_points(intraday, anchors, selected, rev, ind_rank)
     drafts = _compose_structured_client_copy(cfg, today_str, anchors, selected, rev, today_events)
     spec = drafts["card_spec"]
-    record_morning_scenarios(
-        trade_date=today_str,
-        stage_verdict=spec.get("stage_verdict") or "",
-        key_variables=spec.get("key_variables") or "",
-        watch_signals=spec.get("watch_signals") or [],
-        source_mode="rule",
-    )
+    if not saved_sc:
+        record_morning_scenarios(
+            trade_date=today_str,
+            stage_verdict=spec.get("stage_verdict") or "",
+            key_variables=spec.get("key_variables") or "",
+            watch_signals=spec.get("watch_signals") or [],
+            source_mode="rule",
+        )
     prior_verification = build_review_verification(rev) if rev else None
 
     payload_out = {
         "today_date": today_str,
-        "benchmark_review_date": rev.get("date") or latest_trade_date(),
+        "benchmark_review_date": rev.get("date") or bench_date,
         "config": cfg,
         "key_points": key_points,
         "overseas_intraday": intraday,
@@ -941,7 +984,10 @@ def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
         "card_hero": spec.get("card_hero"),
     }
     payload_out["watchdog"] = audit_morning_brief(payload_out)
-    return clean_json(payload_out)
+    cleaned = clean_json(payload_out)
+    if not is_live_win and not ai_pending:
+        cache.set(frozen_key, {**cleaned, "_snapshot_sig": snap_sig}, ttl=3600)
+    return cleaned
 
 
 def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:

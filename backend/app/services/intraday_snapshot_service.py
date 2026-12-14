@@ -9,7 +9,16 @@ from typing import Any
 import akshare as ak
 import pandas as pd
 
-from ..db import Report, SessionLocal, get_setting, set_setting
+from ..db import (
+    Report,
+    SessionLocal,
+    delete_setting,
+    get_setting,
+    list_intraday_timeseries,
+    prune_intraday_timeseries,
+    set_intraday_timeseries,
+    set_setting,
+)
 from . import cache, llm
 from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK
 from .intraday_brief_curator import curate_intraday_flash_brief
@@ -101,6 +110,23 @@ def get_prev_day_turnover_fallback(curve_date: str) -> float | None:
 
 
 VOL_CURVE_KEY = "intraday_vol_curves"
+VOL_CURVE_KIND = "vol_curve"
+
+
+def _load_all_vol_curves() -> dict[str, dict[str, float]]:
+    curves = list_intraday_timeseries(VOL_CURVE_KIND, limit_days=6)
+    if curves:
+        return curves
+    legacy = get_setting(VOL_CURVE_KEY, {}) or {}
+    if isinstance(legacy, dict) and legacy:
+        for d, cmap in sorted(legacy.items())[-6:]:
+            if isinstance(cmap, dict):
+                set_intraday_timeseries(VOL_CURVE_KIND, str(d)[:10], cmap)
+        delete_setting(VOL_CURVE_KEY)
+        return list_intraday_timeseries(VOL_CURVE_KIND, limit_days=6)
+    return {}
+
+
 _DEFAULT_U_ANCHORS: list[tuple[int, float]] = [
     (9 * 60 + 30, 0.018),
     (9 * 60 + 35, 0.115),
@@ -149,9 +175,7 @@ def _is_full_day_curve(curve_map: Any) -> bool:
 
 def _backfill_intraday_vol_curves(curve_date: str, min_days: int = 3) -> dict[str, dict[str, float]]:
     """当本地缺少近期完整分时占比曲线时，用上证 5 分钟历史成交额冷启动补齐近 5 个交易日。"""
-    all_curves = get_setting(VOL_CURVE_KEY, {}) or {}
-    if not isinstance(all_curves, dict):
-        all_curves = {}
+    all_curves = _load_all_vol_curves()
     valid_hist = [d for d, m in all_curves.items() if d < curve_date and _is_full_day_curve(m)]
     if len(valid_hist) >= min_days:
         return all_curves
@@ -206,7 +230,7 @@ def _backfill_intraday_vol_curves(curve_date: str, min_days: int = 3) -> dict[st
         fetched = cache.cached(f"cockpit:vol_curve_backfill_v2:{curve_date}", ttl=3600, fn=_fetch_hist_curves)
         if fetched:
             updated = dict(all_curves)
-            changed = False
+            changed_dates: list[str] = []
             for d, cmap in fetched.items():
                 existing = updated.get(d)
                 # 已有 1 分钟精细曲线时不覆盖
@@ -214,12 +238,14 @@ def _backfill_intraday_vol_curves(curve_date: str, min_days: int = 3) -> dict[st
                     continue
                 if existing != cmap:
                     updated[d] = cmap
-                    changed = True
-            if changed:
+                    changed_dates.append(d)
+            if changed_dates:
                 keep_keys = sorted(updated.keys())[-6:]
-                trimmed = {k: updated[k] for k in keep_keys}
-                set_setting(VOL_CURVE_KEY, trimmed)
-                return trimmed
+                for d in changed_dates:
+                    if d in keep_keys:
+                        set_intraday_timeseries(VOL_CURVE_KIND, d, updated[d])
+                prune_intraday_timeseries(VOL_CURVE_KIND, keep_days=6)
+                return {k: updated[k] for k in keep_keys}
     except Exception as e:
         log.debug("近5日分时占比曲线冷启动补齐失败: %s", e)
 
@@ -227,7 +253,7 @@ def _backfill_intraday_vol_curves(curve_date: str, min_days: int = 3) -> dict[st
 
 
 def save_intraday_vol_curve(curve_date: str, points: list[dict[str, Any]]) -> None:
-    """持久化当日分时累计成交额占比曲线（保留最近 6 天，确保含 5 个历史完整日），供次日盘中同期对比。"""
+    """持久化当日分时累计成交额占比曲线至独立时序表（保留最近 6 天），供次日盘中同期对比。"""
     if not curve_date or not points or len(points) < 20:
         return
     last_amt = next((float(p["cum_amount"]) for p in reversed(points) if p.get("cum_amount")), 0.0)
@@ -241,12 +267,8 @@ def save_intraday_vol_curve(curve_date: str, points: list[dict[str, Any]]) -> No
             curve_map[t] = round(float(ca) / last_amt, 4)
     if len(curve_map) < 20:
         return
-    all_curves = get_setting(VOL_CURVE_KEY, {}) or {}
-    if not isinstance(all_curves, dict):
-        all_curves = {}
-    all_curves[curve_date] = curve_map
-    keep_keys = sorted(all_curves.keys())[-6:]
-    set_setting(VOL_CURVE_KEY, {k: all_curves[k] for k in keep_keys})
+    set_intraday_timeseries(VOL_CURVE_KIND, curve_date, curve_map)
+    prune_intraday_timeseries(VOL_CURVE_KIND, keep_days=6)
 
 
 def get_intraday_progress_ratio(curve_date: str, latest_hhmm: str) -> tuple[float, str]:

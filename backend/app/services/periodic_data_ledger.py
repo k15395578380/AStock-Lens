@@ -1,17 +1,22 @@
-"""P0 统一分析型时序台账与宏观二阶导传导引擎（DuckDB Write-Once, Read-Forever）。
+"""P0 统一分析型时序台账与宏观二阶导传导引擎（SQLite WAL Write-Once, Read-Forever · V2）。
 
-第一性原理设计：
-1. 盘后复盘顺手将当日市场事实（market_daily_facts）与同花顺全量 90 行业（industry_daily_facts）
-   落库 DuckDB，实现周/月/年报毫秒级精确复利上卷（零幸存者偏差）。
-2. 激活 akshare_source 全部 10 个买方级宏观与全市场定价锚接口（中债 2Y/10Y/30Y、美债 10Y、
-   美元/人民币即期汇率、沪深300 PE、两市融资余额、PMI、M1/M2、CPI/PPI、社融、LPR、出口含预期值）。
-3. 拒绝单点数字堆砌：纯本地 DuckDB 计算【6 维宏观二阶导（3期斜率/拐点/预期差/期限利差）】与
-   【宏观象限 → 风格/行业定量传导矩阵】，并为月/年报提供沪深300「EPS 贡献 vs PE 贡献」精确归因拆分。
+V2 核心升级：
+1. 读路径 0 外网 / 0 写库：所有 GET 聚合（指数、跨资产 ETF、行业复利、周内节奏、年度季度拆分）默认
+   `allow_network=False`，通过 `market_store.get_daily_bars_batch` 单次批量 SQL + 纯 Python 单遍扫描计算，
+   严格保留「区间前最后一个交易日收盘价」昨收基准口径（精度误差 < 1e-6）。
+2. 历史时点隔离（`as_of`）：`compute_macro_regime_snapshot(as_of=...)` 与 `compute_hs300_next_year_matrix(..., as_of=...)`
+   严格按 `period <= as_of` 截断，并自动识别滞后宏观序列（stale_indicators）避免用未来或陈旧数据污染历史报告。
+3. 行业覆盖率五档分级：`>=90%`（normal）、`70%~90%`（partial_warning）、`30%~70%`（sample_only）、
+   `<30%`（hidden_ranking）、`0%`（no_data），透明暴露数据边界。
+4. 独立后台深拉：`backfill_periodic_history(years=3)` 显式补齐核心指数/跨资产 ETF 3 年日线与宏观台账。
 """
 from __future__ import annotations
 
+import calendar as pycal
 import concurrent.futures
+import json as _json
 import logging
+import re
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -21,10 +26,10 @@ import pandas as pd
 from sqlalchemy import select
 
 from ..datasource.akshare_source import source, tracked_call
-from .market_calendar import latest_trade_date, is_trade_date
 from ..db import Report, SessionLocal
 from ..market_store import market_store
 from . import cache, market_facts
+from .market_calendar import is_trade_date, latest_trade_date
 from .ths_industry_service import _load_ths_mapping
 from .utils import clean_json, safe_round
 
@@ -39,7 +44,7 @@ CORE_PERIODIC_INDICES: list[tuple[str, str, str]] = [
     ("sh000688", "IDX_SH000688", "科创50"),
 ]
 
-# 全球大类资产人民币口径代理（场内高流动性 ETF，与 A 股交易日历一致、DuckDB 持久化毫秒读）
+# 全球大类资产人民币口径代理（场内高流动性 ETF，与 A 股交易日历一致、本地持久化毫秒读）
 CROSS_ASSET_ETFS: list[tuple[str, str, str, str]] = [
     ("sh512890", "ETF_512890", "红利低波", "A股红利"),
     ("sh518880", "ETF_518880", "现货黄金", "商品避险"),
@@ -47,6 +52,80 @@ CROSS_ASSET_ETFS: list[tuple[str, str, str, str]] = [
     ("sh513100", "ETF_513100", "纳斯达克100", "美股科技"),
     ("sh513180", "ETF_513180", "恒生科技", "港股成长"),
 ]
+
+_MACRO_YM_CN_RE = re.compile(r"^(\d{4})年(\d{1,2})月")
+_MACRO_YM_NUM_RE = re.compile(r"^(\d{4})(\d{2})$")
+_MACRO_YMD_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+
+
+def _normalize_macro_period_to_date(period: Any) -> str | None:
+    """将宏观周期字符串（YYYY-MM-DD / YYYY年MM月份 / YYYYMM）归一化为 YYYY-MM-DD（月末日）用于 as_of 截断与滞后检测。"""
+    s = str(period or "").strip()
+    if not s:
+        return None
+    m = _MACRO_YMD_RE.match(s)
+    if m:
+        return m.group(1)
+    m = _MACRO_YM_CN_RE.match(s)
+    if m:
+        y, mo = int(m.group(1)), int(m.group(2))
+        if 1 <= mo <= 12:
+            last_d = pycal.monthrange(y, mo)[1]
+            return f"{y:04d}-{mo:02d}-{last_d:02d}"
+    m = _MACRO_YM_NUM_RE.match(s)
+    if m:
+        y, mo = int(m.group(1)), int(m.group(2))
+        if 1 <= mo <= 12:
+            last_d = pycal.monthrange(y, mo)[1]
+            return f"{y:04d}-{mo:02d}-{last_d:02d}"
+    return None
+
+
+def _filter_macro_as_of(rows: list[dict[str, Any]], as_of: str | None) -> list[dict[str, Any]]:
+    """严格按 as_of（YYYY-MM-DD）过滤宏观序列，防止历史报告混入未来数据。"""
+    if not as_of or not rows:
+        return rows
+    cutoff = str(as_of)[:10]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        norm = _normalize_macro_period_to_date(r.get("period"))
+        if norm is not None and norm <= cutoff:
+            out.append(r)
+    return out
+
+
+def _detect_stale_macro(
+    series_map: list[tuple[str, str, list[dict[str, Any]], int]],
+    ref_date_str: str,
+) -> list[dict[str, Any]]:
+    """检测滞后宏观序列（按 ref_date_str 评估：日频 >10天、月频 >65天 标记为滞后）。"""
+    try:
+        ref_dt = datetime.strptime(ref_date_str[:10], "%Y-%m-%d").date()
+    except Exception:
+        ref_dt = datetime.now().date()
+    stale: list[dict[str, Any]] = []
+    for key, label, rows, max_lag_days in series_map:
+        if not rows:
+            stale.append({"key": key, "label": label, "latest_period": None, "lag_days": None, "reason": "缺失"})
+            continue
+        last_p = str(rows[-1].get("period") or "")
+        norm = _normalize_macro_period_to_date(last_p)
+        if not norm:
+            continue
+        try:
+            p_dt = datetime.strptime(norm, "%Y-%m-%d").date()
+        except Exception:
+            continue
+        lag = (ref_dt - p_dt).days
+        if lag > max_lag_days:
+            stale.append({
+                "key": key,
+                "label": label,
+                "latest_period": last_p,
+                "lag_days": int(lag),
+                "reason": f"滞后 {lag} 天（最新 {last_p}）",
+            })
+    return stale
 
 
 def _l2_to_l1_map() -> dict[str, str]:
@@ -64,7 +143,7 @@ def record_daily_facts_to_duckdb(
     review_payload: dict[str, Any],
     ind_df: pd.DataFrame | None = None,
 ) -> dict[str, int]:
-    """将当日复盘市场事实与全量同花顺二级行业写入 DuckDB（零额外外网请求，<10ms）。"""
+    """将当日复盘市场事实与全量同花顺二级行业写入本地行情库（零额外外网请求，<10ms）。"""
     dt = str(date_str or "")[:10]
     if not dt:
         return {"market": 0, "industries": 0}
@@ -117,15 +196,15 @@ def _write_industries(dt: str, ind_df: pd.DataFrame, total_tv: float) -> int:
             continue
         amt_yi = safe_round((r.get("amount") or 0.0) / 1e8, 2) if pd.notna(r.get("amount")) else None
         net_yi = safe_round((r.get("net_inflow") or 0.0) / 1e8, 2) if pd.notna(r.get("net_inflow")) else None
-        crowd = safe_round((amt_yi / total_tv) * 100.0, 2) if (amt_yi and total_tv > 0) else None
+        crowd = safe_round((amt_yi / total_tv) * 100.0, 2) if (amt_yi is not None and total_tv > 0) else None
         rows.append({
             "board_name": nm,
             "l1_name": l1_map.get(nm, ""),
             "pct": safe_round(r.get("pct"), 2),
             "amount_yi": amt_yi,
             "net_inflow_yi": net_yi,
-            "up_count": int(r.get("up") or 0) if pd.notna(r.get("up")) else 0,
-            "down_count": int(r.get("down") or 0) if pd.notna(r.get("down")) else 0,
+            "up_count": int(r.get("up") or 0) if pd.notna(r.get("up")) else None,
+            "down_count": int(r.get("down") or 0) if pd.notna(r.get("down")) else None,
             "leader": str(r.get("leader") or "").strip(),
             "leader_pct": safe_round(r.get("leader_pct"), 2),
             "crowding_pct": crowd,
@@ -141,8 +220,10 @@ def _closed_industry_date(now: datetime) -> str | None:
     return latest_trade_date(now, require_closed=True)
 
 
-def backfill_daily_facts_from_reports() -> int:
-    """幂等将 SQLite 已有历史盘后复盘归档回填至 DuckDB market_daily_facts。"""
+def backfill_daily_facts_from_reports(force: bool = False) -> int:
+    """幂等将 SQLite 已有历史盘后复盘归档回填至 market_daily_facts（仅由后台同步/刷新调用，不在 GET 路径触发）。"""
+    if not force and cache.get("periodic:backfill_done_v1"):
+        return 0
     count = 0
     try:
         with SessionLocal() as s:
@@ -153,13 +234,14 @@ def backfill_daily_facts_from_reports() -> int:
             if isinstance(r.data, dict) and r.date:
                 res = record_daily_facts_to_duckdb(r.date, r.data, ind_df=None)
                 count += res["market"]
+        cache.set("periodic:backfill_done_v1", True, ttl=600)
     except Exception as e:
         log.debug("回填 market_daily_facts 跳过: %s", e)
     return count
 
 
-def sync_macro_and_erp_ledger(force: bool = False) -> dict[str, Any]:
-    """按自然更新频率并发同步 10 个宏观与全市场定价锚至 DuckDB macro_series。"""
+def sync_macro_and_erp_ledger(force: bool = False, timeout_sec: float = 15.0) -> dict[str, Any]:
+    """按自然更新频率并发同步 10 个宏观与全市场定价锚至 macro_series（全局超时非阻塞）。"""
     tasks: list[tuple[str, float, Any]] = []
 
     def _need(key: str, ttl_h: float) -> bool:
@@ -173,7 +255,6 @@ def sync_macro_and_erp_ledger(force: bool = False) -> dict[str, Any]:
         df = source.macro_bond_yields(start_date=start_dt)
         if df is None or df.empty:
             return 0
-        # val1=cn_10y, val2=us_10y, val3=cn_2y, meta={"cn_30y": ...}
         rows = [
             {
                 "period": str(r["date"])[:10],
@@ -325,14 +406,24 @@ def sync_macro_and_erp_ledger(force: bool = False) -> dict[str, Any]:
     if not tasks:
         return {"synced": synced, "errors": errors, "skipped_all": True}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        futs = {k: pool.submit(fn) for k, _, fn in tasks}
-        for k, fut in futs.items():
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=5)
+    try:
+        futs = {pool.submit(fn): k for k, _, fn in tasks}
+        done, not_done = concurrent.futures.wait(futs.keys(), timeout=max(0.1, float(timeout_sec)))
+        for fut in done:
+            k = futs[fut]
             try:
-                synced[k] = int(fut.result(timeout=15) or 0)
+                synced[k] = int(fut.result() or 0)
             except Exception as e:
                 errors[k] = str(e)[:120]
                 log.debug("宏观台账同步 %s 跳过: %s", k, e)
+        for fut in not_done:
+            k = futs[fut]
+            fut.cancel()
+            errors[k] = f"timeout(>{timeout_sec:g}s)"
+            log.debug("宏观台账同步 %s 超时跳过 (>%gs)", k, timeout_sec)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     return {"synced": synced, "errors": errors, "skipped_all": False}
 
@@ -361,7 +452,6 @@ def _build_macro_transmission_matrix(
     """纯确定性宏观二阶导 → 四大资产/风格传导映射表（零 AI 幻觉）。"""
     rows: list[dict[str, str]] = []
 
-    # 1. 红利现金流（水电/银行/煤炭/运营商）
     if cn10y is not None and cn10y <= 2.15:
         div_stance = "占优（底仓压舱石）"
         div_why = f"10Y中债低位运行({cn10y}%)，国债利率锚压低使高股息相对债市具备持续息差吸引力。"
@@ -375,7 +465,6 @@ def _build_macro_transmission_matrix(
         "watch_trigger": "若 10Y 中债快速上行突破 2.3% 且 M1-M2 大幅转正，红利相对弹性将让位于顺周期。",
     })
 
-    # 2. 出海与全球制造（家电/工程机械/电网设备/消费电子链）
     if (exports_yoy is not None and exports_yoy >= 4.0) or (exports_surprise is not None and exports_surprise > 0):
         exp_stance = "占优（外需景气支撑）"
         surp_txt = f"（超预期 {exports_surprise:+.1f}pct）" if exports_surprise is not None else ""
@@ -390,7 +479,6 @@ def _build_macro_transmission_matrix(
         "watch_trigger": "紧盯月度出口预期差与人民币汇率波动，优选具备海外本地化产能的龙头。",
     })
 
-    # 3. 科技成长与新质生产力（AI算力/半导体/机器人/创新药）
     if (erp_pct_5y is not None and erp_pct_5y >= 55) and (us10y is None or us10y <= 4.45):
         tech_stance = "结构占优（赔率与产业共振）"
         tech_why = f"沪深300 ERP 处于近5年 {erp_pct_5y}% 分位，美债 10Y({us10y or '--'}%)未形成极端压制，利于高景气产业估值扩张。"
@@ -407,7 +495,6 @@ def _build_macro_transmission_matrix(
         "watch_trigger": "跟踪 10Y 美债利率拐点与两市日均成交额能否维持活跃中枢。",
     })
 
-    # 4. 顺周期与内需消费（有色/化工/白酒/顺周期链）
     pro_up = (mfg_pmi is not None and mfg_pmi >= 50.0) or (pmi_slope is not None and pmi_slope >= 0.4) or (m_scis_slope is not None and m_scis_slope >= 0.5)
     if pro_up:
         cyc_stance = "边际转暖（左侧向右侧过渡）"
@@ -425,23 +512,22 @@ def _build_macro_transmission_matrix(
     return rows
 
 
-def compute_macro_regime_snapshot() -> dict[str, Any]:
-    """纯本地 DuckDB 毫秒级计算 6 维宏观二阶导、期限利差、ERP 5年分位与风格传导矩阵。"""
-    import json as _json
+def compute_macro_regime_snapshot(as_of: str | None = None) -> dict[str, Any]:
+    """纯本地毫秒级计算 6 维宏观二阶导、期限利差、ERP 5年分位与风格传导矩阵（支持严格 as_of 历史截断）。"""
+    cutoff = str(as_of)[:10] if as_of else None
+    ref_date_str = cutoff or datetime.now().strftime("%Y-%m-%d")
 
-    bonds = market_store.get_macro_series("bond_yields", limit=1300)
-    fx_rows = market_store.get_macro_series("fx_usdcny", limit=30)
-    pe_rows = market_store.get_macro_series("csi300_pe", limit=1300)
-    margin_rows = market_store.get_macro_series("margin_total", limit=60)
-    pmi_rows = market_store.get_macro_series("pmi", limit=18)
-    money_rows = market_store.get_macro_series("money_supply", limit=18)
-    cpi_rows = market_store.get_macro_series("cpi_ppi", limit=18)
-    tsf_rows = market_store.get_macro_series("social_financing", limit=18)
-    lpr_rows = market_store.get_macro_series("lpr", limit=12)
-    exp_rows = market_store.get_macro_series("exports", limit=18)
+    bonds, pe_rows = market_store.erp_observations(ref_date_str)
+    fx_rows = _filter_macro_as_of(market_store.get_macro_series("fx_usdcny", limit=60), cutoff)
+    margin_rows = _filter_macro_as_of(market_store.get_macro_series("margin_total", limit=300), cutoff)
+    pmi_rows = _filter_macro_as_of(market_store.get_macro_series("pmi", limit=60), cutoff)
+    money_rows = _filter_macro_as_of(market_store.get_macro_series("money_supply", limit=60), cutoff)
+    cpi_rows = _filter_macro_as_of(market_store.get_macro_series("cpi_ppi", limit=60), cutoff)
+    tsf_rows = _filter_macro_as_of(market_store.get_macro_series("social_financing", limit=60), cutoff)
+    lpr_rows = _filter_macro_as_of(market_store.get_macro_series("lpr", limit=60), cutoff)
+    exp_rows = _filter_macro_as_of(market_store.get_macro_series("exports", limit=60), cutoff)
 
     # 1. 利率曲线（2Y/10Y/30Y）与中美利差、汇率
-    bond_by_dt = {r["period"]: r["val1"] for r in bonds if r.get("val1") is not None}
     latest_cn10y = latest_us10y = latest_cn2y = latest_cn30y = None
     cn10y_5d_bp = us10y_5d_bp = None
     latest_bond_dt = ""
@@ -480,23 +566,18 @@ def compute_macro_regime_snapshot() -> dict[str, Any]:
     # 2. ERP = (100 / HS300_PE) - CN10Y 及 5 年历史分位
     erp_vals: list[float] = []
     latest_erp = latest_pe = None
-    last_known_cn10y = None
     for r in pe_rows:
-        dt = r["period"]
-        pe = r.get("val1")
-        if dt in bond_by_dt:
-            last_known_cn10y = bond_by_dt[dt]
-        y10 = bond_by_dt.get(dt) or last_known_cn10y or latest_cn10y
+        pe, y10 = r["val1"], r["yield_at_close"]
         if pe and pe > 0 and y10 is not None:
-            erp = (100.0 / float(pe)) - float(y10)
-            erp_vals.append(erp)
-            latest_erp = safe_round(erp, 2)
-            latest_pe = safe_round(pe, 2)
+            erp_vals.append(100.0 / float(pe) - float(y10))
+    if pe_rows and pe_rows[-1]["val1"] and pe_rows[-1]["val1"] > 0:
+        latest_pe = safe_round(pe_rows[-1]["val1"], 2)
+        if pe_rows[-1]["yield_at_close"] is not None:
+            latest_erp = safe_round(erp_vals[-1], 2)
 
     erp_pct_5y = None
     if erp_vals and latest_erp is not None and len(erp_vals) >= 30:
-        arr = np.array(erp_vals, dtype=float)
-        erp_pct_5y = safe_round(float((arr <= latest_erp).mean() * 100.0), 1)
+        erp_pct_5y = safe_round(sum(v <= erp_vals[-1] for v in erp_vals) * 100 / len(erp_vals), 1)
 
     # 3. 融资余额变化
     margin_latest = safe_round(margin_rows[-1]["val1"], 1) if margin_rows else None
@@ -531,7 +612,23 @@ def compute_macro_regime_snapshot() -> dict[str, Any]:
         else None
     )
 
-    # 5. 宏观象限综合定调 + 风格传导矩阵
+    # 5. 滞后指标检测
+    stale_indicators = _detect_stale_macro(
+        [
+            ("bond_yields", "国债收益率", bonds, 10),
+            ("csi300_pe", "沪深300估值", pe_rows, 10),
+            ("margin_total", "两市融资余额", margin_rows, 12),
+            ("fx_usdcny", "美元/人民币汇率", fx_rows, 10),
+            ("pmi", "制造业PMI", pmi_rows, 65),
+            ("money_supply", "M1/M2货币供应", money_rows, 65),
+            ("cpi_ppi", "CPI/PPI通胀", cpi_rows, 65),
+            ("social_financing", "社融增量", tsf_rows, 65),
+            ("exports", "出口同比", exp_rows, 65),
+        ],
+        ref_date_str=ref_date_str,
+    )
+
+    # 6. 宏观象限综合定调 + 风格传导矩阵
     mfg_pmi = pmi_last.get("val1")
     m_scis = money_last.get("val3")
     ppi_cpi_scis = cpi_last.get("val3")
@@ -559,7 +656,13 @@ def compute_macro_regime_snapshot() -> dict[str, Any]:
 
     return clean_json({
         "available": bool(bonds or pe_rows or pmi_rows or money_rows),
+        "as_of_cutoff": cutoff,
         "regime_label": regime_label,
+        "data_quality": {
+            "as_of": ref_date_str,
+            "stale_count": len(stale_indicators),
+            "stale_indicators": stale_indicators,
+        },
         "erp": {
             "hs300_pe": latest_pe,
             "cn10y_yield": latest_cn10y,
@@ -624,7 +727,7 @@ def compute_hs300_return_attribution(start_date: str, end_date: str, hs300_perio
     """将沪深300区间涨跌幅精确拆解为「估值 PE 贡献 + 盈利 EPS 贡献」（(1+R)=(1+dPE)*(1+dEPS)）。"""
     if hs300_period_pct is None:
         return {"available": False}
-    pe_rows = market_store.get_macro_series("csi300_pe", limit=1300)
+    pe_rows = market_store.get_macro_series("csi300_pe", limit=1500)
     if not pe_rows:
         return {"available": False}
     in_win = [r for r in pe_rows if start_date <= r["period"] <= end_date and r.get("val1")]
@@ -640,6 +743,8 @@ def compute_hs300_return_attribution(start_date: str, end_date: str, hs300_perio
     pe_factor = end_pe / start_pe
     eps_chg = (total_factor / pe_factor - 1.0) * 100.0 if pe_factor > 0 else 0.0
     driver = "估值驱动为主" if abs(pe_chg) >= abs(eps_chg) else "盈利驱动为主"
+    actual_start = pre_win[-1]["period"] if pre_win else in_win[0]["period"]
+    is_partial = (not pre_win) and (in_win[0]["period"] > start_date)
     return {
         "available": True,
         "start_pe": round(start_pe, 2),
@@ -648,11 +753,20 @@ def compute_hs300_return_attribution(start_date: str, end_date: str, hs300_perio
         "pe_contribution_pct": round(pe_chg, 2),
         "eps_contribution_pct": round(eps_chg, 2),
         "driver_label": driver,
+        "actual_start_date": actual_start,
+        "actual_end_date": in_win[-1]["period"],
+        "is_partial": is_partial,
     }
 
 
-def _ensure_index_daily_bars(sym: str, store_code: str, target_end: str, target_start: str | None = None) -> pd.DataFrame:
-    """将核心指数/跨资产 ETF 日线增量持久化至 DuckDB daily_bars，周/月/年报读时 0 外网阻塞。"""
+def _ensure_index_daily_bars(
+    sym: str,
+    store_code: str,
+    target_end: str,
+    target_start: str | None = None,
+    allow_network: bool = True,
+) -> pd.DataFrame:
+    """将核心指数/跨资产 ETF 日线增量持久化至 daily_bars（allow_network=False 时纯本地只读，零外网阻塞）。"""
     dt_end = datetime.strptime(target_end[:10], "%Y-%m-%d")
     default_start = (dt_end - timedelta(days=420)).strftime("%Y-%m-%d")
     if target_start:
@@ -661,6 +775,9 @@ def _ensure_index_daily_bars(sym: str, store_code: str, target_end: str, target_
     else:
         start_need = default_start
     existing = market_store.get_daily_bars(store_code, start=start_need, end=target_end)
+    if not allow_network:
+        return existing if existing is not None else pd.DataFrame()
+
     last_dt = market_store.last_bar_date(store_code)
     first_dt = str(existing.iloc[0]["date"]) if (existing is not None and not existing.empty) else None
 
@@ -694,56 +811,176 @@ def _ensure_index_daily_bars(sym: str, store_code: str, target_end: str, target_
     return existing if existing is not None else pd.DataFrame()
 
 
-def get_index_period_performance(start_date: str, end_date: str) -> dict[str, Any]:
-    """计算 5 大核心宽基指数区间收益、最大回撤、区间高低点与 ECharts 归一化曲线。"""
+def backfill_periodic_history(
+    years: int = 3,
+    force: bool = False,
+    timeout_sec: float = 30.0,
+) -> dict[str, Any]:
+    """后台/显式刷新专用：将 6 大核心指数 + 5 只跨资产 ETF 历史日线深拉至近 N 年，并同步宏观台账。"""
+    end_d = latest_trade_date()
+    start_d = (datetime.strptime(end_d[:10], "%Y-%m-%d") - timedelta(days=365 * max(1, years) + 20)).strftime("%Y-%m-%d")
+    all_specs: list[tuple[str, str, str]] = [
+        *CORE_PERIODIC_INDICES,
+        *[(sym, sc, nm) for sym, sc, nm, _ in CROSS_ASSET_ETFS],
+    ]
+    bounds_map = market_store.get_daily_bars_bounds_batch([sc for _, sc, _ in all_specs])
+
+    to_pull: list[tuple[str, str, str]] = []
+    for sym, sc, nm in all_specs:
+        min_d, max_d, cnt = bounds_map.get(sc, (None, None, 0))
+        if force or cnt < 60 or not min_d or min_d > start_d or not max_d or max_d < end_d:
+            to_pull.append((sym, sc, nm))
+
+    pulled: dict[str, int] = {}
+    errors: dict[str, str] = {}
+    if to_pull:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=5)
+        try:
+            futs = {
+                pool.submit(_ensure_index_daily_bars, sym, sc, end_d, start_d, True): sc
+                for sym, sc, _ in to_pull
+            }
+            done, not_done = concurrent.futures.wait(futs.keys(), timeout=max(1.0, float(timeout_sec)))
+            for fut in done:
+                sc = futs[fut]
+                try:
+                    df = fut.result()
+                    pulled[sc] = int(len(df)) if df is not None else 0
+                except Exception as e:
+                    errors[sc] = str(e)[:120]
+            for fut in not_done:
+                sc = futs[fut]
+                fut.cancel()
+                errors[sc] = f"timeout(>{timeout_sec:g}s)"
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    backfill_daily_facts_from_reports(force=force)
+    macro_res = sync_macro_and_erp_ledger(force=force, timeout_sec=min(15.0, float(timeout_sec)))
+    return clean_json({
+        "ok": True,
+        "years": years,
+        "target_start": start_d,
+        "target_end": end_d,
+        "bars_pulled": pulled,
+        "bars_errors": errors,
+        "macro_sync": macro_res,
+    })
+
+
+def _compute_single_series_stats(
+    bars: list[dict[str, Any]],
+    start_date: str,
+    end_date: str,
+    *,
+    with_curve: bool = False,
+) -> tuple[dict[str, Any] | None, dict[str, float]]:
+    """纯 Python 单遍计算区间收益、最大回撤、高低点与归一化曲线（严格保持昨收基准口径）。"""
+    if not bars:
+        return None, {}
+    pre_close: float | None = None
+    in_win: list[dict[str, Any]] = []
+    for b in bars:
+        d = b["date"]
+        c = b.get("close")
+        if c is None:
+            continue
+        if d < start_date:
+            pre_close = float(c)
+        elif d <= end_date:
+            in_win.append(b)
+
+    if not in_win:
+        return None, {}
+
+    first_bar = in_win[0]
+    base_close = pre_close if pre_close is not None else float(first_bar.get("open") or first_bar["close"])
+    last_close = float(in_win[-1]["close"])
+    if base_close <= 0 or last_close <= 0:
+        return None, {}
+    period_pct = (last_close - base_close) / base_close * 100.0
+
+    running_max = -1e18
+    max_dd = 0.0
+    high_v = -1e18
+    low_v = 1e18
+    cmap: dict[str, float] = {}
+
+    for b in in_win:
+        cl = float(b["close"])
+        if cl > running_max:
+            running_max = cl
+        if running_max > 0:
+            dd = (cl - running_max) / running_max * 100.0
+            if dd < max_dd:
+                max_dd = dd
+        hv = float(b["high"]) if b.get("high") is not None else cl
+        lv = float(b["low"]) if b.get("low") is not None else cl
+        if hv > high_v:
+            high_v = hv
+        if lv < low_v:
+            low_v = lv
+        if with_curve:
+            cmap[b["date"]] = round((cl / base_close - 1.0) * 100.0, 2) if base_close > 0 else 0.0
+
+    actual_start = in_win[0]["date"]
+    actual_end = in_win[-1]["date"]
+    # 若起点晚于 start_date 超过 12 天且无前置收盘价，说明头部历史缺失
+    try:
+        gap_days = (datetime.strptime(actual_start, "%Y-%m-%d") - datetime.strptime(start_date[:10], "%Y-%m-%d")).days
+    except Exception:
+        gap_days = 0
+    missing_head = (pre_close is None) and (gap_days > 12)
+
+    stat = {
+        "base_close": base_close,
+        "end_close": round(last_close, 2),
+        "period_pct": round(period_pct, 2),
+        "max_drawdown_pct": round(float(max_dd), 2),
+        "high": round(float(high_v), 2),
+        "low": round(float(low_v), 2),
+        "trading_days": len(in_win),
+        "actual_start": actual_start,
+        "actual_end": actual_end,
+        "has_prev_close": pre_close is not None,
+        "missing_head": missing_head,
+    }
+    return stat, cmap
+
+
+def get_index_period_performance(
+    start_date: str,
+    end_date: str,
+    allow_network: bool = False,
+) -> dict[str, Any]:
+    """计算 6 大核心宽基指数区间收益、最大回撤、区间高低点与 ECharts 归一化曲线（单次批量 SQL，GET 零外网）。"""
+    if allow_network:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            futs = [
+                pool.submit(_ensure_index_daily_bars, sym, sc, end_date, start_date, True)
+                for sym, sc, _ in CORE_PERIODIC_INDICES
+            ]
+            concurrent.futures.wait(futs, timeout=12)
+
+    store_codes = [sc for _, sc, _ in CORE_PERIODIC_INDICES]
+    bars_by_code = market_store.get_daily_bars_batch(store_codes, start=start_date, end=end_date, include_prev_close=True)
+
     results: list[dict[str, Any]] = []
     curves_by_name: dict[str, dict[str, float]] = {}
+    missing_head_names: list[str] = []
 
-    def _calc_one(sym: str, store_code: str, name: str) -> tuple[dict[str, Any] | None, dict[str, float]]:
-        df = _ensure_index_daily_bars(sym, store_code, end_date, target_start=start_date)
-        if df is None or df.empty:
-            return None, {}
-        df = df[df["date"] <= end_date].sort_values("date").reset_index(drop=True)
-        in_win = df[df["date"] >= start_date].reset_index(drop=True)
-        if len(in_win) < 1:
-            return None, {}
-        pre_rows = df[df["date"] < start_date]
-        base_close = float(pre_rows.iloc[-1]["close"]) if not pre_rows.empty else float(in_win.iloc[0]["open"] or in_win.iloc[0]["close"])
-        last_close = float(in_win.iloc[-1]["close"])
-        period_pct = ((last_close - base_close) / base_close * 100.0) if base_close > 0 else 0.0
-
-        closes = pd.to_numeric(in_win["close"], errors="coerce").dropna()
-        running_max = closes.cummax()
-        dd = ((closes - running_max) / running_max * 100.0).min() if len(closes) > 0 else 0.0
-        high_v = float(pd.to_numeric(in_win["high"], errors="coerce").max()) if "high" in in_win.columns else float(closes.max())
-        low_v = float(pd.to_numeric(in_win["low"], errors="coerce").min()) if "low" in in_win.columns else float(closes.min())
-
-        cmap: dict[str, float] = {}
-        for _, r in in_win.iterrows():
-            cl = float(r["close"])
-            cmap[str(r["date"])] = round((cl / base_close - 1.0) * 100.0, 2) if base_close > 0 else 0.0
-
-        return {
+    for sym, sc, name in CORE_PERIODIC_INDICES:
+        stat, cmap = _compute_single_series_stats(bars_by_code.get(sc) or [], start_date, end_date, with_curve=True)
+        if not stat:
+            continue
+        if stat.get("missing_head"):
+            missing_head_names.append(name)
+        results.append({
             "symbol": sym,
             "name": name,
-            "end_close": round(last_close, 2),
-            "period_pct": round(period_pct, 2),
-            "max_drawdown_pct": round(float(dd), 2),
-            "high": round(high_v, 2),
-            "low": round(low_v, 2),
-            "trading_days": int(len(in_win)),
-        }, cmap
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        futs = [(name, pool.submit(_calc_one, sym, sc, name)) for sym, sc, name in CORE_PERIODIC_INDICES]
-        for name, fut in futs:
-            try:
-                stat, cmap = fut.result(timeout=12)
-                if stat:
-                    results.append(stat)
-                    curves_by_name[name] = cmap
-            except Exception as e:
-                log.debug("指数区间收益 %s 跳过: %s", name, e)
+            **stat,
+        })
+        curves_by_name[name] = cmap
 
     all_dates = sorted({d for cm in curves_by_name.values() for d in cm.keys()})
     series = [
@@ -756,17 +993,42 @@ def get_index_period_performance(start_date: str, end_date: str) -> dict[str, An
             "dates": all_dates,
             "series": series,
         },
+        "data_quality": {
+            "expected_start": start_date,
+            "expected_end": end_date,
+            "actual_start": all_dates[0] if all_dates else None,
+            "actual_end": all_dates[-1] if all_dates else None,
+            "series_count": len(results),
+            "missing_head_count": len(missing_head_names),
+            "missing_head_names": missing_head_names,
+            "is_complete": bool(results) and len(missing_head_names) == 0,
+        },
     }
+
+
+def _classify_industry_coverage(days_cnt: int, expected_days: int) -> tuple[float, str, str, bool]:
+    """行业日频台账五档覆盖率分级（>=90% / 70-90% / 30-70% / <30% / 0%）。"""
+    if days_cnt <= 0:
+        return 0.0, "empty", "no_data", False
+    ratio = round(min(1.0, float(days_cnt) / max(1, int(expected_days))), 4)
+    if ratio >= 0.90:
+        return ratio, "full", "normal", True
+    if ratio >= 0.70:
+        return ratio, "high", "partial_warning", True
+    if ratio >= 0.30:
+        return ratio, "medium", "sample_only", True
+    return ratio, "low", "hidden_ranking", False
 
 
 def get_industry_period_ranking(
     start_date: str,
     end_date: str,
     expected_days: int = 5,
+    allow_network: bool = False,
 ) -> dict[str, Any]:
-    """按本地行业台账汇总，冷启动仅补写查询区间内的最近收盘日。"""
+    """按本地行业台账汇总；GET 读路径（allow_network=False）严格 0 外网、0 写库，并附带五档覆盖率分级。"""
     rollup = market_store.query_industry_period_rollup(start_date, end_date)
-    if rollup["days_count"] == 0:
+    if allow_network and rollup["days_count"] == 0:
         try:
             closed = _closed_industry_date(datetime.now())
             if closed and start_date <= closed <= end_date:
@@ -783,21 +1045,39 @@ def get_industry_period_ranking(
     days_cnt = int(rollup.get("days_count") or 0)
     boards_cnt = int(rollup.get("boards_count") or 0)
     excluded = rollup.get("excluded_dates") or []
-    is_full_window = not excluded and days_cnt >= max(1, expected_days)
+    cov_ratio, cov_tier, display_mode, can_rank = _classify_industry_coverage(days_cnt, expected_days)
+    items = [x for x in items if x.get("period_pct") is not None and x.get("sample_days") == days_cnt]
+    can_rank = can_rank and bool(items)
+    is_full_window = can_rank and not excluded and days_cnt == expected_days
 
-    top_list = items[:8]
-    bottom_list = sorted(items, key=lambda x: float(x.get("period_pct") or 0.0))[:8]
-    inflow_top = sorted(items, key=lambda x: float(x.get("sum_net_inflow_yi") or -9999.0), reverse=True)[:6]
-    crowding_top = sorted(items, key=lambda x: float(x.get("avg_crowding_pct") or 0.0), reverse=True)[:6]
+    top_list = items[:8] if can_rank else []
+    bottom_list = sorted(items, key=lambda x: float(x.get("period_pct") or 0.0))[:8] if can_rank else []
+    inflow_top = sorted((x for x in items if x.get("sum_net_inflow_yi") is not None), key=lambda x: x["sum_net_inflow_yi"], reverse=True)[:6] if can_rank else []
+    crowding_top = sorted((x for x in items if x.get("avg_crowding_pct") is not None), key=lambda x: x["avg_crowding_pct"], reverse=True)[:6] if can_rank else []
 
-    note = f"同花顺行业台账覆盖 {boards_cnt} 个行业、{days_cnt}/{expected_days} 个交易日，按已核验日期计算。"
+    pct_label = f"{round(cov_ratio * 100)}%"
+    if cov_tier == "empty":
+        note = f"本周期（{start_date}~{end_date}）暂无有效行业日频历史台账（0/{expected_days} 个交易日）。"
+    elif cov_tier == "low":
+        note = f"同花顺行业台账仅覆盖 {days_cnt}/{expected_days} 个交易日（{pct_label}，低于 30%），样本不足，不建议据此做完整周期排名结论。"
+    elif cov_tier == "medium":
+        note = f"同花顺行业台账覆盖 {boards_cnt} 个行业、{days_cnt}/{expected_days} 个交易日（{pct_label}），仅作样本观察参考。"
+    elif cov_tier == "high":
+        note = f"同花顺行业台账覆盖 {boards_cnt} 个行业、{days_cnt}/{expected_days} 个交易日（{pct_label}），样本略缺，按已核验日期复利计算。"
+    else:
+        note = f"同花顺行业台账覆盖 {boards_cnt} 个行业、{days_cnt}/{expected_days} 个交易日（{pct_label}），按已核验日期复利计算。"
     if excluded:
         note += f" 已排除疑似错期副本 {', '.join(excluded)}。"
+
     return clean_json({
         "excluded_dates": excluded,
         "boards_count": boards_cnt,
         "days_covered": days_cnt,
         "expected_days": expected_days,
+        "coverage_ratio": cov_ratio,
+        "coverage_tier": cov_tier,
+        "display_mode": display_mode,
+        "can_rank": can_rank,
         "is_full_window": is_full_window,
         "source_note": note,
         "top": top_list,
@@ -807,54 +1087,55 @@ def get_industry_period_ranking(
     })
 
 
-def get_global_cross_asset_performance(start_date: str, end_date: str) -> list[dict[str, Any]]:
-    """计算全球大类资产（红利/黄金/国债/纳指/恒生科技）同期人民币口径收益率排行。"""
-    out: list[dict[str, Any]] = []
+def get_global_cross_asset_performance(
+    start_date: str,
+    end_date: str,
+    allow_network: bool = False,
+) -> list[dict[str, Any]]:
+    """计算全球大类资产（红利/黄金/国债/纳指/恒生科技）同期人民币口径收益率排行（单次批量 SQL，GET 零外网）。"""
+    if allow_network:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            futs = [
+                pool.submit(_ensure_index_daily_bars, sym, sc, end_date, start_date, True)
+                for sym, sc, _, _ in CROSS_ASSET_ETFS
+            ]
+            concurrent.futures.wait(futs, timeout=10)
 
-    def _calc_one(sym: str, store_code: str, name: str, category: str) -> dict[str, Any] | None:
-        df = _ensure_index_daily_bars(sym, store_code, end_date, target_start=start_date)
-        if df is None or df.empty:
-            return None
-        df = df[df["date"] <= end_date].sort_values("date").reset_index(drop=True)
-        in_win = df[df["date"] >= start_date].reset_index(drop=True)
-        if in_win.empty:
-            return None
-        pre = df[df["date"] < start_date]
-        base_c = float(pre.iloc[-1]["close"]) if not pre.empty else float(in_win.iloc[0]["open"] or in_win.iloc[0]["close"])
-        end_c = float(in_win.iloc[-1]["close"])
-        pct = ((end_c - base_c) / base_c * 100.0) if base_c > 0 else 0.0
-        closes = pd.to_numeric(in_win["close"], errors="coerce").dropna()
-        dd = ((closes - closes.cummax()) / closes.cummax() * 100.0).min() if len(closes) > 0 else 0.0
-        return {
+    store_codes = [sc for _, sc, _, _ in CROSS_ASSET_ETFS]
+    bars_by_code = market_store.get_daily_bars_batch(store_codes, start=start_date, end=end_date, include_prev_close=True)
+
+    out: list[dict[str, Any]] = []
+    for sym, sc, name, category in CROSS_ASSET_ETFS:
+        stat, _ = _compute_single_series_stats(bars_by_code.get(sc) or [], start_date, end_date, with_curve=False)
+        if not stat:
+            continue
+        out.append({
             "symbol": sym,
             "name": name,
             "category": category,
-            "period_pct": round(pct, 2),
-            "max_drawdown_pct": round(float(dd), 2),
-        }
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        futs = [pool.submit(_calc_one, sym, sc, nm, cat) for sym, sc, nm, cat in CROSS_ASSET_ETFS]
-        for fut in futs:
-            try:
-                res = fut.result(timeout=10)
-                if res:
-                    out.append(res)
-            except Exception:
-                pass
+            "period_pct": stat["period_pct"],
+            "max_drawdown_pct": stat["max_drawdown_pct"],
+            "actual_start": stat["actual_start"],
+            "actual_end": stat["actual_end"],
+            "missing_head": stat["missing_head"],
+        })
     out.sort(key=lambda x: x["period_pct"], reverse=True)
     return out
 
 
 def get_weekly_daily_rhythm(start_date: str, end_date: str) -> list[dict[str, Any]]:
-    """周报专属：提取上周周一至周五逐日节奏（涨跌 + 成交额 + 情绪温度）。"""
+    """周报专属：提取上周周一至周五逐日节奏（涨跌 + 成交额 + 情绪温度，单次批量 SQL）。"""
     wd_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
-    sh_df = market_store.get_daily_bars("IDX_SH000001", start=start_date, end=end_date)
-    cy_df = market_store.get_daily_bars("IDX_SZ399006", start=start_date, end=end_date)
+    bars_map = market_store.get_daily_bars_batch(
+        ["IDX_SH000001", "IDX_SZ399006"],
+        start=start_date,
+        end=end_date,
+        include_prev_close=False,
+    )
     facts = {r["date"]: r for r in market_store.get_market_daily_facts(start_date, end_date)}
 
-    sh_map = {str(r["date"]): safe_round(r.get("pct"), 2) for _, r in sh_df.iterrows()} if (sh_df is not None and not sh_df.empty) else {}
-    cy_map = {str(r["date"]): safe_round(r.get("pct"), 2) for _, r in cy_df.iterrows()} if (cy_df is not None and not cy_df.empty) else {}
+    sh_map = {b["date"]: safe_round(b.get("pct"), 2) for b in (bars_map.get("IDX_SH000001") or [])}
+    cy_map = {b["date"]: safe_round(b.get("pct"), 2) for b in (bars_map.get("IDX_SZ399006") or [])}
     all_dates = sorted(set(sh_map.keys()) | set(cy_map.keys()) | set(facts.keys()))
 
     rows: list[dict[str, Any]] = []
@@ -876,7 +1157,7 @@ def get_weekly_daily_rhythm(start_date: str, end_date: str) -> list[dict[str, An
 
 
 def get_annual_quarterly_breakdown(start_date: str, end_date: str) -> list[dict[str, Any]]:
-    """年报专属：将复盘年度拆解为 Q1~Q4 四个季度的真实收益率与最大回撤。"""
+    """年报专属：将复盘年度拆解为 Q1~Q4 四个季度的真实收益率与最大回撤（单次批量 SQL，保留昨收基准）。"""
     yr = start_date[:4]
     quarters = [
         ("Q1", f"{yr}-01-01", f"{yr}-03-31"),
@@ -884,29 +1165,27 @@ def get_annual_quarterly_breakdown(start_date: str, end_date: str) -> list[dict[
         ("Q3", f"{yr}-07-01", f"{yr}-09-30"),
         ("Q4", f"{yr}-10-01", f"{yr}-12-31"),
     ]
-    hs_df = market_store.get_daily_bars("IDX_SH000300", start=f"{int(yr)-1}-12-15", end=end_date)
-    cy_df = market_store.get_daily_bars("IDX_SZ399006", start=f"{int(yr)-1}-12-15", end=end_date)
+    bars_map = market_store.get_daily_bars_batch(
+        ["IDX_SH000300", "IDX_SZ399006"],
+        start=f"{yr}-01-01",
+        end=end_date,
+        include_prev_close=True,
+    )
+    hs_bars = bars_map.get("IDX_SH000300") or []
+    cy_bars = bars_map.get("IDX_SZ399006") or []
 
-    def _q_stat(df: pd.DataFrame | None, qs: str, qe: str) -> tuple[float | None, float | None]:
-        if df is None or df.empty:
+    def _q_stat(bars: list[dict[str, Any]], qs: str, qe: str) -> tuple[float | None, float | None]:
+        stat, _ = _compute_single_series_stats(bars, qs, min(qe, end_date), with_curve=False)
+        if not stat:
             return None, None
-        sub = df[(df["date"] >= qs) & (df["date"] <= min(qe, end_date))].sort_values("date")
-        if sub.empty:
-            return None, None
-        pre = df[df["date"] < qs].sort_values("date")
-        base = float(pre.iloc[-1]["close"]) if not pre.empty else float(sub.iloc[0]["open"] or sub.iloc[0]["close"])
-        last = float(sub.iloc[-1]["close"])
-        pct = round((last - base) / base * 100.0, 2) if base > 0 else None
-        cl = pd.to_numeric(sub["close"], errors="coerce").dropna()
-        dd = round(float(((cl - cl.cummax()) / cl.cummax() * 100.0).min()), 2) if len(cl) > 0 else None
-        return pct, dd
+        return stat["period_pct"], stat["max_drawdown_pct"]
 
     out: list[dict[str, Any]] = []
     for q_label, qs, qe in quarters:
         if qs > end_date:
             continue
-        hs_pct, hs_dd = _q_stat(hs_df, qs, qe)
-        cy_pct, _ = _q_stat(cy_df, qs, qe)
+        hs_pct, hs_dd = _q_stat(hs_bars, qs, qe)
+        cy_pct, _ = _q_stat(cy_bars, qs, qe)
         if hs_pct is None and cy_pct is None:
             continue
         style = "成长占优" if ((cy_pct or 0) - (hs_pct or 0)) > 1.5 else ("大盘价值抗跌" if ((hs_pct or 0) - (cy_pct or 0)) > 1.5 else "风格均衡")
@@ -920,9 +1199,9 @@ def get_annual_quarterly_breakdown(start_date: str, end_date: str) -> list[dict[
     return out
 
 
-def compute_hs300_next_year_matrix(macro_snap: dict[str, Any]) -> dict[str, Any]:
-    """年报专属：基于近 5 年沪深300 PE 分位与 3 档下年 EPS 增速，白盒测算下年 3×3 赔率矩阵。"""
-    pe_rows = market_store.get_macro_series("csi300_pe", limit=1300)
+def compute_hs300_next_year_matrix(macro_snap: dict[str, Any], as_of: str | None = None) -> dict[str, Any]:
+    """年报专属：基于近 5 年沪深300 PE 分位与 3 档下年 EPS 增速，白盒测算下年 3×3 赔率矩阵（支持 as_of 截断）。"""
+    pe_rows = _filter_macro_as_of(market_store.get_macro_series("csi300_pe", limit=1500), as_of)
     pe_vals = [float(r["val1"]) for r in pe_rows if r.get("val1") and float(r["val1"]) > 0]
     cur_pe = (macro_snap.get("erp") or {}).get("hs300_pe") or (pe_vals[-1] if pe_vals else None)
     if not cur_pe or len(pe_vals) < 30:
@@ -1040,20 +1319,17 @@ def compute_style_diagnostics(
     industries: dict[str, Any],
     daily_facts: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """市场风格宽度、行业离散度与赚钱效应定量诊断（纯 DuckDB 计算，0ms 外网耗时）。"""
+    """市场风格宽度、行业离散度与赚钱效应定量诊断（纯本地计算，0ms 外网耗时）。"""
     idx_map = {str(x.get("symbol") or ""): x for x in (indices or [])}
-    sh_pct = float((idx_map.get("sh000001") or {}).get("period_pct") or 0.0)
-    hs_pct = float((idx_map.get("sh000300") or {}).get("period_pct") or 0.0)
-    cy_pct = float((idx_map.get("sz399006") or {}).get("period_pct") or 0.0)
-    kc_pct = float((idx_map.get("sh000688") or {}).get("period_pct") or 0.0)
+    def spread(left, right):
+        a = idx_map.get(left, {}).get("period_pct")
+        b = idx_map.get(right, {}).get("period_pct")
+        return round(float(a) - float(b), 2) if a is not None and b is not None else None
 
-    growth_vs_value = round(cy_pct - hs_pct, 2)
-    tech_vs_broad = round(kc_pct - sh_pct, 2)
-
-    top_list = industries.get("top") or []
-    bot_list = industries.get("bottom") or []
-    top1_pct = float(top_list[0].get("period_pct") or 0.0) if top_list else None
-    bot1_pct = float(bot_list[0].get("period_pct") or 0.0) if bot_list else None
+    growth_vs_value = spread("sz399006", "sh000300")
+    tech_vs_broad = spread("sh000688", "sh000001")
+    top1_pct = (industries.get("top") or [{}])[0].get("period_pct")
+    bot1_pct = (industries.get("bottom") or [{}])[0].get("period_pct")
     dispersion = round(top1_pct - bot1_pct, 2) if (top1_pct is not None and bot1_pct is not None) else None
 
     up_ratios: list[float] = []
@@ -1073,8 +1349,8 @@ def compute_style_diagnostics(
     avg_limit_up = round(sum(limit_ups) / len(limit_ups), 1) if limit_ups else None
     avg_limit_down = round(sum(limit_downs) / len(limit_downs), 1) if limit_downs else None
 
-    style_tag = "成长弹性占优" if growth_vs_value > 0.8 else ("大盘价值占优" if growth_vs_value < -0.8 else "大小盘风格均衡")
-    structure_tag = "极致结构分化" if (dispersion is not None and dispersion >= 10.0) else ("温和轮动" if (dispersion is not None and dispersion >= 5.0) else "普涨/普跌贝塔主导")
+    style_tag = "风格样本不足" if growth_vs_value is None else "成长弹性占优" if growth_vs_value > 0.8 else ("大盘价值占优" if growth_vs_value < -0.8 else "大小盘风格均衡")
+    structure_tag = "行业样本不足" if dispersion is None else "极致结构分化" if (dispersion is not None and dispersion >= 10.0) else ("温和轮动" if (dispersion is not None and dispersion >= 5.0) else "普涨/普跌贝塔主导")
 
     return clean_json({
         "growth_vs_value": growth_vs_value,

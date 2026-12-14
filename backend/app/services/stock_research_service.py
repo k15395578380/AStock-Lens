@@ -25,6 +25,7 @@ from ..services.http_pool import get_http_client
 from . import cache, llm
 from .compliance_guard import check_advisor_compliance
 from ..market_store import market_store
+from .research_observations import observe
 from .cross_market_resolver import resolve_client_stocks_text
 from .hk_f10_provider import compute_a_ttm_dividend_yield, fetch_hk_f10_bundle
 from .stock_data_guard import (
@@ -156,6 +157,7 @@ def _fetch_a_valuation_history_stats(code: str) -> dict[str, Any]:
                     res["pb_p50"] = safe_round(float(np.percentile(pb_s, 50)), 2)
                     res["pb_p75"] = safe_round(float(np.percentile(pb_s, 75)), 2)
                     res["pb_cv"] = safe_round(float(pb_s.std() / pb_mean), 2) if pb_mean > 0 else None
+            observe(c, "valuation", res)
             return res
         except Exception as e:  # noqa: BLE001
             log.debug("A 股历史估值分位 %s 跳过: %s", c, e)
@@ -172,7 +174,7 @@ def _fetch_a_fundamental_and_trends(
     q = quote or {}
     day_key = datetime.now().strftime("%Y-%m-%d")
 
-    # 只在当前股票的一次计算内传递原表，缓存命中时不伪造原始预测。
+    # 同一缓存周期复用同花顺原始预测行，不从摘要反推预测。
     fresh_eps = None
 
     def _load() -> dict[str, Any]:
@@ -222,6 +224,7 @@ def _fetch_a_fundamental_and_trends(
             ep = source.consensus_eps_forecast(c)
             if ep is not None and not ep.empty and "年度" in ep.columns and "均值" in ep.columns:
                 fresh_eps = ep
+                res["eps_rows"] = ep.to_dict("records")
                 ep_work = ep.copy()
                 ep_work["_yr_num"] = pd.to_numeric(
                     ep_work["年度"].astype(str).str.extract(r"(20\d{2})")[0],
@@ -243,9 +246,12 @@ def _fetch_a_fundamental_and_trends(
                         res["fwd_eps_growth"] = safe_round((eps1 - eps0) / abs(eps0) * 100.0, 1)
         except Exception as e:  # noqa: BLE001
             log.debug("同花顺一致预期 %s 跳过: %s", c, e)
+        observe(c, "finance", res)
         return res
 
     fin = cache.cached(f"research:a_fin_trends_v3:{c}:{day_key}", ttl=43200, fn=_load) or {}
+    if fresh_eps is None and fin.get("eps_rows"):
+        fresh_eps = pd.DataFrame(fin["eps_rows"])
     px = parse_cn_num(q.get("price"))
     cur_eps = fin.get("cur_eps")
     fwd_pe = safe_round(px / cur_eps, 1) if (px and cur_eps and cur_eps > 0) else None
@@ -952,15 +958,17 @@ def generate_stock_deep_ai_digest(items: list[dict[str, Any]], custom_focus: str
         ensure_ascii=False,
     )
 
-    res = llm.chat_json(
+    parsed, model_tag = llm.chat_json(
         [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_prompt},
         ],
+        scene="stock_research_digest",
         temperature=0.25,
         max_tokens=4000,
     )
-    parsed = res.get("json") or {}
+    if not isinstance(parsed, dict):
+        parsed = {}
     reply_txt = str(parsed.get("client_reply_draft") or "").strip()
     comp = check_advisor_compliance(reply_txt) if reply_txt else {"passed": True, "hits": []}
     num_audit = audit_ai_reply_numbers(reply_txt, items) if reply_txt else {"passed": True, "checked_count": 0, "unverified": []}
@@ -970,5 +978,5 @@ def generate_stock_deep_ai_digest(items: list[dict[str, Any]], custom_focus: str
         "client_reply_draft": reply_txt,
         "compliance": comp,
         "number_audit": num_audit,
-        "model": res.get("model") or "",
+        "model": model_tag or "",
     }

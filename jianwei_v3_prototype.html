@@ -1,0 +1,849 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>见微 3.0 · 极简两步流水线原型</title>
+<style>
+  :root {
+    --bg: #F6F5F1;
+    --surface: #FFFFFF;
+    --surface-subtle: #FAF9F6;
+    --ink: #161B26;
+    --ink-2: #4A5568;
+    --ink-3: #8A94A6;
+    --border: #E6E3DC;
+    --border-strong: #D4CFC4;
+    --navy: #0F1C33;
+    --gold: #C69C4B;
+    --gold-soft: rgba(198, 156, 75, 0.12);
+    --up: #C93B3B;
+    --up-bg: #FDF2F2;
+    --down: #1F8A5B;
+    --down-bg: #EFFAF4;
+    --warn: #B7791F;
+    --warn-bg: #FEF9EC;
+    --radius: 12px;
+    --shadow-sm: 0 1px 3px rgba(15, 28, 51, 0.05);
+    --shadow-md: 0 10px 30px rgba(15, 28, 51, 0.08);
+    --shadow-card: 0 20px 50px rgba(15, 28, 51, 0.18);
+    --serif: "Songti SC", "Noto Serif SC", "STSong", Georgia, serif;
+    --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: rgba(255, 255, 255, 0.92);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+    padding: 0 28px;
+    height: 64px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand-mark {
+    width: 30px; height: 30px; border-radius: 8px;
+    background: var(--navy); color: var(--gold);
+    display: grid; place-items: center;
+    font-family: var(--serif); font-weight: 700; font-size: 15px;
+  }
+  .brand-title { font-size: 15px; font-weight: 600; color: var(--ink); }
+  .brand-sub { font-size: 12px; color: var(--ink-3); margin-left: 6px; }
+  .controls-left { display: flex; align-items: center; gap: 10px; }
+
+  .seg {
+    display: inline-flex; background: var(--bg); padding: 3px;
+    border-radius: 8px; border: 1px solid var(--border);
+  }
+  .seg button {
+    border: none; background: transparent; padding: 5px 12px; border-radius: 6px;
+    font-size: 13px; font-weight: 500; color: var(--ink-2); cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .seg button.active { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-sm); }
+
+  .period-pill {
+    font-size: 13px; color: var(--ink-2); background: var(--surface-subtle);
+    border: 1px solid var(--border); padding: 6px 12px; border-radius: 8px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .stepper {
+    display: inline-flex; align-items: center; gap: 4px;
+    background: var(--bg); padding: 4px; border-radius: 10px; border: 1px solid var(--border);
+  }
+  .step-btn {
+    border: none; background: transparent; padding: 7px 16px; border-radius: 7px;
+    font-size: 13px; font-weight: 500; color: var(--ink-2); cursor: pointer;
+    display: flex; align-items: center; gap: 8px; transition: all 0.18s ease;
+  }
+  .step-btn .num {
+    width: 18px; height: 18px; border-radius: 50%; font-size: 11px;
+    display: grid; place-items: center; background: var(--border); color: var(--ink-2); font-weight: 600;
+  }
+  .step-btn.active { background: var(--navy); color: #fff; }
+  .step-btn.active .num { background: var(--gold); color: var(--navy); }
+
+  .btn-primary {
+    border: none; background: var(--navy); color: #fff;
+    padding: 8px 16px; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer;
+  }
+  .btn-primary:hover { opacity: 0.9; }
+  .btn-ghost {
+    border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink);
+    padding: 7px 14px; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer;
+  }
+  .btn-ghost:hover { background: var(--surface-subtle); }
+
+  .container { max-width: 1280px; margin: 28px auto 64px; padding: 0 28px; }
+  .view { display: none; }
+  .view.active { display: block; }
+
+  .workspace-grid { display: grid; grid-template-columns: 350px 1fr; gap: 24px; align-items: start; }
+
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-sm); }
+  .panel-head { padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
+  .panel-title { font-size: 14px; font-weight: 600; color: var(--ink); }
+  .tag-lock { font-size: 11px; color: var(--down); background: var(--down-bg); padding: 2px 8px; border-radius: 99px; font-weight: 500; }
+
+  .fact-list { padding: 10px 14px 14px; display: flex; flex-direction: column; gap: 6px; }
+  .fact-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; border-radius: 8px; border: 1px solid transparent;
+    cursor: pointer; transition: all 0.15s; font-size: 13px;
+  }
+  .fact-row:hover, .fact-row.highlighted { background: var(--gold-soft); border-color: rgba(198, 156, 75, 0.35); }
+  .fact-left { display: flex; align-items: center; gap: 8px; }
+  .fact-id { font-family: var(--mono); font-size: 11px; color: var(--navy); background: #EDF0F5; padding: 1px 6px; border-radius: 4px; font-weight: 600; }
+  .fact-val { font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
+  .fact-val.up { color: var(--up); }
+  .fact-val.down { color: var(--down); }
+  .fact-val.neutral { color: var(--ink); }
+  .fact-sub { font-size: 11px; color: var(--ink-3); font-weight: 400; margin-left: 4px; }
+
+  .thesis-box { margin-top: 16px; }
+  .thesis-body { padding: 14px 16px 16px; }
+  .thesis-textarea {
+    width: 100%; min-height: 84px; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; font-family: var(--sans); font-size: 13px; line-height: 1.6;
+    color: var(--ink); background: var(--surface-subtle); resize: vertical;
+  }
+  .thesis-textarea:focus { outline: none; border-color: var(--navy); background: #fff; }
+  .thesis-foot { margin-top: 10px; display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--ink-3); }
+
+  .audit-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px 18px; margin-bottom: 16px; font-size: 13px;
+  }
+  .audit-badges { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .badge-ok { color: var(--down); background: var(--down-bg); padding: 4px 10px; border-radius: 99px; font-weight: 500; font-size: 12px; }
+  .badge-warn {
+    color: var(--warn); background: var(--warn-bg); padding: 4px 10px; border-radius: 99px;
+    font-weight: 500; font-size: 12px; cursor: pointer; border: 1px solid rgba(183, 121, 31, 0.25);
+  }
+
+  .section-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 22px 24px; margin-bottom: 16px; box-shadow: var(--shadow-sm); transition: opacity 0.2s;
+  }
+  .section-card.reloading { opacity: 0.55; }
+  .sec-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+  .sec-kicker { font-size: 11px; letter-spacing: 1px; color: var(--gold); font-weight: 700; margin-bottom: 4px; }
+  .sec-title { font-family: var(--serif); font-size: 20px; font-weight: 700; color: var(--ink); line-height: 1.35; }
+  .btn-rewrite {
+    border: 1px solid var(--border); background: var(--surface-subtle); color: var(--ink-2);
+    padding: 5px 11px; border-radius: 7px; font-size: 12px; cursor: pointer; white-space: nowrap;
+  }
+  .btn-rewrite:hover { border-color: var(--navy); color: var(--navy); background: #fff; }
+  .sec-body { font-size: 14.5px; color: #242B38; line-height: 1.8; }
+  .sec-body p + p { margin-top: 10px; }
+
+  .cite-chip {
+    display: inline-flex; align-items: center; font-family: var(--mono); font-size: 11px;
+    color: var(--navy); background: #EDF0F5; border: 1px solid #D9E0EC;
+    padding: 0 5px; border-radius: 4px; margin: 0 2px; cursor: pointer; vertical-align: 1px;
+  }
+  .cite-chip:hover, .cite-chip.active { background: var(--navy); color: var(--gold); border-color: var(--navy); }
+  .unverified { background: var(--warn-bg); border-bottom: 1.5px dashed var(--warn); padding: 0 4px; border-radius: 3px; cursor: help; }
+  .unverified.pulse { box-shadow: 0 0 0 4px rgba(183, 121, 31, 0.25); }
+
+  .debate-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 6px; }
+  .debate-box { border-radius: 10px; padding: 14px 16px; font-size: 13.5px; line-height: 1.7; }
+  .debate-bull { background: #FDF7F7; border: 1px solid #F3DCDC; }
+  .debate-bear { background: #F4FAF7; border: 1px solid #D2EBE0; }
+  .debate-label { font-size: 12px; font-weight: 700; margin-bottom: 6px; }
+  .debate-bull .debate-label { color: var(--up); }
+  .debate-bear .debate-label { color: var(--down); }
+
+  .trigger-list { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; }
+  .trigger-item {
+    display: grid; grid-template-columns: 110px 1fr; gap: 12px;
+    padding: 11px 14px; border-radius: 8px; background: var(--surface-subtle);
+    border: 1px solid var(--border); font-size: 13.5px;
+  }
+  .trigger-key { font-weight: 600; color: var(--navy); }
+
+  .rewrite-bar { display: none; margin-top: 14px; padding: 12px 14px; border-radius: 9px; background: #F4F6FA; border: 1px solid #DCE2EE; }
+  .rewrite-bar.open { display: block; }
+  .rewrite-presets { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .preset-pill { border: 1px solid #CFD8E8; background: #fff; color: var(--navy); padding: 4px 10px; border-radius: 99px; font-size: 12px; cursor: pointer; }
+  .preset-pill:hover { background: var(--navy); color: #fff; border-color: var(--navy); }
+  .rewrite-input-row { display: flex; gap: 8px; }
+  .rewrite-input { flex: 1; border: 1px solid #CFD8E8; border-radius: 7px; padding: 6px 10px; font-size: 12.5px; background: #fff; }
+
+  .delivery-tabs { display: flex; justify-content: center; gap: 10px; margin-bottom: 24px; }
+  .d-tab {
+    border: 1px solid var(--border); background: var(--surface); padding: 10px 18px;
+    border-radius: 10px; cursor: pointer; text-align: left; min-width: 200px;
+  }
+  .d-tab strong { display: block; font-size: 14px; color: var(--ink); }
+  .d-tab span { font-size: 12px; color: var(--ink-3); }
+  .d-tab.active { border-color: var(--navy); background: var(--navy); box-shadow: var(--shadow-md); }
+  .d-tab.active strong { color: #fff; }
+  .d-tab.active span { color: rgba(255,255,255,0.72); }
+
+  .delivery-stage { display: none; }
+  .delivery-stage.active { display: block; }
+
+  .wechat-layout { display: grid; grid-template-columns: 400px 1fr; gap: 32px; align-items: start; max-width: 960px; margin: 0 auto; }
+
+  .share-card {
+    width: 375px; background: linear-gradient(165deg, #0D1A30 0%, #142646 58%, #0C1628 100%);
+    color: #F4F6FA; border-radius: 20px; padding: 26px 24px 22px;
+    box-shadow: var(--shadow-card); position: relative; overflow: hidden;
+    border: 1px solid rgba(198, 156, 75, 0.28);
+  }
+  .share-card::before {
+    content: ""; position: absolute; top: -60px; right: -60px; width: 190px; height: 190px;
+    border-radius: 50%; background: radial-gradient(circle, rgba(198,156,75,0.18) 0%, transparent 70%); pointer-events: none;
+  }
+  .sc-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+  .sc-brand { font-family: var(--serif); font-size: 13px; letter-spacing: 2px; color: var(--gold); font-weight: 700; }
+  .sc-date { font-family: var(--mono); font-size: 11px; color: rgba(255,255,255,0.58); }
+  .sc-headline {
+    font-family: var(--serif); font-size: 21px; line-height: 1.42; font-weight: 700;
+    color: #FFFFFF; padding-left: 12px; border-left: 3px solid var(--gold); margin-bottom: 20px;
+  }
+  .sc-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 18px; }
+  .sc-tile { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 10px; padding: 11px 12px; }
+  .sc-tile-name { font-size: 11px; color: rgba(255,255,255,0.62); margin-bottom: 4px; }
+  .sc-tile-val { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .sc-tile-val.up { color: #F57B7B; }
+  .sc-tile-val.down { color: #5BD6A2; }
+  .sc-tile-val.gold { color: #E5C17B; }
+  .sc-tile-sub { font-size: 10.5px; color: rgba(255,255,255,0.48); margin-top: 2px; }
+  .sc-watch { background: rgba(198,156,75,0.11); border: 1px solid rgba(198,156,75,0.28); border-radius: 10px; padding: 12px 14px; margin-bottom: 18px; }
+  .sc-watch-label { font-size: 11px; color: var(--gold); font-weight: 600; margin-bottom: 4px; }
+  .sc-watch-text { font-size: 13px; line-height: 1.6; color: rgba(255,255,255,0.92); }
+  .sc-footer { display: flex; justify-content: space-between; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.1); font-size: 10.5px; color: rgba(255,255,255,0.45); }
+
+  .outreach-panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px 24px; box-shadow: var(--shadow-sm); }
+  .persona-pills { display: flex; gap: 8px; margin: 12px 0 16px; flex-wrap: wrap; }
+  .persona-pill { border: 1px solid var(--border); background: var(--surface-subtle); padding: 5px 12px; border-radius: 99px; font-size: 12.5px; color: var(--ink-2); cursor: pointer; }
+  .persona-pill.active { background: var(--navy); color: #fff; border-color: var(--navy); }
+  .wechat-bubble-wrap { background: #EDEDED; border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .wechat-bubble { background: #95EC69; color: #111; padding: 13px 15px; border-radius: 10px; font-size: 14px; line-height: 1.7; max-width: 92%; margin-left: auto; white-space: pre-line; }
+  .wechat-tip { font-size: 12px; color: var(--ink-3); margin-top: 8px; text-align: right; }
+  .action-row { display: flex; gap: 10px; flex-wrap: wrap; }
+
+  .longcard-wrap { display: flex; flex-direction: column; align-items: center; gap: 16px; }
+  .longcard { width: 400px; background: #FCFBF8; border: 1px solid #E2DDD2; border-radius: 18px; overflow: hidden; box-shadow: var(--shadow-card); }
+  .lc-header { background: var(--navy); color: #fff; padding: 24px 24px 20px; }
+  .lc-kicker { font-size: 11px; letter-spacing: 2px; color: var(--gold); margin-bottom: 8px; }
+  .lc-title { font-family: var(--serif); font-size: 21px; line-height: 1.4; font-weight: 700; }
+  .lc-body { padding: 20px 24px; display: flex; flex-direction: column; gap: 16px; }
+  .lc-block h4 { font-size: 12px; color: var(--gold); letter-spacing: 0.8px; margin-bottom: 5px; }
+  .lc-block p { font-size: 13.5px; color: var(--ink); line-height: 1.75; }
+  .lc-foot { background: #F3F0E8; padding: 12px 24px; font-size: 11px; color: var(--ink-3); display: flex; justify-content: space-between; }
+
+  .pdf-page { max-width: 780px; margin: 0 auto; background: #fff; border: 1px solid var(--border); box-shadow: var(--shadow-md); padding: 44px 48px; border-radius: 6px; }
+  .pdf-mast { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid var(--navy); padding-bottom: 14px; margin-bottom: 22px; }
+  .pdf-mast h2 { font-family: var(--serif); font-size: 24px; color: var(--navy); }
+  .pdf-meta { font-size: 12px; color: var(--ink-3); text-align: right; }
+  .pdf-verdict { background: #F4F6FA; border-left: 4px solid var(--navy); padding: 14px 18px; margin-bottom: 22px; font-size: 14px; }
+  .pdf-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 22px; font-variant-numeric: tabular-nums; }
+  .pdf-table th { text-align: left; padding: 8px 10px; border-bottom: 1.5px solid var(--navy); color: var(--navy); font-weight: 600; }
+  .pdf-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  .pdf-sec { margin-bottom: 18px; }
+  .pdf-sec h3 { font-family: var(--serif); font-size: 16px; color: var(--navy); margin-bottom: 6px; }
+  .pdf-sec p { font-size: 13.5px; color: #2B3340; line-height: 1.75; }
+  .pdf-foot { margin-top: 26px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 11px; color: var(--ink-3); display: flex; justify-content: space-between; }
+
+  .toast {
+    position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(16px);
+    background: var(--navy); color: #fff; padding: 10px 18px; border-radius: 99px;
+    font-size: 13px; opacity: 0; pointer-events: none; transition: all 0.2s; z-index: 100;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  @media (max-width: 960px) {
+    .workspace-grid, .wechat-layout, .debate-grid { grid-template-columns: 1fr; }
+    .share-card { margin: 0 auto; }
+    .topbar { height: auto; padding: 12px 16px; flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="controls-left">
+    <div class="brand">
+      <div class="brand-mark">微</div>
+      <div>
+        <span class="brand-title">见微</span>
+        <span class="brand-sub">周期简报 · 极简草图</span>
+      </div>
+    </div>
+
+    <div class="seg" id="granularitySeg">
+      <button class="active" data-g="weekly">周报</button>
+      <button data-g="monthly">月报</button>
+      <button data-g="yearly">年报</button>
+    </div>
+
+    <div class="period-pill" id="periodLabel">2026年第50周 · 12.07–12.11</div>
+  </div>
+
+  <div class="stepper">
+    <button class="step-btn active" id="stepBtn1" onclick="switchStep(1)">
+      <span class="num">1</span> 底稿与核数室
+    </button>
+    <button class="step-btn" id="stepBtn2" onclick="switchStep(2)">
+      <span class="num">2</span> 对外交付台
+    </button>
+  </div>
+
+  <div>
+    <button class="btn-primary" id="topActionBtn" onclick="toggleStep()">满意，去生成交付物 →</button>
+  </div>
+</header>
+
+<main class="container">
+  <section class="view active" id="view1">
+    <div class="workspace-grid">
+      <div>
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">冻结事实包</div>
+            <span class="tag-lock">程序算 · 已核对</span>
+          </div>
+          <div class="fact-list" id="factList"></div>
+        </div>
+
+        <div class="panel thesis-box">
+          <div class="panel-head">
+            <div class="panel-title">我的定调（可选）</div>
+            <span style="font-size:11px;color:var(--ink-3);">AI 会围绕它展开</span>
+          </div>
+          <div class="thesis-body">
+            <textarea class="thesis-textarea" id="advisorThesis">年底考核窗口，别追高纯情绪题材；重点提醒高净值客户看红利防守和顺周期低吸节奏。</textarea>
+            <div class="thesis-foot">
+              <span>支持粘贴 1–2 条关键研报摘要</span>
+              <button class="btn-ghost" style="padding:4px 10px;font-size:12px;" onclick="showToast('已按你的定调微调核心观点（原型演示）')">应用定调</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="audit-bar">
+          <div class="audit-badges">
+            <span class="badge-ok">✓ 8/8 项行情数字已核对一致</span>
+            <span class="badge-warn" onclick="locateUnverified()">⚠ 1 处外推表述待确认（点击定位）</span>
+          </div>
+          <span style="font-size:12px;color:var(--ink-3);">点击正文 [D1] 可定位左侧原始数据</span>
+        </div>
+
+        <article class="section-card" id="secCard1">
+          <div class="sec-head">
+            <div>
+              <div class="sec-kicker">01 · 主线变了没有</div>
+              <h2 class="sec-title" id="sec1Title"></h2>
+            </div>
+            <button class="btn-rewrite" onclick="toggleRewrite('rw1')">局部重写</button>
+          </div>
+          <div class="sec-body" id="sec1Body"></div>
+          <div class="rewrite-bar" id="rw1">
+            <div class="rewrite-presets">
+              <button class="preset-pill" onclick="applyRewrite('sec1', 'sharp')">更犀利、直接给结论</button>
+              <button class="preset-pill" onclick="applyRewrite('sec1', 'short')">砍短一半（适合手机）</button>
+              <button class="preset-pill" onclick="applyRewrite('sec1', 'warm')">更口语化、像顾问聊天</button>
+            </div>
+            <div class="rewrite-input-row">
+              <input class="rewrite-input" placeholder="或输入你的要求，例如：强调一下红利板块的抗跌逻辑..." />
+              <button class="btn-primary" style="padding:6px 12px;font-size:12px;" onclick="applyRewrite('sec1', 'sharp')">只重写这一段</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="section-card" id="secCard2">
+          <div class="sec-head">
+            <div>
+              <div class="sec-kicker">02 · 分歧在哪（多空掰手腕）</div>
+              <h2 class="sec-title" id="sec2Title"></h2>
+            </div>
+            <button class="btn-rewrite" onclick="toggleRewrite('rw2')">局部重写</button>
+          </div>
+          <div class="debate-grid" id="sec2Body"></div>
+          <div class="rewrite-bar" id="rw2">
+            <div class="rewrite-presets">
+              <button class="preset-pill" onclick="applyRewrite('sec2', 'sharp')">把反面风险写更具体</button>
+              <button class="preset-pill" onclick="applyRewrite('sec2', 'short')">压缩成各 1 句话</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="section-card" id="secCard3">
+          <div class="sec-head">
+            <div>
+              <div class="sec-kicker">03 · 下期盯什么（可验证信号）</div>
+              <h2 class="sec-title" id="sec3Title"></h2>
+            </div>
+            <button class="btn-rewrite" onclick="toggleRewrite('rw3')">局部重写</button>
+          </div>
+          <div class="trigger-list" id="sec3Body"></div>
+          <div class="rewrite-bar" id="rw3">
+            <div class="rewrite-presets">
+              <button class="preset-pill" onclick="applyRewrite('sec3', 'short')">精简为 2 个最硬信号</button>
+            </div>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="view" id="view2">
+    <div class="delivery-tabs">
+      <button class="d-tab active" data-mode="wechat" onclick="switchDelivery('wechat', this)">
+        <strong>① 1v1 微信破冰包</strong>
+        <span>竖版数据卡 PNG + 真人私聊话术</span>
+      </button>
+      <button class="d-tab" data-mode="longcard" onclick="switchDelivery('longcard', this)">
+        <strong>② 朋友圈 / 群精华长图</strong>
+        <span>30 秒滑完 · 克制专业感</span>
+      </button>
+      <button class="d-tab" data-mode="pdf" onclick="switchDelivery('pdf', this)">
+        <strong>③ 正式版 PDF 简报</strong>
+        <span>月/年报及客户追问详版专用</span>
+      </button>
+    </div>
+
+    <div class="delivery-stage active" id="stage-wechat">
+      <div class="wechat-layout">
+        <div>
+          <div class="share-card" id="shareCard">
+            <div class="sc-top">
+              <div class="sc-brand" id="scBrand">见微周报</div>
+              <div class="sc-date" id="scDate">2026.12.07 – 12.11</div>
+            </div>
+            <div class="sc-headline" id="scHeadline"></div>
+            <div class="sc-metrics" id="scMetrics"></div>
+            <div class="sc-watch">
+              <div class="sc-watch-label">下期只盯一件事</div>
+              <div class="sc-watch-text" id="scWatch"></div>
+            </div>
+            <div class="sc-footer">
+              <span>数据来源：交易所公开行情</span>
+              <span>仅作交流 · 不构成建议</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="outreach-panel">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:15px;">配图私发话术（专门促成回复）</strong>
+            <span style="font-size:12px;color:var(--ink-3);">95 字左右 · 不像群发</span>
+          </div>
+          <div class="persona-pills" id="personaPills">
+            <button class="persona-pill active" data-p="steady" onclick="switchPersona('steady', this)">稳健配置型客户</button>
+            <button class="persona-pill" data-p="active" onclick="switchPersona('active', this)">偏交易活跃型</button>
+            <button class="persona-pill" data-p="cash" onclick="switchPersona('cash', this)">空仓观望型</button>
+          </div>
+          <div class="wechat-bubble-wrap">
+            <div class="wechat-bubble" id="wechatText"></div>
+            <div class="wechat-tip">发送顺序建议：先发左侧 1 张图，隔 3 秒发上面这段话</div>
+          </div>
+          <div class="action-row">
+            <button class="btn-primary" onclick="copyWechat()">一键复制私聊话术</button>
+            <button class="btn-ghost" onclick="showToast('正式版将调用 html-to-image 导出 2x 高清 PNG')">导出竖版卡片 PNG</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="delivery-stage" id="stage-longcard">
+      <div class="longcard-wrap">
+        <div class="longcard">
+          <div class="lc-header">
+            <div class="lc-kicker" id="lcKicker">见微周报 · 2026.12.07–12.11</div>
+            <div class="lc-title" id="lcTitle"></div>
+          </div>
+          <div class="lc-body" id="lcBody"></div>
+          <div class="lc-foot">
+            <span>见微投研笔记</span>
+            <span>仅作市场复盘交流，不构成投资建议</span>
+          </div>
+        </div>
+        <button class="btn-primary" onclick="showToast('正式版将一键导出 2x 手机长图 PNG')">导出竖版长图 PNG</button>
+      </div>
+    </div>
+
+    <div class="delivery-stage" id="stage-pdf">
+      <div class="pdf-page">
+        <div class="pdf-mast">
+          <div>
+            <div style="font-size:11px;letter-spacing:2px;color:var(--gold);font-weight:700;">JIANWEI PERIODIC BRIEF</div>
+            <h2 id="pdfTitle">见微周期简报</h2>
+          </div>
+          <div class="pdf-meta" id="pdfMeta">2026年第50周 · 12.07–12.11<br/>数据已通过程序核对</div>
+        </div>
+        <div class="pdf-verdict" id="pdfVerdict"></div>
+        <table class="pdf-table">
+          <thead>
+            <tr><th>核心标的 / 指标</th><th>最新读数</th><th>周期涨跌 / 变化</th><th>核对来源</th></tr>
+          </thead>
+          <tbody id="pdfTableBody"></tbody>
+        </table>
+        <div class="pdf-sec">
+          <h3>一、主线判断</h3>
+          <p id="pdfSec1"></p>
+        </div>
+        <div class="pdf-sec">
+          <h3>二、核心分歧与风险边界</h3>
+          <p id="pdfSec2"></p>
+        </div>
+        <div class="pdf-sec">
+          <h3>三、下阶段验证锚点</h3>
+          <p id="pdfSec3"></p>
+        </div>
+        <div class="pdf-foot">
+          <span>免责声明：本简报基于公开行情整理，仅作投研交流，不构成具体投资建议。</span>
+          <span>第 1 页 / 共 1 页</span>
+        </div>
+      </div>
+      <div style="text-align:center;margin-top:18px;">
+        <button class="btn-primary" onclick="window.print()">打印 / 另存为 PDF</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const DATA = {
+  weekly: {
+    label: '2026年第50周 · 12.07–12.11',
+    brand: '见微周报',
+    facts: [
+      { id: 'D1', name: '上证指数', val: '+0.84%', sub: '3,412.6', dir: 'up' },
+      { id: 'D2', name: '沪深300', val: '+1.12%', sub: '3,968.4', dir: 'up' },
+      { id: 'D3', name: '创业板指', val: '-1.36%', sub: '2,218.5', dir: 'down' },
+      { id: 'D4', name: '科创50', val: '-1.85%', sub: '1,014.2', dir: 'down' },
+      { id: 'D5', name: '中证500', val: '+0.22%', sub: '5,891.0', dir: 'up' },
+      { id: 'D6', name: '深证成指', val: '-0.18%', sub: '10,742.1', dir: 'down' },
+      { id: 'D7', name: '日均成交额', val: '1.62万亿', sub: '环比 -9.4%', dir: 'neutral' },
+      { id: 'D8', name: '领涨主线', val: '银行 / 公用事业', sub: '红利占优', dir: 'up' }
+    ],
+    sec1: {
+      title: '钱没撤退，但风格已经悄悄从“博弹性”切回“守年底”',
+      body: `<p>本周指数看似波澜不惊，上证收涨 <strong>+0.84%</strong><span class="cite-chip" data-ref="D1">[D1]</span>、沪深300 走强 <strong>+1.12%</strong><span class="cite-chip" data-ref="D2">[D2]</span>，但创业板指和科创50 分别回撤 <strong>-1.36%</strong><span class="cite-chip" data-ref="D3">[D3]</span> 和 <strong>-1.85%</strong><span class="cite-chip" data-ref="D4">[D4]</span>，剪刀差已经拉到 2.5 个百分点以上。</p>
+             <p>更关键的是量能——全市场日均成交缩至 <strong>1.62万亿</strong>（环比回落 9.4%）<span class="cite-chip" data-ref="D7">[D7]</span>，资金主动从高波题材退回银行与公用事业等红利资产<span class="cite-chip" data-ref="D8">[D8]</span>。<span class="unverified" id="unverifiedSpan" title="该句为推演判断，未在左侧原始数据包中直接出现">这意味着年底前机构大概率以保收益为主，不会轻易给高估值成长股抬轿。</span></p>`,
+      rewrites: {
+        sharp: `<p>一句话定调：<strong>本周不是普涨行情的延续，而是年底“锁利润”的开始。</strong>沪深300 涨 <strong>+1.12%</strong><span class="cite-chip" data-ref="D2">[D2]</span> 而科创50 跌 <strong>-1.85%</strong><span class="cite-chip" data-ref="D4">[D4]</span>，叠加成交额缩水近一成至 <strong>1.62万亿</strong><span class="cite-chip" data-ref="D7">[D7]</span>，钱正在从讲故事的票流回高股息的银行与公用事业<span class="cite-chip" data-ref="D8">[D8]</span>。这时候追高题材，性价比极差。</p>`,
+        short: `<p>本周沪深300 涨 <strong>+1.12%</strong><span class="cite-chip" data-ref="D2">[D2]</span>、科创50 跌 <strong>-1.85%</strong><span class="cite-chip" data-ref="D4">[D4]</span>，成交缩至 <strong>1.62万亿</strong><span class="cite-chip" data-ref="D7">[D7]</span>，资金明显从高波成长切向红利防守<span class="cite-chip" data-ref="D8">[D8]</span>。</p>`,
+        warm: `<p>这周盘面有个挺明显的体感变化：大盘看着挺稳（上证 <strong>+0.84%</strong><span class="cite-chip" data-ref="D1">[D1]</span>），但手里拿成长股的朋友可能反而有点难受（创业板 <strong>-1.36%</strong><span class="cite-chip" data-ref="D3">[D3]</span>）。成交额降到 <strong>1.62万亿</strong><span class="cite-chip" data-ref="D7">[D7]</span> 后，大家年底都想先落袋为安，红利方向重新占了上风<span class="cite-chip" data-ref="D8">[D8]</span>。</p>`
+      }
+    },
+    sec2: {
+      title: '当前最大的分歧：是“缩量洗盘”，还是“风格正式切换”？',
+      bull: '<strong>看多成长的理由：</strong>日均成交仍在 1.6 万亿上方，流动性远未枯竭；如果下周政策定调偏积极，高弹性科技与题材仍有一波跨年修复。',
+      bear: '<strong>偏防守的底线：</strong>公募与险资进入年底考核窗口，历史规律上高胜率资产（红利/顺周期低估龙头）容错率更高，一旦成交跌破 1.4 万亿，高位题材回撤会明显放大。'
+    },
+    sec3: {
+      title: '下周只盯这 3 个信号，不猜涨跌',
+      triggers: [
+        { k: '量能红线', v: '全市场日成交能否稳在 1.5 万亿上方；若连续两天跌破 1.4 万亿，坚决收缩高波仓位。' },
+        { k: '风格剪刀差', v: '沪深300 与科创50 的周度强弱是否收敛；不收敛就不急着切回小盘成长。' },
+        { k: '重要会议措辞', v: '重点看对明年财政赤字与消费刺激的表述，若超预期，顺周期低位板块会先动。' }
+      ]
+    },
+    cardHeadline: '钱没撤退，但风格已从“博弹性”切回“守年底”',
+    cardMetrics: [
+      { name: '沪深300', val: '+1.12%', sub: '蓝筹占优', cls: 'up' },
+      { name: '科创50', val: '-1.85%', sub: '高波承压', cls: 'down' },
+      { name: '日均成交', val: '1.62万亿', sub: '环比 -9.4%', cls: 'gold' },
+      { name: '领涨主线', val: '红利防守', sub: '银行 / 公用', cls: 'up' }
+    ],
+    cardWatch: '下周盯紧 1.5 万亿成交红线——守住还能做结构，破了就老实拿防守仓过年底。',
+    wechat: {
+      steady: '王总周末好，把这周的盘面浓缩成了一张小图。\n\n这周大盘看着稳，但底层其实已经切回红利防守了（沪深300 涨 1.1%，科创跌了近 2%），年底资金明显更看重稳妥。\n\n您这边年底前仓位打算继续偏稳健拿息，还是留一点机动资金等回调？',
+      active: '李总周末好，发您一张本周盘面卡片。\n\n成交额缩回 1.62 万亿后，高波题材的赚钱效应明显降下来了，下周关键看能不能守住 1.5 万亿红线。\n\n您手头成长方向的仓位这周有做高低切换吗？',
+      cash: '张总周末好，这周盘面帮您提炼了 4 个硬数字。\n\n目前市场在缩量换挡，大盘稳但小票回撤，其实反而是观望资金挑舒服位置的好窗口。\n\n您最近有重点关注哪一块方向吗，下周有回踩信号我提前提醒您？'
+    }
+  },
+  monthly: {
+    label: '2026年12月 · 月度复盘',
+    brand: '见微月报',
+    facts: [
+      { id: 'D1', name: '上证指数', val: '+2.45%', sub: '月度收红', dir: 'up' },
+      { id: 'D2', name: '沪深300', val: '+3.18%', sub: '大盘领跑', dir: 'up' },
+      { id: 'D3', name: '创业板指', val: '-0.92%', sub: '冲高回落', dir: 'down' },
+      { id: 'D4', name: '科创50', val: '-2.10%', sub: '估值消化', dir: 'down' },
+      { id: 'D7', name: '月均成交额', val: '1.74万亿', sub: '较上月 -6.2%', dir: 'neutral' },
+      { id: 'D8', name: '月度主线', val: '红利 + 顺周期', sub: '防御反击', dir: 'up' }
+    ],
+    sec1: {
+      title: '12 月完成了从“情绪驱动”向“估值与分红锚”的切换',
+      body: `<p>整月来看，沪深300 上涨 <strong>+3.18%</strong><span class="cite-chip" data-ref="D2">[D2]</span>，明显跑赢创业板指（<strong>-0.92%</strong><span class="cite-chip" data-ref="D3">[D3]</span>）。月均成交 <strong>1.74万亿</strong><span class="cite-chip" data-ref="D7">[D7]</span> 说明资金并未离场，而是在年底前完成了持仓结构的再平衡。</p>`
+    },
+    sec2: {
+      title: '跨年分歧：春季躁动会提前抢跑，还是先挖坑再涨？',
+      bull: '<strong>提前抢跑派：</strong>险资“开门红”配置需求叠加汇率企稳，核心资产向下空间有限。',
+      bear: '<strong>先挖坑派：</strong>年报业绩预告窗口临近，部分纯概念中小盘面临业绩证伪压力。'
+    },
+    sec3: {
+      title: '1 月盯紧这 2 个核心锚点',
+      triggers: [
+        { k: '年报预告期', v: '1 月中旬起回避无业绩支撑的高估值题材，聚焦现金流与分红确定性。' },
+        { k: '社融与开门红', v: '观察 1 月信贷投放节奏，决定顺周期能否从“反弹”升级为“主线”。' }
+      ]
+    },
+    cardHeadline: '12 月完成换挡：大盘蓝筹稳住阵脚，跨年重在防业绩雷',
+    cardMetrics: [
+      { name: '沪深300', val: '+3.18%', sub: '月度领跑', cls: 'up' },
+      { name: '科创50', val: '-2.10%', sub: '估值消化', cls: 'down' },
+      { name: '月均成交', val: '1.74万亿', sub: '资金未离场', cls: 'gold' },
+      { name: '跨年主线', val: '红利+周期', sub: '看重确定性', cls: 'up' }
+    ],
+    cardWatch: '1 月进入年报预告窗口，少碰纯故事票，把仓位往有业绩和分红的资产靠。',
+    wechat: {
+      steady: '王总您好，12 月收官了，帮您把全月走势压缩成一张卡片。\n\n整个月蓝筹跑赢成长超过 4 个点，市场已经进入看重分红和业绩的阶段。元旦后就是年报预告期，您那边配置比例要不要趁节前顺一遍？',
+      active: '李总您好，12 月复盘卡片发您参考。大盘稳、成长消化，1 月重点防业绩雷，等节后资金回流再看进攻机会。您节前仓位打算降一点还是持股过节？',
+      cash: '张总您好，12 月收官数据整理好了。市场从情绪炒作回到了基本面定价，1 月如果因为业绩预告出现错杀，反而是不错的分批布局点。您对明年的收益目标大概怎么定？'
+    }
+  },
+  yearly: {
+    label: '2026年度 · 年度复盘',
+    brand: '见微年报',
+    facts: [
+      { id: 'D1', name: '上证指数', val: '+14.6%', sub: '年度收涨', dir: 'up' },
+      { id: 'D2', name: '沪深300', val: '+16.8%', sub: '核心资产修复', dir: 'up' },
+      { id: 'D3', name: '创业板指', val: '+11.2%', sub: '高波动修复', dir: 'up' },
+      { id: 'D7', name: '全年日均成交', val: '1.58万亿', sub: '同比显著放量', dir: 'neutral' }
+    ],
+    sec1: {
+      title: '2026 年的真正赢家：用“红利底仓 + 景气波段”扛过波动',
+      body: `<p>回顾全年，沪深300 录得 <strong>+16.8%</strong><span class="cite-chip" data-ref="D2">[D2]</span>，全年日均成交抬升至 <strong>1.58万亿</strong><span class="cite-chip" data-ref="D7">[D7]</span>。这一年反复验证了一件事：单押单一风格体验极差，哑铃配置才是高净值账户真正拿得住的解法。</p>`
+    },
+    sec2: {
+      title: '2027 年核心分歧：估值修复结束之后，谁来接棒盈利周期？',
+      bull: '<strong>盈利接棒派：</strong>内需政策传导与出海龙头盈利兑现，有望推动市场从估值修复走向业绩驱动。',
+      bear: '<strong>区间震荡派：</strong>若名义增速回升偏慢，市场仍以结构性轮动和红利打底为主，难现单边牛。'
+    },
+    sec3: {
+      title: '2027 年资产配置的两条底线',
+      triggers: [
+        { k: '底仓不丢', v: '保持 40%–50% 高股息/固收+ 作为压舱石，解决“拿不住”的人性弱点。' },
+        { k: '进攻看兑现', v: '只为能看到订单与毛利改善的科技/制造买单，远离纯估值扩张。' }
+      ]
+    },
+    cardHeadline: '2026 年度复盘：哑铃配置跑赢单押，2027 盈利接棒是胜负手',
+    cardMetrics: [
+      { name: '沪深300', val: '+16.8%', sub: '年度核心修复', cls: 'up' },
+      { name: '上证指数', val: '+14.6%', sub: '中枢上移', cls: 'up' },
+      { name: '日均成交', val: '1.58万亿', sub: '流动性充裕', cls: 'gold' },
+      { name: '年度关键词', val: '哑铃配置', sub: '红利+景气', cls: 'up' }
+    ],
+    cardWatch: '2027 年从“炒预期”转向“看业绩兑现”，建议把年度账户体检安排在元旦前后。',
+    wechat: {
+      steady: '王总您好，2026 年快收官了，帮您做了一张年度复盘卡。\n\n今年沪深300 涨了 16.8%，回头看还是“红利打底 + 景气波段”体验最稳。您看最近哪天方便，我们花 15 分钟顺一下您明年的资产配置框架？',
+      active: '李总您好，2026 年度数据卡片发您。今年波动不小但机会也多，明年核心是看盈利接棒。您今年整体复盘下来，对明年哪块赛道最感兴趣？',
+      cash: '张总您好，帮您把 2026 全年脉络浓缩成了一张图。今年流动性中枢明显抬升了，明年更多是结构性慢节奏。元旦前后如果您有空，我可以帮您出一份偏稳健的明年配置草案参考。'
+    }
+  }
+};
+
+let currentG = 'weekly';
+let currentStep = 1;
+let currentPersona = 'steady';
+
+function renderAll() {
+  const d = DATA[currentG];
+  document.getElementById('periodLabel').textContent = d.label;
+
+  const factList = document.getElementById('factList');
+  factList.innerHTML = d.facts.map(f => `
+    <div class="fact-row" data-fact="${f.id}" onclick="highlightFact('${f.id}')">
+      <div class="fact-left">
+        <span class="fact-id">${f.id}</span>
+        <span>${f.name}</span>
+      </div>
+      <div class="fact-val ${f.dir}">${f.val}<span class="fact-sub">${f.sub}</span></div>
+    </div>
+  `).join('');
+
+  document.getElementById('sec1Title').textContent = d.sec1.title;
+  document.getElementById('sec1Body').innerHTML = d.sec1.body;
+  document.getElementById('sec2Title').textContent = d.sec2.title;
+  document.getElementById('sec2Body').innerHTML = `
+    <div class="debate-box debate-bull"><div class="debate-label">▲ 多头逻辑</div><div>${d.sec2.bull}</div></div>
+    <div class="debate-box debate-bear"><div class="debate-label">▼ 反面与证伪</div><div>${d.sec2.bear}</div></div>
+  `;
+  document.getElementById('sec3Title').textContent = d.sec3.title;
+  document.getElementById('sec3Body').innerHTML = d.sec3.triggers.map(t => `
+    <div class="trigger-item"><div class="trigger-key">${t.k}</div><div>${t.v}</div></div>
+  `).join('');
+
+  bindCiteChips();
+
+  document.getElementById('scBrand').textContent = d.brand;
+  document.getElementById('scDate').textContent = d.label.split('·')[1]?.trim() || d.label;
+  document.getElementById('scHeadline').textContent = d.cardHeadline;
+  document.getElementById('scMetrics').innerHTML = d.cardMetrics.map(m => `
+    <div class="sc-tile">
+      <div class="sc-tile-name">${m.name}</div>
+      <div class="sc-tile-val ${m.cls}">${m.val}</div>
+      <div class="sc-tile-sub">${m.sub}</div>
+    </div>
+  `).join('');
+  document.getElementById('scWatch').textContent = d.cardWatch;
+  document.getElementById('wechatText').textContent = d.wechat[currentPersona];
+
+  document.getElementById('lcKicker').textContent = `${d.brand} · ${d.label}`;
+  document.getElementById('lcTitle').textContent = d.cardHeadline;
+  document.getElementById('lcBody').innerHTML = `
+    <div class="lc-block"><h4>01 · 核心定调</h4><p>${d.sec1.title}。${d.cardWatch}</p></div>
+    <div class="lc-block"><h4>02 · 多空分歧</h4><p>${d.sec2.bull.replace(/<[^>]+>/g,'')}<br/>${d.sec2.bear.replace(/<[^>]+>/g,'')}</p></div>
+    <div class="lc-block"><h4>03 · 下期只盯</h4><p>${d.sec3.triggers.map(t => `· ${t.k}：${t.v}`).join('<br/>')}</p></div>
+  `;
+
+  document.getElementById('pdfTitle').textContent = `${d.brand} · 市场深度简报`;
+  document.getElementById('pdfMeta').innerHTML = `${d.label}<br/>数据已通过程序核对`;
+  document.getElementById('pdfVerdict').innerHTML = `<strong>核心结论：</strong>${d.sec1.title}。`;
+  document.getElementById('pdfTableBody').innerHTML = d.facts.slice(0, 6).map(f => `
+    <tr>
+      <td>${f.name}</td>
+      <td>${f.sub}</td>
+      <td style="color:${f.dir==='up'?'var(--up)':f.dir==='down'?'var(--down)':'var(--ink)'};font-weight:600;">${f.val}</td>
+      <td style="font-family:var(--mono);font-size:11px;color:var(--ink-3);">[${f.id}] 已核对</td>
+    </tr>
+  `).join('');
+  document.getElementById('pdfSec1').innerHTML = d.sec1.body.replace(/<[^>]+>/g, '');
+  document.getElementById('pdfSec2').innerHTML = d.sec2.bull.replace(/<[^>]+>/g,'') + ' ' + d.sec2.bear.replace(/<[^>]+>/g,'');
+  document.getElementById('pdfSec3').innerHTML = d.sec3.triggers.map(t => `<strong>${t.k}：</strong>${t.v}`).join('<br/>');
+}
+
+function bindCiteChips() {
+  document.querySelectorAll('.cite-chip').forEach(chip => {
+    chip.onclick = () => highlightFact(chip.dataset.ref);
+  });
+}
+
+function highlightFact(id) {
+  document.querySelectorAll('.fact-row').forEach(r => r.classList.remove('highlighted'));
+  document.querySelectorAll('.cite-chip').forEach(c => c.classList.remove('active'));
+  const row = document.querySelector(`.fact-row[data-fact="${id}"]`);
+  if (row) {
+    row.classList.add('highlighted');
+    row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+  document.querySelectorAll(`.cite-chip[data-ref="${id}"]`).forEach(c => c.classList.add('active'));
+}
+
+function locateUnverified() {
+  const el = document.getElementById('unverifiedSpan');
+  if (!el) return showToast('当前周期所有数字与表述均已核对');
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  el.classList.add('pulse');
+  setTimeout(() => el.classList.remove('pulse'), 1600);
+  showToast('已定位待确认表述：可在发给客户前人工确认或点击“局部重写”');
+}
+
+function toggleRewrite(id) {
+  document.getElementById(id).classList.toggle('open');
+}
+
+function applyRewrite(sec, style) {
+  const card = document.getElementById(sec === 'sec1' ? 'secCard1' : sec === 'sec2' ? 'secCard2' : 'secCard3');
+  card.classList.add('reloading');
+  setTimeout(() => {
+    if (sec === 'sec1' && DATA[currentG].sec1.rewrites?.[style]) {
+      document.getElementById('sec1Body').innerHTML = DATA[currentG].sec1.rewrites[style];
+      bindCiteChips();
+    }
+    card.classList.remove('reloading');
+    showToast('已仅重写该段落，其余板块保持不变');
+  }, 350);
+}
+
+function switchStep(step) {
+  currentStep = step;
+  document.getElementById('view1').classList.toggle('active', step === 1);
+  document.getElementById('view2').classList.toggle('active', step === 2);
+  document.getElementById('stepBtn1').classList.toggle('active', step === 1);
+  document.getElementById('stepBtn2').classList.toggle('active', step === 2);
+  document.getElementById('topActionBtn').textContent = step === 1 ? '满意，去生成交付物 →' : '← 返回底稿微调';
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function toggleStep() { switchStep(currentStep === 1 ? 2 : 1); }
+
+function switchDelivery(mode, btn) {
+  document.querySelectorAll('.d-tab').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.querySelectorAll('.delivery-stage').forEach(s => s.classList.remove('active'));
+  document.getElementById('stage-' + mode).classList.add('active');
+}
+
+function switchPersona(p, btn) {
+  currentPersona = p;
+  document.querySelectorAll('.persona-pill').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('wechatText').textContent = DATA[currentG].wechat[p];
+}
+
+function copyWechat() {
+  const text = document.getElementById('wechatText').textContent;
+  navigator.clipboard?.writeText(text);
+  showToast('已复制微信私聊话术');
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+}
+
+document.querySelectorAll('#granularitySeg button').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('#granularitySeg button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    currentG = btn.dataset.g;
+    renderAll();
+  };
+});
+
+renderAll();
+</script>
+</body>
+</html>

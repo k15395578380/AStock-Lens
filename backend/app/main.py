@@ -4,9 +4,11 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,6 +19,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 
 from .config import FRONTEND_DIST
+from .services import research_metrics
 from .datasource.akshare_source import health as source_health
 from .db import Report, SessionLocal, get_setting, init_db, set_setting
 from .market_store import market_store
@@ -68,6 +71,7 @@ from .services.review_service import (
     generate_review_ai_report,
     get_review_card_config,
     get_review_industry_stocks,
+    invalidate_review_cache,
     list_review_history,
     polish_or_generate_review_scenarios,
     save_review_card_config,
@@ -112,7 +116,10 @@ async def lifespan(_app: FastAPI):
     yield
     stop_cockpit_refresher()
     stop_scheduler()
-    from .services.http_pool import close_all_clients
+    from .services.chromium_cdp_pool import cdp_pool
+    from .services.http_pool import aclose_all_clients, close_all_clients
+    cdp_pool.shutdown()
+    await aclose_all_clients()
     close_all_clients()
     market_store.close()
 
@@ -123,6 +130,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+from .tenant import TenantContextMiddleware
+
+app.add_middleware(TenantContextMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -298,8 +308,9 @@ def api_get_intraday_cockpit(
 def api_stream_intraday_cockpit(
     symbol: str = Query(default="sh000001"),
     threshold_pct: float = Query(default=0.25, ge=0.1, le=1.5),
+    patch: bool = Query(default=False, description="是否启用增量 Diff 推送（首帧全量，后续仅推变更字段）"),
 ):
-    gen = subscribe_cockpit_stream(symbol=symbol, threshold_pct=threshold_pct)
+    gen = subscribe_cockpit_stream(symbol=symbol, threshold_pct=threshold_pct, supports_patch=patch)
     return StreamingResponse(
         gen,
         media_type="text/event-stream",
@@ -374,11 +385,21 @@ def api_get_review_industry_stocks(
 
 @app.get("/api/review")
 def api_get_review(
+    request: Request,
     date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
     force: bool = Query(default=False, description="是否强制重新拉取计算"),
-) -> dict[str, Any]:
+) -> Response:
     try:
-        return build_market_review_data(target_date=date, force=force)
+        data = build_market_review_data(target_date=date, force=force)
+        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = '"' + hashlib.blake2b(raw, digest_size=12).hexdigest() + '"'
+        if not force and request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        return Response(
+            content=raw,
+            media_type="application/json; charset=utf-8",
+            headers={"ETag": etag, "Cache-Control": "no-cache"},
+        )
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"生成复盘数据失败：{e}") from e
 
@@ -399,16 +420,72 @@ def api_get_weekly_review(force: bool = Query(default=False)) -> dict[str, Any]:
 # ---------- 周期战略研报（周报 / 月报 / 年报 + 客户五维穿透框架） ----------
 @app.get("/api/periodic-reports")
 def api_get_periodic_report(
+    request: Request,
     granularity: str = Query(default="weekly", description="weekly / monthly / annual"),
     end_date: str | None = Query(default=None, description="截止日期 YYYY-MM-DD"),
-    force: bool = Query(default=False, description="是否强制刷新宏观台账与基线"),
-) -> dict[str, Any]:
-    from .services.periodic_report_service import get_periodic_report_workspace
+    edition: Literal["internal", "public", "brief"] | None = None,
+    as_of: str | None = None,
+    force: bool = Query(default=False, description="是否绕过读缓存重算本地事实（仍不触发外网）"),
+) -> Response:
+    from .services.periodic_report_service import (
+        get_periodic_etag_hint,
+        get_periodic_report_workspace,
+    )
+
+    if as_of or edition in ("public", "brief"):
+        from .services import jianwei
+        from .services.periodic_report_service import resolve_natural_period_bounds
+        if granularity not in jianwei.TITLES:
+            raise HTTPException(status_code=422, detail="无效周期")
+        from .services.market_calendar import local_only
+        with local_only():
+            cutoff = as_of or resolve_natural_period_bounds(granularity, end_date)["review_end"]
+        try:
+            result = jianwei.historical(granularity, cutoff, edition or "internal")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return Response(content=json.dumps(result, ensure_ascii=False), media_type="application/json",
+                        headers={"Cache-Control": "private, no-store"})
 
     try:
-        return get_periodic_report_workspace(granularity=granularity, end_date=end_date, force=force)
+        hint_etag = ""
+        if not force:
+            hint_etag, _ = get_periodic_etag_hint(granularity=granularity, end_date=end_date)
+            if hint_etag and request.headers.get("if-none-match") == hint_etag:
+                return Response(status_code=304, headers={"ETag": hint_etag, "Cache-Control": "no-cache"})
+
+        data = get_periodic_report_workspace(granularity=granularity, end_date=end_date, force=force)
+        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = hint_etag or ('"' + hashlib.blake2b(raw, digest_size=12).hexdigest() + '"')
+        if not force and request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        return Response(
+            content=raw,
+            media_type="application/json; charset=utf-8",
+            headers={"ETag": etag, "Cache-Control": "no-cache"},
+        )
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"加载周期战略研报工作台失败：{e}") from e
+
+
+@app.post("/api/periodic-reports/refresh")
+def api_refresh_periodic_report(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.periodic_report_service import trigger_periodic_refresh
+
+    p = payload or {}
+    return trigger_periodic_refresh(
+        granularity=str(p.get("granularity") or "weekly"),
+        end_date=p.get("end_date"),
+        backfill_years=int(p.get("backfill_years") or 3),
+        force=bool(p.get("force", True)),
+    )
+
+
+@app.get("/api/periodic-reports/refresh-status")
+def api_periodic_refresh_status() -> dict[str, Any]:
+    from .services.periodic_report_service import get_periodic_refresh_status
+
+    return get_periodic_refresh_status()
 
 
 @app.post("/api/periodic-reports/ai")
@@ -421,11 +498,101 @@ def api_generate_periodic_ai_report(payload: dict[str, Any] | None = None) -> di
             granularity=str(p.get("granularity") or "weekly"),
             end_date=p.get("end_date"),
             custom_focus=str(p.get("custom_focus") or ""),
+            advisor_thesis=str(p.get("advisor_thesis") or ""),
+            force=bool(p.get("force", False)),
         )
     except llm.LLMError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"AI 深度周期五维研报生成失败：{e}") from e
+        raise HTTPException(status_code=500, detail=f"AI 深度周期研报生成失败：{e}") from e
+
+
+@app.post("/api/periodic-reports/ai/stream")
+def api_stream_periodic_ai_report(payload: dict[str, Any] | None = None):
+    from .services.periodic_report_service import stream_periodic_ai_report
+
+    p = payload or {}
+    try:
+        gen = stream_periodic_ai_report(
+            granularity=str(p.get("granularity") or "weekly"),
+            end_date=p.get("end_date"),
+            custom_focus=str(p.get("custom_focus") or ""),
+            advisor_thesis=str(p.get("advisor_thesis") or ""),
+            force=bool(p.get("force", False)),
+        )
+        return StreamingResponse(
+            gen,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"AI 周期研报流式启动失败：{e}") from e
+
+
+@app.get("/api/periodic-reports/materials")
+def api_get_periodic_materials(
+    granularity: str = Query(default="weekly"),
+    period_key: str = Query(default="latest"),
+) -> dict[str, Any]:
+    from .services.periodic_materials_service import get_period_materials
+
+    return {"ok": True, "materials": get_period_materials(granularity, period_key)}
+
+
+@app.put("/api/periodic-reports/materials/thesis")
+def api_save_periodic_thesis(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.periodic_materials_service import save_advisor_thesis
+    from .services.periodic_report_service import invalidate_periodic_cache
+
+    p = payload or {}
+    state = save_advisor_thesis(
+        granularity=str(p.get("granularity") or "weekly"),
+        period_key=str(p.get("period_key") or "latest"),
+        advisor_thesis=str(p.get("advisor_thesis") or ""),
+    )
+    invalidate_periodic_cache()
+    return {"ok": True, "materials": state}
+
+
+@app.post("/api/periodic-reports/materials")
+def api_add_periodic_material(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.periodic_materials_service import add_period_material
+    from .services.periodic_report_service import invalidate_periodic_cache
+
+    p = payload or {}
+    try:
+        res = add_period_material(
+            granularity=str(p.get("granularity") or "weekly"),
+            period_key=str(p.get("period_key") or "latest"),
+            title=str(p.get("title") or ""),
+            content=str(p.get("content") or ""),
+            source_type=str(p.get("source_type") or "note"),
+            filename=str(p.get("filename") or ""),
+            file_base64=str(p.get("file_base64") or ""),
+            auto_distill=bool(p.get("auto_distill", True)),
+        )
+        invalidate_periodic_cache()
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"外部研报素材解析失败：{e}") from e
+
+
+@app.delete("/api/periodic-reports/materials/{item_id}")
+def api_delete_periodic_material(
+    item_id: str,
+    granularity: str = Query(default="weekly"),
+    period_key: str = Query(default="latest"),
+) -> dict[str, Any]:
+    from .services.periodic_materials_service import delete_period_material
+    from .services.periodic_report_service import invalidate_periodic_cache
+
+    res = delete_period_material(granularity=granularity, period_key=period_key, item_id=item_id)
+    invalidate_periodic_cache()
+    return res
 
 
 @app.put("/api/periodic-reports/five-lenses")
@@ -438,6 +605,20 @@ def api_save_periodic_five_lenses(payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"保存五维研报修订失败：{e}") from e
 
 
+@app.post("/api/periodic-reports/rewrite-section")
+def api_rewrite_periodic_section(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.periodic_report_service import rewrite_periodic_section
+
+    try:
+        return rewrite_periodic_section(payload or {})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"局部重写失败：{e}") from e
+
+
 @app.put("/api/periodic-reports/config")
 def api_save_periodic_config(payload: dict[str, Any]) -> dict[str, Any]:
     from .services.periodic_report_service import save_periodic_config
@@ -448,11 +629,13 @@ def api_save_periodic_config(payload: dict[str, Any]) -> dict[str, Any]:
 @app.post("/api/periodic-reports/sync-macro")
 def api_sync_periodic_macro(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     from .services.periodic_data_ledger import compute_macro_regime_snapshot, sync_macro_and_erp_ledger
+    from .services.periodic_report_service import invalidate_periodic_cache
 
     force = bool((payload or {}).get("force", True))
     try:
         sync_res = sync_macro_and_erp_ledger(force=force)
         snap = compute_macro_regime_snapshot()
+        invalidate_periodic_cache()
         return {"ok": True, "sync": sync_res, "macro": snap}
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"同步宏观与 ERP 台账失败：{e}") from e
@@ -463,12 +646,19 @@ def api_export_periodic_pdf(payload: dict[str, Any]) -> Response:
     from urllib.parse import quote
     from .services.pdf_export_service import PdfRenderUnavailableError, render_html_to_pdf_bytes
 
-    html = str((payload or {}).get("html") or "")
-    filename = str((payload or {}).get("filename") or "周期战略研报.pdf").strip()
+    p = payload or {}
+    html = str(p.get("html") or "")
+    filename = str(p.get("filename") or "周期战略研报.pdf").strip()
+    template_ver = str(p.get("template_ver") or "default").strip()
+    client_scope = str(p.get("client_scope") or "").strip()
     if not filename.endswith(".pdf"):
         filename += ".pdf"
     try:
-        pdf_bytes, engine = render_html_to_pdf_bytes(html)
+        pdf_bytes, engine = render_html_to_pdf_bytes(
+            html,
+            template_ver=template_ver,
+            client_scope=client_scope,
+        )
         encoded_name = quote(filename)
         return Response(
             content=pdf_bytes,
@@ -506,13 +696,16 @@ def api_save_review_scenarios(payload: dict[str, Any]) -> dict[str, Any]:
         watch_signals=payload.get("watch_signals"),
         source_mode="custom",
     )
+    invalidate_review_cache(date_str)
     return {"ok": True}
 
 
 @app.post("/api/review/scenarios/ai")
 def api_generate_review_scenarios_ai(payload: dict[str, Any]) -> dict[str, Any]:
     try:
-        return polish_or_generate_review_scenarios(payload)
+        res = polish_or_generate_review_scenarios(payload)
+        invalidate_review_cache(str((payload or {}).get("date") or "") or None)
+        return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except llm.LLMError as e:
@@ -552,6 +745,7 @@ def api_refresh_review_catalysts(payload: dict[str, Any] | None = None) -> dict[
             ind_bottom=rev.get("industry_bottom") or [],
             market_stats=market_stats_ctx,
         )
+        invalidate_review_cache(date_str)
         return {
             "ok": True,
             "date": date_str,
@@ -568,11 +762,13 @@ def api_refresh_review_catalysts(payload: dict[str, Any] | None = None) -> dict[
 @app.post("/api/review/ai")
 def api_generate_review_ai(payload: AIRequestPayload) -> dict[str, Any]:
     try:
-        return generate_review_ai_report(
+        res = generate_review_ai_report(
             target_date=payload.date,
             provider=payload.provider,
             force=payload.force,
         )
+        invalidate_review_cache(payload.date)
+        return res
     except llm.LLMError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # noqa: BLE001
@@ -814,12 +1010,18 @@ def api_save_platform_cookies(payload: dict[str, Any]) -> dict[str, Any]:
 
 @app.get("/api/system/status")
 def api_system_status() -> dict[str, Any]:
+    from .services.chromium_cdp_pool import cdp_pool
+    from .tenant import is_multi_tenant_enabled
+
     return {
         "market": market_phase_label(),
         "datasource": source_health.snapshot(),
+        "research_metrics": research_metrics.snapshot(),
         "scheduler": get_scheduler_status(),
         "storage": market_store.storage_stats(),
         "cache": cache.stats(),
+        "cdp_pool": cdp_pool.status(),
+        "multi_tenant": is_multi_tenant_enabled(),
         "ai_usage": llm.get_usage_summary(limit=15),
     }
 
@@ -833,10 +1035,15 @@ def api_trigger_sync() -> dict[str, Any]:
 def api_clear_cache() -> dict[str, Any]:
     removed = cache.cleanup(max_age_days=0)
     pruned = cache.prune_app_db_bloat(vacuum=True)
+    legacy_duckdb = market_store.cleanup_verified_legacy_duckdb()
+    invalidate_review_cache()
+    llm.invalidate_llm_runtime_caches()
+    llm.invalidate_llm_prompt_cache()
     return {
         "ok": True,
         "removed_files": removed,
         "pruned_app_db": pruned,
+        "legacy_duckdb_cleaned": legacy_duckdb,
         "cache": cache.stats(),
         "storage": market_store.storage_stats(),
     }
@@ -844,12 +1051,21 @@ def api_clear_cache() -> dict[str, Any]:
 
 # ---------- 行业与主题透视镜（多篮子 PK + 单行业深潜） ----------
 @app.get("/api/sector-lens/catalog")
-def api_sector_lens_catalog() -> dict[str, Any]:
-    return {
+def api_sector_lens_catalog(request: Request) -> Response:
+    data = {
         "config": get_sector_lens_config(),
         "preset_groups": get_basket_groups(),
         "industries": list_ths_industries_catalog(),
     }
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    etag = '"' + hashlib.blake2b(raw, digest_size=12).hexdigest() + '"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    return Response(
+        content=raw,
+        media_type="application/json; charset=utf-8",
+        headers={"ETag": etag, "Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/api/sector-lens/compare")

@@ -94,21 +94,39 @@ export const SettingsPage: React.FC = () => {
   const [thsCookieInput, setThsCookieInput] = useState('');
   const [xqCookieInput, setXqCookieInput] = useState('');
   const [savingCookie, setSavingCookie] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadAll = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
-      const [llmRes, sysRes, ckRes] = await Promise.all([
+      const [llmOut, sysOut, ckOut] = await Promise.allSettled([
         apiFetch('/api/settings/llm'),
         apiFetch('/api/system/status'),
         apiFetch('/api/settings/cookies'),
       ]);
-      setLlmConfig(llmRes.config);
-      setUsage(llmRes.usage);
-      setSysStatus(sysRes);
-      setCookieInfo(ckRes);
-    } catch (e: any) {
-      message.error(e.message || '读取系统设置失败');
+      const errs: string[] = [];
+      if (llmOut.status === 'fulfilled') {
+        setLlmConfig(llmOut.value.config);
+        setUsage(llmOut.value.usage);
+      } else {
+        errs.push(`AI配置: ${llmOut.reason?.message || '加载失败'}`);
+      }
+      if (sysOut.status === 'fulfilled') {
+        setSysStatus(sysOut.value);
+      } else {
+        errs.push(`系统状态: ${sysOut.reason?.message || '加载失败'}`);
+      }
+      if (ckOut.status === 'fulfilled') {
+        setCookieInfo(ckOut.value);
+      } else {
+        errs.push(`Cookie状态: ${ckOut.reason?.message || '加载失败'}`);
+      }
+      if (errs.length > 0) {
+        const errText = errs.join('；');
+        setLoadError(errText);
+        message.error(errText);
+      }
     } finally {
       setLoading(false);
     }
@@ -410,6 +428,20 @@ export const SettingsPage: React.FC = () => {
         </Row>
       </Card>
 
+      {loadError && (
+        <Alert
+          type="warning"
+          showIcon
+          message="部分系统设置接口加载波动"
+          description={loadError}
+          action={
+            <Button size="small" type="primary" onClick={loadAll} loading={loading}>
+              重试加载
+            </Button>
+          }
+        />
+      )}
+
       <Tabs
         defaultActiveKey="llm"
         items={[
@@ -448,6 +480,11 @@ export const SettingsPage: React.FC = () => {
                         <Text type="secondary" style={{ fontSize: 12 }}>
                           本月已调用 {usage?.month_calls ?? 0} 次（成功 {usage?.month_ok_calls ?? 0} 次），达上限自动熔断。
                         </Text>
+                        {(usage?.prompt_cache?.saved_calls || 0) > 0 && (
+                          <Tag color="success">
+                            本地 Prompt 缓存省 {usage.prompt_cache.saved_calls} 次（约 ¥{usage.prompt_cache.saved_cost_cny}）
+                          </Tag>
+                        )}
                         {(usage?.month_downgraded_calls || 0) > 0 && (
                           <Tag color="warning" icon={<WarningOutlined />}>
                             本月检测到 {usage.month_downgraded_calls} 次免费模型降级

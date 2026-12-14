@@ -1,6 +1,7 @@
 """每日盘后复盘扩展模块：宽基 ETF 摘要、核心消息催化、黄金三段式定调与对客汇报长卡结构化数据。"""
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 from typing import Any
 
@@ -144,8 +145,13 @@ def _build_counter_thesis_and_falsify(
     )
 
 
-def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[str, Any]:
-    """组装宽基 ETF 摘要、核心消息催化与对客汇报长卡结构化数据。"""
+def build_review_extras(
+    payload: dict[str, Any],
+    force: bool = False,
+    persist: bool = True,
+    extras_timeout_sec: float = 6.0,
+) -> dict[str, Any]:
+    """组装宽基 ETF 摘要、核心消息催化与对客汇报长卡结构化数据（ETF/硬防线/龙虎榜并发非阻塞）。"""
     date_str = str(payload.get("date") or "")
     indices: list[dict[str, Any]] = payload.get("indices") or []
     tot_yi = payload.get("total_turnover_yi")
@@ -157,26 +163,85 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
     ind_bottom: list[dict[str, Any]] = payload.get("industry_bottom") or []
     ladder: list[dict[str, Any]] = payload.get("ladder") or []
 
-    etf_summary: dict[str, Any] = {"available": False}
-    try:
+    top_ind_name_pre = str(ind_top[0]["name"]) if ind_top else "核心主线"
+    zt_pre = int(breadth.get("limit_up") or 0)
+    zb_pre = int(breadth.get("broken") or 0)
+    broken_rate_pre = round(float(zb_pre) / max(1, zt_pre + zb_pre) * 100.0, 1)
+    temp_pre = int(sentiment.get("temperature") or 50)
+    prev_zt_prem_pre = breadth.get("prev_zt_premium_pct")
+
+    def _fetch_etf() -> dict[str, Any]:
         etf_res = get_etf_flow_overview(window="3m", force=False, include_spot=False)
-        if etf_res.get("available"):
-            stats = etf_res.get("stats") or {}
-            series = etf_res.get("series") or []
-            latest_diff = None
-            if len(series) >= 2:
-                latest_diff = round(float(series[-1]["shares_yi"]) - float(series[-2]["shares_yi"]), 2)
-            etf_summary = {
-                "available": True,
-                "latest_date": stats.get("latest_date"),
-                "latest_shares_yi": stats.get("latest_shares_yi"),
-                "latest_diff_yi": latest_diff,
-                "phase_label": etf_res.get("phase_label"),
-                "recovery_ratio_pct": stats.get("recovery_ratio_pct"),
-                "summary_text": etf_res.get("summary_text"),
-            }
-    except Exception as e:
-        log.debug("盘后汇总宽基ETF摘要跳过: %s", e)
+        if not etf_res.get("available"):
+            return {"available": False}
+        stats = etf_res.get("stats") or {}
+        series = etf_res.get("series") or []
+        latest_diff = None
+        if len(series) >= 2:
+            latest_diff = round(float(series[-1]["shares_yi"]) - float(series[-2]["shares_yi"]), 2)
+        return {
+            "available": True,
+            "latest_date": stats.get("latest_date"),
+            "latest_shares_yi": stats.get("latest_shares_yi"),
+            "latest_diff_yi": latest_diff,
+            "phase_label": etf_res.get("phase_label"),
+            "recovery_ratio_pct": stats.get("recovery_ratio_pct"),
+            "summary_text": etf_res.get("summary_text"),
+        }
+
+    def _fetch_hard_defenses() -> dict[str, Any]:
+        from .hard_defense_service import compute_next_day_hard_defenses
+        return compute_next_day_hard_defenses(
+            date_str=date_str,
+            today_turnover_yi=tot_yi,
+            sentiment_temp=temp_pre,
+            broken_rate=broken_rate_pre,
+            prev_lu_avg_pct=prev_zt_prem_pre,
+            top_sector=top_ind_name_pre,
+        )
+
+    def _fetch_lhb() -> dict[str, Any]:
+        from .lhb_service import get_daily_lhb_summary
+        return get_daily_lhb_summary(date_str, force=False)
+
+    etf_summary: dict[str, Any] = {"available": False}
+    hard_defenses: dict[str, Any] = {"date": date_str, "indices": [], "volume": {}, "signposts": [], "numeric_anchors": {}}
+    lhb_summary: dict[str, Any] = {"available": False, "date": date_str, "status_note": ""}
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+    try:
+        fut_etf = pool.submit(_fetch_etf)
+        fut_hd = pool.submit(_fetch_hard_defenses)
+        fut_lhb = pool.submit(_fetch_lhb)
+        done_futs, not_done_futs = concurrent.futures.wait(
+            {fut_etf, fut_hd, fut_lhb},
+            timeout=max(0.1, float(extras_timeout_sec)),
+        )
+        for f in not_done_futs:
+            f.cancel()
+        if fut_etf in done_futs:
+            try:
+                etf_summary = fut_etf.result()
+            except Exception as e:
+                log.debug("盘后汇总宽基ETF摘要跳过: %s", e)
+        else:
+            log.debug("盘后汇总宽基ETF摘要超时跳过 (>%gs)", extras_timeout_sec)
+        if fut_hd in done_futs:
+            try:
+                hard_defenses = fut_hd.result()
+            except Exception as e:
+                log.debug("计算次日硬防线跳过: %s", e)
+        else:
+            log.debug("计算次日硬防线超时跳过 (>%gs)", extras_timeout_sec)
+        if fut_lhb in done_futs:
+            try:
+                lhb_summary = fut_lhb.result()
+            except Exception as e:
+                log.debug("拉取龙虎榜摘要跳过: %s", e)
+        else:
+            log.debug("拉取龙虎榜摘要超时跳过 (>%gs)", extras_timeout_sec)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     market_stats_ctx = {
         "total_turnover_yi": tot_yi,
@@ -331,29 +396,7 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         top_ind_name=top_ind_name,
     )
 
-    # 白盒次日硬防线 + 龙虎榜主力画像 + 四级盘面传导图谱（0 LLM 延迟）
-    try:
-        from .hard_defense_service import compute_next_day_hard_defenses
-        broken_rate = round(float(zb_cnt or 0) / max(1, int(zt_cnt or 0) + int(zb_cnt or 0)) * 100.0, 1)
-        hard_defenses = compute_next_day_hard_defenses(
-            date_str=date_str,
-            today_turnover_yi=tot_yi,
-            sentiment_temp=int(sentiment.get("temperature") or 50),
-            broken_rate=broken_rate,
-            prev_lu_avg_pct=prev_zt_prem,
-            top_sector=top_ind_name,
-        )
-    except Exception as e:  # noqa: BLE001
-        log.debug("计算次日硬防线跳过: %s", e)
-        hard_defenses = {"date": date_str, "indices": [], "volume": {}, "signposts": [], "numeric_anchors": {}}
-
-    try:
-        from .lhb_service import get_daily_lhb_summary
-        lhb_summary = get_daily_lhb_summary(date_str, force=False)
-    except Exception as e:  # noqa: BLE001
-        log.debug("拉取龙虎榜摘要跳过: %s", e)
-        lhb_summary = {"available": False, "date": date_str, "status_note": ""}
-
+    # 四级盘面传导图谱（复用上方已并发拉取的 lhb_summary，0 额外等待）
     try:
         from .market_transmission_service import build_daily_transmission_graph
         broken_rate = round(float(zb_cnt or 0) / max(1, int(zt_cnt or 0) + int(zb_cnt or 0)) * 100.0, 1)
@@ -397,19 +440,20 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
     else:
         stage_verdict, key_variables, watch_signals = rule_verdict, rule_vars, rule_sigs
         counter_thesis, falsify_line = rule_counter, rule_falsify
-        record_review_scenarios(
-            trade_date=date_str,
-            total_turnover_yi=tot_yi,
-            sh_pct=sh.get("pct"),
-            stage_verdict=stage_verdict,
-            key_variables=key_variables,
-            watch_signals=watch_signals,
-            source_mode="rule",
-            top_sector=top_ind_name,
-            counter_thesis=counter_thesis,
-            falsify_line=falsify_line,
-            hard_defenses=hard_defenses,
-        )
+        if persist:
+            record_review_scenarios(
+                trade_date=date_str,
+                total_turnover_yi=tot_yi,
+                sh_pct=sh.get("pct"),
+                stage_verdict=stage_verdict,
+                key_variables=key_variables,
+                watch_signals=watch_signals,
+                source_mode="rule",
+                top_sector=top_ind_name,
+                counter_thesis=counter_thesis,
+                falsify_line=falsify_line,
+                hard_defenses=hard_defenses,
+            )
 
     fact_trace = build_review_fact_trace({
         **payload,

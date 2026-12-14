@@ -55,6 +55,62 @@ _spot_all_refreshing = False
 _spot_all_lock = __import__("threading").Lock()
 
 
+_BREADTH_BUCKETS_ORDER = [
+    "跌停", "-20%~-10%", "-10%~-5%", "-5%~-2%", "-2%~0%",
+    "平盘",
+    "0%~+2%", "+2%~+5%", "+5%~+10%", "+10%~+20%", "涨停",
+]
+
+
+def _compute_breadth_from_spot_df(df: pd.DataFrame | None) -> dict[str, Any] | None:
+    """将 5500+ 行全市场 DataFrame 压缩为 ~250 字节的 11 档统计结果，彻底消除 315KB×2 Pickle 缓存膨胀。"""
+    if df is None or df.empty or "pct" not in df.columns:
+        return None
+    v_all = pd.to_numeric(df["pct"], errors="coerce").to_numpy(dtype=np.float64)
+    valid_mask = ~np.isnan(v_all)
+    v = v_all[valid_mask]
+    if len(v) > 0:
+        if "code" in df.columns:
+            codes_s = df["code"].iloc[np.flatnonzero(valid_mask)].astype(str).str.zfill(6)
+            is_30 = codes_s.str.startswith(("8", "4", "92")).to_numpy()
+            is_20 = (~is_30) & codes_s.str.startswith(("30", "68")).to_numpy()
+            up_lim = np.where(is_30, 29.5, np.where(is_20, 19.6, 9.7))
+            dn_lim = -up_lim
+        else:
+            up_lim = 9.7
+            dn_lim = -9.7
+        conds = [
+            v <= dn_lim,
+            v < -10.0,
+            v < -5.0,
+            v < -2.0,
+            v < -0.01,
+            v <= 0.01,
+            v <= 2.0,
+            v <= 5.0,
+            (v < up_lim) & (v <= 10.0),
+            v < up_lim,
+        ]
+        bucket_idx = np.select(conds, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], default=10)
+        binc = np.bincount(bucket_idx, minlength=11)
+        counts = {k: int(binc[i]) for i, k in enumerate(_BREADTH_BUCKETS_ORDER)}
+        median_pct = safe_round(float(np.median(v)), 2)
+    else:
+        counts = {k: 0 for k in _BREADTH_BUCKETS_ORDER}
+        median_pct = 0.0
+
+    up_total = sum(counts[k] for k in ("0%~+2%", "+2%~+5%", "+5%~+10%", "+10%~+20%", "涨停"))
+    down_total = sum(counts[k] for k in ("跌停", "-20%~-10%", "-10%~-5%", "-5%~-2%", "-2%~0%"))
+    return {
+        "available": True,
+        "up_total": up_total,
+        "down_total": down_total,
+        "flat_total": counts["平盘"],
+        "median_pct": median_pct,
+        "buckets": [{"label": k, "count": counts[k]} for k in _BREADTH_BUCKETS_ORDER],
+    }
+
+
 def _refresh_spot_all_async(ttl_spot: int) -> None:
     global _spot_all_refreshing
     with _spot_all_lock:
@@ -66,11 +122,13 @@ def _refresh_spot_all_async(ttl_spot: int) -> None:
         global _spot_all_refreshing
         try:
             df = source.spot_all()
-            if df is not None and not df.empty:
-                cache.set("intraday:spot_all", df, ttl=ttl_spot)
-                cache.set("intraday:spot_all_stale", df, ttl=86400)
+            breadth_obj = _compute_breadth_from_spot_df(df)
+            if breadth_obj is not None:
+                cache.set("intraday:breadth_v2", breadth_obj, ttl=ttl_spot)
+                cache.set("intraday:breadth_stale_v2", breadth_obj, ttl=86400)
+                cache.invalidate_keys(["intraday:spot_all", "intraday:spot_all_stale"])
         except Exception as e:
-            log.debug("后台刷新全市场快照跳过: %s", e)
+            log.debug("后台刷新全市场涨跌分布跳过: %s", e)
         finally:
             with _spot_all_lock:
                 _spot_all_refreshing = False
@@ -79,72 +137,40 @@ def _refresh_spot_all_async(ttl_spot: int) -> None:
 
 
 def _build_breadth_distribution(ttl_sec: int, force: bool = False) -> dict[str, Any]:
-    """构建覆盖创业板/科创板 20cm 波动的全市场 11 档涨跌幅分布直方图（非阻塞缓存策略）。"""
-    buckets_order = [
-        "跌停", "-20%~-10%", "-10%~-5%", "-5%~-2%", "-2%~0%",
-        "平盘",
-        "0%~+2%", "+2%~+5%", "+5%~+10%", "+10%~+20%", "涨停",
-    ]
-    counts = {k: 0 for k in buckets_order}
+    """构建覆盖创业板/科创板 20cm 波动的全市场 11 档涨跌幅分布直方图（紧凑聚合缓存策略，~250B 替代 630KB Pickle）。"""
     try:
         ttl_spot = max(300, ttl_sec)
-        df = None if force else cache.get("intraday:spot_all")
-        if df is None:
-            stale = None if force else cache.get("intraday:spot_all_stale")
-            if stale is not None and not stale.empty:
-                df = stale
-                _refresh_spot_all_async(ttl_spot)
-            elif force:
-                df = source.spot_all()
-                if df is not None and not df.empty:
-                    cache.set("intraday:spot_all", df, ttl=ttl_spot)
-                    cache.set("intraday:spot_all_stale", df, ttl=86400)
-            else:
-                _refresh_spot_all_async(ttl_spot)
-                df = None
-        if df is not None and not df.empty and "pct" in df.columns:
-            v_all = pd.to_numeric(df["pct"], errors="coerce").to_numpy(dtype=np.float64)
-            valid_mask = ~np.isnan(v_all)
-            v = v_all[valid_mask]
-            if len(v) > 0:
-                if "code" in df.columns:
-                    codes_s = df["code"].iloc[np.flatnonzero(valid_mask)].astype(str).str.zfill(6)
-                    is_30 = codes_s.str.startswith(("8", "4", "92")).to_numpy()
-                    is_20 = (~is_30) & codes_s.str.startswith(("30", "68")).to_numpy()
-                    up_lim = np.where(is_30, 29.5, np.where(is_20, 19.6, 9.7))
-                    dn_lim = -up_lim
-                else:
-                    up_lim = 9.7
-                    dn_lim = -9.7
-                conds = [
-                    v <= dn_lim,
-                    v < -10.0,
-                    v < -5.0,
-                    v < -2.0,
-                    v < -0.01,
-                    v <= 0.01,
-                    v <= 2.0,
-                    v <= 5.0,
-                    (v < up_lim) & (v <= 10.0),
-                    v < up_lim,
-                ]
-                bucket_idx = np.select(conds, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], default=10)
-                binc = np.bincount(bucket_idx, minlength=11)
-                counts = {k: int(binc[i]) for i, k in enumerate(buckets_order)}
-                median_pct = safe_round(float(np.median(v)), 2)
-            else:
-                median_pct = 0.0
+        cached_b = None if force else cache.get("intraday:breadth_v2")
+        if isinstance(cached_b, dict) and cached_b.get("available"):
+            return cached_b
 
-            up_total = sum(counts[k] for k in ("0%~+2%", "+2%~+5%", "+5%~+10%", "+10%~+20%", "涨停"))
-            down_total = sum(counts[k] for k in ("跌停", "-20%~-10%", "-10%~-5%", "-5%~-2%", "-2%~0%"))
-            return {
-                "available": True,
-                "up_total": up_total,
-                "down_total": down_total,
-                "flat_total": counts["平盘"],
-                "median_pct": median_pct,
-                "buckets": [{"label": k, "count": counts[k]} for k in buckets_order],
-            }
+        if not force:
+            stale_b = cache.get("intraday:breadth_stale_v2")
+            if isinstance(stale_b, dict) and stale_b.get("available"):
+                _refresh_spot_all_async(ttl_spot)
+                return stale_b
+
+            # 兼容升级期：若存在旧版 DataFrame 缓存，一次性转换并清理大对象
+            legacy_df = cache.get("intraday:spot_all") or cache.get("intraday:spot_all_stale")
+            if legacy_df is not None and not legacy_df.empty:
+                converted = _compute_breadth_from_spot_df(legacy_df)
+                if converted is not None:
+                    cache.set("intraday:breadth_v2", converted, ttl=ttl_spot)
+                    cache.set("intraday:breadth_stale_v2", converted, ttl=86400)
+                    cache.invalidate_keys(["intraday:spot_all", "intraday:spot_all_stale"])
+                    _refresh_spot_all_async(ttl_spot)
+                    return converted
+
+            _refresh_spot_all_async(ttl_spot)
+            return {"available": False, "up_total": 0, "down_total": 0, "flat_total": 0, "median_pct": None, "buckets": []}
+
+        df = source.spot_all()
+        breadth_obj = _compute_breadth_from_spot_df(df)
+        if breadth_obj is not None:
+            cache.set("intraday:breadth_v2", breadth_obj, ttl=ttl_spot)
+            cache.set("intraday:breadth_stale_v2", breadth_obj, ttl=86400)
+            cache.invalidate_keys(["intraday:spot_all", "intraday:spot_all_stale"])
+            return breadth_obj
     except Exception as e:
         log.warning("全市场快照分档退回简版统计: %s", e)
     return {"available": False, "up_total": 0, "down_total": 0, "flat_total": 0, "median_pct": None, "buckets": []}
@@ -225,7 +251,7 @@ def get_intraday_cockpit(
     if force:
         for s in COCKPIT_INDICES:
             cache.set(f"intraday:curve:{s}", None, -1)
-        cache.set("intraday:spot_all", None, -1)
+        cache.invalidate_keys(["intraday:breadth_v2", "intraday:spot_all", "intraday:spot_all_stale"])
 
     heavy_codes = [c for c, _, _ in INDEX_HEAVYWEIGHTS]
     all_basket_codes: list[str] = list(heavy_codes)
