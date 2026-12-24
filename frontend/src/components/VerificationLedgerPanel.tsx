@@ -188,7 +188,7 @@ export const VerificationLedgerPanel: React.FC = () => {
             </Col>
 
             <Col xs={24} xl={12}>
-              {cardSpec && <DeclarativeCardEngine spec={cardSpec} defaultTemplate="classic" />}
+              {cardSpec && <DeclarativeCardEngine facts={ledger} spec={cardSpec} defaultTemplate="classic" />}
             </Col>
           </Row>
         )}

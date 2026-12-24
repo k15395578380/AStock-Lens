@@ -29,6 +29,11 @@ from typing import Any
 import akshare as ak
 import httpx
 
+if __package__:
+    from .numeric_guard import require_numeric_grounding
+else:
+    from numeric_guard import require_numeric_grounding
+
 ROOT = Path(__file__).resolve().parent
 CONFIG_FILE = ROOT / "cloud_config.json"
 STATE_DIR = ROOT / "state"
@@ -198,7 +203,8 @@ def _md_to_simple_html(md_text: str) -> str:
     return html
 
 
-def send_notifications(title: str, md_body: str, level: str = "P2") -> bool:
+def send_notifications(title: str, md_body: str, level: str = "P2", *, facts: Any = None) -> bool:
+    require_numeric_grounding({"title": title, "body": md_body}, facts)
     sent_any = False
     color_hex = "#cf1322" if level == "P1" else ("#fa8c16" if level == "P2" else "#1677ff")
     lvl_tag = "P1 紧急" if level == "P1" else ("P2 重要" if level == "P2" else "P3 播报")
@@ -288,7 +294,7 @@ def run_test_mode(cfg: dict[str, Any]) -> None:
     for q in quotes[:12]:
         pct_s = f"{q['pct']:+.2f}%" if q.get("pct") is not None else "--"
         lines.append(f"- **{q['name']}（{q['code']}）**：现价 {q.get('price') or '--'} 元（{pct_s}）")
-    send_notifications("云端离机自动盯盘连通成功！", "\n".join(lines), level="P2")
+    send_notifications("云端离机自动盯盘连通成功！", "\n".join(lines), level="P2", facts=quotes)
 
 
 def run_intraday_mode(cfg: dict[str, Any], st: dict[str, Any], today: str) -> None:
@@ -305,6 +311,7 @@ def run_intraday_mode(cfg: dict[str, Any], st: dict[str, Any], today: str) -> No
     pushed_keys = set(st.get("pushed_keys", []))
 
     triggered_msgs: list[str] = []
+    news_facts = []
     highest_lvl = "P3"
 
     for code, q in quotes.items():
@@ -371,6 +378,7 @@ def run_intraday_mode(cfg: dict[str, Any], st: dict[str, Any], today: str) -> No
                     if nkey not in pushed_keys:
                         pushed_keys.add(nkey)
                         highest_lvl = "P1"
+                        news_facts.append(blob)
                         triggered_msgs.append(f"- [{reason}] **{t_title or t_cont[:42]}**\n  > {t_cont[:180]}")
     except Exception:
         pass
@@ -378,7 +386,7 @@ def run_intraday_mode(cfg: dict[str, Any], st: dict[str, Any], today: str) -> No
     if triggered_msgs:
         title = f"[P1/盘中预警] 捕获 {len(triggered_msgs)} 项自选异动或重磅快讯" if highest_lvl == "P1" else f"盘中自选股异动提醒（共 {len(triggered_msgs)} 项）"
         body = "**云端盘中巡检捕获以下自选股触发设定规则：**\n\n" + "\n".join(triggered_msgs)
-        if send_notifications(title, body, level=highest_lvl):
+        if send_notifications(title, body, level=highest_lvl, facts=[quotes, news_facts]):
             st["pushed_keys"] = list(pushed_keys)
             save_state(st)
     else:
@@ -401,7 +409,7 @@ def run_review_mode(cfg: dict[str, Any], st: dict[str, Any], today: str) -> None
 
     sh_amt = next((x.get("amount_yi") or 0 for x in indices if "上证" in x["name"]), 0)
     sz_amt = next((x.get("amount_yi") or 0 for x in indices if "深证" in x["name"]), 0)
-    total_yi = round(sh_amt + sz_amt, 1)
+    total_yi = round(sh_amt + sz_amt, 1) if sh_amt and sz_amt else None
 
     top_ind = []
     try:
@@ -422,16 +430,19 @@ def run_review_mode(cfg: dict[str, Any], st: dict[str, Any], today: str) -> None
 
     ai_summary = call_llm(
         "你是一位实战派 A 股买方投研顾问。请根据提供的当日收盘指数、两市成交额、领涨行业与用户自选股成绩单，写一段 350~550 字精炼干货的收盘点评（含市场定性、红利与半导体/题材风格观察、明日看盘要点）。",
-        f"日期：{today}\n两市成交额：{total_yi}亿\n指数：{indices}\n领涨行业：{top_ind}\n自选股收盘：{w_sorted}",
+        f"日期：{today}\n两市成交额：{total_yi if total_yi is not None else '--'}亿\n指数：{indices}\n领涨行业：{top_ind}\n自选股收盘：{w_sorted}",
     )
 
     full_md = (
-        f"## 一、{today} 核心指数收盘（两市成交约 {total_yi} 亿元）\n{idx_md}\n\n"
+        f"## 一、{today} 核心指数收盘（两市成交约 {total_yi if total_yi is not None else '--'} 亿元）\n{idx_md}\n\n"
         + (f"**领涨行业前排**：{'、'.join(top_ind)}\n\n" if top_ind else "")
         + f"## 二、你的自选股今日成绩单\n{wl_md}\n\n"
         + (f"## 三、AI 盘后复盘核心策略\n{ai_summary}" if ai_summary else "")
     )
-    if send_notifications(f"{today} A股盘后复盘与自选股日报", full_md, level="P2"):
+    facts = {"indices": indices, "watch": w_sorted, "industries": top_ind}
+    if sh_amt and sz_amt:
+        facts["total_yi"] = total_yi
+    if send_notifications(f"{today} A股盘后复盘与自选股日报", full_md, level="P2", facts=facts):
         st["review_sent"] = True
         save_state(st)
 
@@ -454,7 +465,7 @@ def run_evening_ann_mode(cfg: dict[str, Any], st: dict[str, Any], today: str) ->
     lines = ["**今晚你的自选股在巨潮资讯网披露了以下最新正式公告：**\n"]
     for a in new_anns:
         lines.append(f"- **{a['name']}（{a['code']}）**：《{a['title']}》（{a['time']}）")
-    if send_notifications(f"晚间自选股新披露公告（{len(new_anns)}份）", "\n".join(lines), level="P1"):
+    if send_notifications(f"晚间自选股新披露公告（{len(new_anns)}份）", "\n".join(lines), level="P1", facts=new_anns):
         st["pushed_keys"] = list(pushed_keys)
         save_state(st)
 

@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import concurrent.futures
 import logging
 from datetime import datetime, timedelta
@@ -371,6 +373,11 @@ def get_weekly_review_and_calendar(force: bool = False) -> dict[str, Any]:
             + "\n\n💡 风险提示：以上内容基于公开市场数据与官方日历整理，仅供日常交流参考，不构成任何投资建议。"
         )
 
+        require_numeric_grounding(weekly_wechat, {
+            "indices": idx_results, "industries": [ind_5d_top, ind_5d_bot], "avg_5d_yi": avg_5d_yi,
+            "avg_diff_pct": avg_diff_pct, "etf": etf_week_note, "lhb": lhb_weekly,
+            "calendar": upcoming_events, "defenses": hard_defenses,
+        })
         return clean_json({
             "available": True,
             "period_start": start_s,
@@ -389,4 +396,7 @@ def get_weekly_review_and_calendar(force: bool = False) -> dict[str, Any]:
             "weekly_wechat_copy": weekly_wechat,
         })
 
-    return cache.cached(cache_key, ttl=900, fn=_build)
+    result = cache.cached(cache_key, ttl=900, fn=_build)
+    if result:
+        require_numeric_grounding(result.get("weekly_wechat_copy"), result)
+    return result

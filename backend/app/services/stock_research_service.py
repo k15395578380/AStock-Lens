@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import concurrent.futures
 import json
 import logging
@@ -952,7 +954,7 @@ def generate_stock_deep_ai_digest(items: list[dict[str, Any]], custom_focus: str
         ensure_ascii=False,
     )
 
-    res = llm.chat_json(
+    parsed, model_tag = llm.chat_json(
         [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_prompt},
@@ -960,7 +962,7 @@ def generate_stock_deep_ai_digest(items: list[dict[str, Any]], custom_focus: str
         temperature=0.25,
         max_tokens=4000,
     )
-    parsed = res.get("json") or {}
+    require_numeric_grounding(parsed, items)
     reply_txt = str(parsed.get("client_reply_draft") or "").strip()
     comp = check_advisor_compliance(reply_txt) if reply_txt else {"passed": True, "hits": []}
     num_audit = audit_ai_reply_numbers(reply_txt, items) if reply_txt else {"passed": True, "checked_count": 0, "unverified": []}
@@ -970,5 +972,5 @@ def generate_stock_deep_ai_digest(items: list[dict[str, Any]], custom_focus: str
         "client_reply_draft": reply_txt,
         "compliance": comp,
         "number_audit": num_audit,
-        "model": res.get("model") or "",
+        "model": model_tag or "",
     }

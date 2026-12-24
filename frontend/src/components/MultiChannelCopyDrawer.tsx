@@ -1,3 +1,4 @@
+import { validateExport } from '../utils/cardExport';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
@@ -200,6 +201,7 @@ export const MultiChannelCopyDrawer: React.FC<MultiChannelCopyDrawerProps> = ({
 
   const copyOne = async (text: string, label: string) => {
     try {
+      if (!(await validateExport(text, { source_text: sourceText }))) return;
       await navigator.clipboard.writeText(text);
       message.success(`已复制「${label}」`);
     } catch {

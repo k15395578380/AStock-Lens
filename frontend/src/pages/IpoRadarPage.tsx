@@ -509,7 +509,7 @@ export const IpoRadarPage: React.FC = () => {
                               type="primary"
                               icon={<CopyOutlined />}
                               disabled={!wechatDraft}
-                              onClick={() => copyTextWithComplianceCheck(wechatDraft, '每周打新微信提醒')}
+                              onClick={() => copyTextWithComplianceCheck(wechatDraft, '每周打新微信提醒', ws)}
                             >
                               一键复制
                             </Button>

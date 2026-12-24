@@ -1,3 +1,4 @@
+import { apiFetch } from '../api';
 import { message } from 'antd';
 import { scanComplianceWords } from './complianceGuard';
 
@@ -14,8 +15,22 @@ export function warnIfSensitiveWords(text: string, sceneLabel = '对客内容'):
   return hits;
 }
 
-export async function copyTextWithComplianceCheck(txt: string, label: string): Promise<boolean> {
-  if (!txt) return false;
+export async function validateExport(text: string, facts: unknown): Promise<boolean> {
+  try {
+    const result = await apiFetch('/api/compliance/numeric-grounding', {
+      method: 'POST',
+      body: JSON.stringify({ text, facts }),
+    });
+    if (result.passed !== true) throw new Error('数字出处校验未通过');
+    return true;
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '无法完成数字出处校验，已阻止导出', 8);
+    return false;
+  }
+}
+
+export async function copyTextWithComplianceCheck(txt: string, label: string, facts: unknown): Promise<boolean> {
+  if (!txt || !(await validateExport(txt, facts))) return false;
   warnIfSensitiveWords(txt, label);
   try {
     await navigator.clipboard.writeText(txt);
@@ -30,13 +45,16 @@ export async function copyTextWithComplianceCheck(txt: string, label: string): P
 /**
  * 统一对客卡片 PDF / 打印弹窗辅助，消除各卡片重复的 window.open 样板代码。
  */
-export function printCardElement(
+export async function printCardElement(
   elementId: string,
   title: string,
-  bgColor = '#FFFFFF',
-): void {
+  bgColor: string,
+  facts: unknown,
+): Promise<void> {
   const el = document.getElementById(elementId);
   if (!el) return;
+  const html = el.outerHTML;
+  if (!(await validateExport(title + '\n' + el.innerText, facts))) return;
   const win = window.open('', '_blank', 'width=780,height=980');
   if (!win) {
     message.warning('浏览器拦截了打印弹窗，请允许弹窗或直接使用下载 PNG 功能');
@@ -51,7 +69,7 @@ export function printCardElement(
       body { margin: 20px; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; background: ${bgColor}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     </style>
   </head>
-  <body>${el.outerHTML}<script>setTimeout(() => window.print(), 250);</script></body>
+  <body>${html}<script>setTimeout(() => window.print(), 250);</script></body>
 </html>`);
   win.document.close();
 }
@@ -176,6 +194,7 @@ function inlineEssentialStyles(source: Element, target: Element): void {
 }
 
 export interface ExportCardPngOptions {
+  facts: unknown;
   elementId: string;
   filename: string;
   copyToClipboard?: boolean;
@@ -215,6 +234,7 @@ export async function exportCardElementToPng(opts: ExportCardPngOptions): Promis
     const exportScale = Math.max(1, Math.min(3, scale));
 
     const clone = el.cloneNode(true) as HTMLElement;
+    if (!(await validateExport(el.innerText, opts.facts))) return false;
     clone.style.margin = '0';
     clone.style.boxSizing = 'border-box';
     clone.style.width = `${w}px`;

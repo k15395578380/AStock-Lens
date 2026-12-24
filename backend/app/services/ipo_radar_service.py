@@ -18,6 +18,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import concurrent.futures
 import json
 import logging
@@ -1018,6 +1020,7 @@ def generate_ipo_weekly_ai_digest(week_offset: int | None = None, custom_focus: 
         max_tokens=2200,
     )
     parsed = parsed_raw if isinstance(parsed_raw, dict) else {}
+    require_numeric_grounding(parsed, {"events": active_events, "thermometer": thermo})
     draft = str(parsed.get("wechat_draft") or "").strip()
     comp = check_advisor_compliance(draft) if draft else {"passed": True, "hits": []}
     return {
@@ -1062,6 +1065,7 @@ def build_weekly_ipo_push_markdown(ws: dict[str, Any]) -> tuple[str, str]:
             lines.append("")
 
     lines.append(f"*{DEFAULT_IPO_COMPLIANCE_FOOTER}*")
+    require_numeric_grounding({"title": title, "body": lines}, ws)
     return title, "\n".join(lines)
 
 
@@ -1081,6 +1085,7 @@ def send_weekly_ipo_push(manual: bool = False, week_offset: int | None = None) -
         title=title,
         body=body,
         level="P2",
+        facts=ws,
         channels=cfg.get("push_channels") or "auto",
         bypass_dnd=manual,
     )

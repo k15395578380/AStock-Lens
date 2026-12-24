@@ -72,6 +72,7 @@
 | --- | --- | --- |
 | AI 模型、预算、Cookie 与系统状态 | `frontend/src/pages/SettingsPage.tsx` | `backend/app/services/llm.py`、`scheduler.py` |
 | 全站运行时数据质检哨兵（晨报/盘中/复盘） | `frontend/src/components/WatchdogBanner.tsx` | `backend/app/services/data_watchdog.py` |
+| 关键数字出处硬拦截（生成、保存、推送、复制与导出） | `frontend/src/utils/cardExport.ts` | `backend/app/services/fact_guard.py`、`backend/cloud_kit/numeric_guard.py` |
 | 对客高清长图导出、3 套视觉模板主题底座与合规敏感词自检 | `frontend/src/utils/cardExport.ts`、`frontend/src/components/ClientCardTheme.tsx` | — |
 | 后端路由总入口 | — | `backend/app/main.py` |
 | 数据源节流与健康监控适配层 | — | `backend/app/datasource/akshare_source.py` |

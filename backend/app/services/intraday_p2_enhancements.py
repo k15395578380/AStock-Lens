@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import concurrent.futures
 import logging
 from typing import Any
@@ -238,6 +240,7 @@ def build_opening_auction_digest(
         + "• 观察锚点：早盘前 30 分钟重点观察量能配合度，高开方向勿盲目追高，留意回踩分时均线承接力。"
     )
 
+    require_numeric_grounding(wechat_brief, {"indices": open_indices, "prev_zt_open_avg_pct": prev_zt_open_avg})
     is_morning_window = "09:20" <= str(latest_hhmm or "") <= "10:05"
     return {
         "available": len(open_indices) > 0,

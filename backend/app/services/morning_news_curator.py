@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import json
 import logging
 import re
@@ -490,6 +492,7 @@ def _ai_curate_single_pass(candidates: list[dict[str, Any]], limit: int) -> list
             "pub_time": orig["pub_time"],
             "source": orig["source"],
         })
+    require_numeric_grounding(out[:limit], candidates)
     return out[:limit]
 
 

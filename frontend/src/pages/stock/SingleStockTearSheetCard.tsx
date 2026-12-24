@@ -187,6 +187,7 @@ export const SingleStockTearSheetCard: React.FC<SingleStockTearSheetCardProps> =
     setExporting(true);
     try {
       await exportCardElementToPng({
+        facts: item,
         elementId: 'clean-single-stock-tearsheet',
         filename: `L2单票深度体检_${item.name}_${(updatedAt || '').slice(0, 10) || 'report'}.png`,
         copyToClipboard,

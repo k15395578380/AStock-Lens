@@ -1,6 +1,8 @@
 """盘前关键词实时联网搜索 + AI 润色服务（POST /api/morning-brief/search-news）。"""
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import concurrent.futures
 import json
 import logging
@@ -205,6 +207,7 @@ def search_and_polish_morning_news(keyword: str, add_to_card: bool = True) -> di
         except Exception as e:
             log.warning("关键词新闻 AI 润色降级至首条原始摘要: %s", e)
 
+    require_numeric_grounding(polished, merged)
     added_entry = None
     if add_to_card:
         items_after = add_custom_morning_news({

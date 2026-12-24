@@ -11,7 +11,8 @@
 """
 from __future__ import annotations
 
-import re
+from .fact_guard import require_numeric_grounding
+
 from typing import Any
 
 from .utils import safe_round
@@ -179,79 +180,6 @@ def is_cacheable_stock_payload(item: dict[str, Any]) -> bool:
 
 
 def audit_ai_reply_numbers(reply_text: str, items: list[dict[str, Any]]) -> dict[str, Any]:
-    """第 4 层：AI 微信回复底稿客观数字回扫校验器，揪出不在原始数据池中的疑似编造数值。"""
-    if not reply_text or not items:
-        return {"passed": True, "checked_count": 0, "unverified": []}
-
-    pool: set[float] = set()
-
-    def _add(v: Any) -> None:
-        if v is None:
-            return
-        try:
-            f = float(v)
-            pool.add(round(f, 2))
-            pool.add(round(abs(f), 2))
-            pool.add(round(f, 1))
-            pool.add(round(abs(f), 1))
-            pool.add(float(round(f)))
-            pool.add(float(round(abs(f))))
-        except (TypeError, ValueError):
-            pass
-
-    for it in items:
-        for k in ("price", "pct", "pe", "pb", "fwd_pe", "roe", "rev_yoy", "profit_yoy", "gross_margin", "net_margin", "div_yield_pct", "mkt_cap_yi"):
-            _add(it.get(k))
-        tr = it.get("trends") or {}
-        _add(tr.get("ocf_to_np"))
-        _add(tr.get("roe_avg"))
-        _add(tr.get("annual_roe"))
-        for row in tr.get("series") or []:
-            for sk in ("rev_yoy", "profit_yoy", "gross_margin", "roe", "ocf_to_np"):
-                _add(row.get(sk))
-        va = it.get("valuation_anchors") or {}
-        _add(va.get("percentile"))
-        _add(va.get("peg"))
-        sb = va.get("scenario_band") or {}
-        for bk in ("low", "mid", "high"):
-            _add(sb.get(bk))
-        for fl in va.get("dividend_floors") or []:
-            _add(fl.get("target_yield_pct"))
-            _add(fl.get("implied_price"))
-        mat = va.get("sensitivity_matrix") or {}
-        _add(mat.get("base_growth_pct"))
-        for r in mat.get("rows") or []:
-            _add(r.get("multiple"))
-            for c in r.get("cells") or []:
-                _add(c.get("growth_pct"))
-                _add(c.get("implied_price"))
-                _add(c.get("upside_pct"))
-
-    pattern = re.compile(
-        r"(?:PE|PB|PEG|ROE|股息率?|毛利率|净利(?:润)?(?:同比|增速)?|营收(?:同比|增速)?|现价|HK\$|¥)\s*[:：约]?\s*([+-]?\d+(?:\.\d+)?)\s*(?:%|x|倍|元|港元)?",
-        re.IGNORECASE,
-    )
-    checked = 0
-    unverified: list[str] = []
-    seen_tokens: set[str] = set()
-
-    for m in pattern.finditer(reply_text):
-        raw_token = m.group(0).strip()
-        num_str = m.group(1)
-        try:
-            val = float(num_str)
-        except ValueError:
-            continue
-        if val in (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 100.0) or (2020 <= val <= 2030):
-            continue
-        checked += 1
-        matched = any(abs(val - p) <= max(0.25, abs(p) * 0.025) for p in pool)
-        if not matched and raw_token not in seen_tokens:
-            seen_tokens.add(raw_token)
-            unverified.append(raw_token)
-
-    return {
-        "passed": len(unverified) == 0,
-        "checked_count": checked,
-        "unverified": unverified[:10],
-    }
+    """与其他对客内容共用单位与路径规则，保留前端的审计字段。"""
+    result = require_numeric_grounding(reply_text, items)
+    return {**result, "unverified": []}

@@ -19,7 +19,7 @@ import {
   useClientCardTemplate,
 } from '../../components/ClientCardTheme';
 import { StyleSampleActions } from '../../components/StyleSampleActions';
-import { copyTextWithComplianceCheck, exportCardElementToPng } from '../../utils/cardExport';
+import { copyTextWithComplianceCheck, exportCardElementToPng, validateExport } from '../../utils/cardExport';
 import {
   AnnualMatrixHeatmap,
   AnnualQuartersStrip,
@@ -178,6 +178,7 @@ export const PeriodicFiveLensCard: React.FC<PeriodicFiveLensCardProps> = ({ data
     setExporting(true);
     try {
       await exportCardElementToPng({
+        facts: data,
         elementId: 'periodic-narrative-export-card',
         filename: `${meta.label || '周期战略研报'}_${layoutMode === 'brief' ? '一页通简报' : '全景画报'}_${data?.period_key_date || data?.period_end || 'latest'}.png`,
         copyToClipboard,
@@ -191,7 +192,17 @@ export const PeriodicFiveLensCard: React.FC<PeriodicFiveLensCardProps> = ({ data
   };
 
   /** 通道 A：浏览器原生矢量 PDF 导出（零依赖，通过隐藏/预览 iframe 打印为 PDF） */
-  const handleBrowserNativePdf = () => {
+  const validatePdf = () => {
+    const doc = new DOMParser().parseFromString(pdfHtml, 'text/html');
+    return validateExport(doc.body.textContent || '', data);
+  };
+
+  const previewPdf = async () => {
+    if (await validatePdf()) setPdfPreviewOpen(true);
+  };
+
+  const handleBrowserNativePdf = async () => {
+    if (!(await validatePdf())) return;
     const win = iframeRef.current?.contentWindow;
     if (win) {
       win.focus();
@@ -224,7 +235,7 @@ export const PeriodicFiveLensCard: React.FC<PeriodicFiveLensCardProps> = ({ data
       const resp = await fetch('/api/periodic-reports/pdf', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ html: pdfHtml, filename: pdfFilename }),
+        body: JSON.stringify({ html: pdfHtml, filename: pdfFilename, granularity, period_key_date: data.period_key_date }),
       });
       if (!resp.ok) {
         let errDetail = 'PDF 静默导出暂不可用';
@@ -236,7 +247,7 @@ export const PeriodicFiveLensCard: React.FC<PeriodicFiveLensCardProps> = ({ data
         }
         if (resp.status === 503) {
           message.info(`${errDetail}，已为您打开原生矢量 PDF 预览`);
-          setPdfPreviewOpen(true);
+          await previewPdf();
           return;
         }
         throw new Error(errDetail);
@@ -252,8 +263,7 @@ export const PeriodicFiveLensCard: React.FC<PeriodicFiveLensCardProps> = ({ data
       URL.revokeObjectURL(url);
       message.success(`完整版机构研报 PDF 已静默下载：${pdfFilename}`);
     } catch (e: any) {
-      message.warning(`${e.message || '静默下载受限'}，已自动打开原生 PDF 预览（通道A）`);
-      setPdfPreviewOpen(true);
+      message.error(e.message || 'PDF 下载失败');
     } finally {
       setPdfDownloading(false);
     }
@@ -406,7 +416,7 @@ export const PeriodicFiveLensCard: React.FC<PeriodicFiveLensCardProps> = ({ data
               type="primary"
               ghost
               icon={<CopyOutlined />}
-              onClick={() => copyTextWithComplianceCheck(report.wechat_copy || '', `${meta.label || '周期研报'}微信版`)}
+              onClick={() => copyTextWithComplianceCheck(report.wechat_copy || '', `${meta.label || '周期研报'}微信版`, data)}
             >
               复制微信文字
             </Button>
@@ -416,7 +426,7 @@ export const PeriodicFiveLensCard: React.FC<PeriodicFiveLensCardProps> = ({ data
             <Button size="small" icon={<DownloadOutlined />} loading={exporting} onClick={() => handleExportPng(false)}>
               下载 PNG
             </Button>
-            <Button size="small" icon={<EyeOutlined />} onClick={() => setPdfPreviewOpen(true)}>
+            <Button size="small" icon={<EyeOutlined />} onClick={previewPdf}>
               预览完整 PDF
             </Button>
             <Button

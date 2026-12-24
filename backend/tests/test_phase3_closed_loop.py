@@ -48,7 +48,8 @@ class Phase3ClosedLoopTests(unittest.TestCase):
         sent_calls: list[dict] = []
         mem_cache: dict = {}
 
-        def _fake_dispatch(title: str, body: str, level: str = "P2", channels: str = "feishu", bypass_dnd: bool = False):
+        def _fake_dispatch(title: str, body: str, level: str = "P2", channels: str = "feishu", bypass_dnd: bool = False, facts=None):
+            self.assertEqual(facts["code"], "600519")
             sent_calls.append({"title": title, "body": body, "level": level, "channels": channels})
             return {"sent": True, "muted": False, "results": {"feishu": "sent"}}
 

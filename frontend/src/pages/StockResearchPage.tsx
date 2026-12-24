@@ -793,7 +793,7 @@ export const StockResearchPage: React.FC = () => {
                             type="primary"
                             icon={<CopyOutlined />}
                             disabled={!replyDraft}
-                            onClick={() => copyTextWithComplianceCheck(replyDraft, 'L3私行顾问微信回复')}
+                            onClick={() => copyTextWithComplianceCheck(replyDraft, 'L3私行顾问微信回复', items)}
                           >
                             复制发微信
                           </Button>
@@ -996,7 +996,7 @@ export const StockResearchPage: React.FC = () => {
                   type="primary"
                   icon={<CopyOutlined />}
                   disabled={!followupCopyDraft}
-                  onClick={() => copyTextWithComplianceCheck(followupCopyDraft, '老客持仓回访话术')}
+                  onClick={() => copyTextWithComplianceCheck(followupCopyDraft, '老客持仓回访话术', followupData?.items)}
                 >
                   一键复制发微信
                 </Button>

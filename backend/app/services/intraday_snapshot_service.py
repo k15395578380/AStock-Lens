@@ -1,6 +1,8 @@
 """盘中即时战报、外盘(日韩/美股)采集与历史时刻快照对比子模块。"""
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import json
 import logging
 from datetime import datetime
@@ -545,7 +547,7 @@ def build_intraday_instant_brief(
         f"【{card_hero['headline']}】\n"
         f"⚡ 盘中快报｜{curve_date[5:]} {snap_t} · {badge['text']}\n"
         f"📊 指数：{idx_str}\n"
-        f"🌡️ 情绪：涨 {me.get('up_count', 0)} / 跌 {me.get('down_count', 0)}（中位数 {med_str}）｜涨停 {me.get('limit_up_count', 0)} 家 · 跌停 {me.get('limit_down_count', 0)} 家\n"
+        f"🌡️ 情绪：涨 {me.get('up_count', 0)} / 跌 {me.get('down_count', 0)}（中位数 {med_str}）｜涨停 {me.get('limit_up_count', '--')} 家 · 跌停 {me.get('limit_down_count', '--')} 家\n"
         f"💰 量能：已成交 {vp.get('current_turnover_yi') or '--'} 亿 ｜ 预计全天 {vp.get('est_full_day_yi') or '--'} 亿（{vp.get('label', '')}）\n"
         f"🧲 资金主攻：{main_capital_focus}\n"
         f"⚖️ 盘面节奏：{rhythm_summary}\n\n"
@@ -557,6 +559,10 @@ def build_intraday_instant_brief(
         f"👀 {phase_title}：\n" + "\n".join(f"  {i + 1}. {w}" for i, w in enumerate(watch_signals))
     )
 
+    require_numeric_grounding(wechat_flash_text, [
+        indices_bar, five_gauges, breadth, up_sectors, down_sectors, catalysts,
+        {"blue_chip_lead_pct": -scissors_v} if ss.get("scissors_pct") is not None else {},
+    ])
     return {
         "snapshot_time": snap_t,
         "curve_date": curve_date,
@@ -721,6 +727,10 @@ def generate_intraday_ai_brief(cockpit_data: dict[str, Any], custom_focus: str =
         if str(x or "").strip()
     ][:3] or (brief.get("watch_signals") or [])
 
+    require_numeric_grounding({
+        "brief_text": parsed.get("brief_text") or raw_text,
+        "stage_verdict": out_verdict, "key_variables": out_vars, "watch_signals": out_sigs,
+    }, user_payload["盘中客观战报快照"])
     if out_verdict or out_sigs:
         save_intraday_scenarios_override(
             curve_date,

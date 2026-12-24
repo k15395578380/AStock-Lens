@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import concurrent.futures
 import logging
 from collections import Counter
@@ -208,6 +210,7 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                 out = dict(saved.data)
                 has_6_idx = any(str(x.get("symbol") or "") == "sh000680" for x in (out.get("indices") or []))
                 if has_6_idx or date_str < latest_td:
+                    require_numeric_grounding(saved.ai_text, out)
                     out["ai_report"] = {
                         "content": saved.ai_text or "",
                         "model": saved.ai_model or "",
@@ -638,6 +641,7 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
             else:
                 row.data = review_payload
                 if row.ai_text:
+                    require_numeric_grounding(row.ai_text, review_payload)
                     ai_rep = {
                         "content": row.ai_text,
                         "model": row.ai_model or "",

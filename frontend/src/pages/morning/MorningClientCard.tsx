@@ -157,12 +157,12 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
   const headlineCompliance = checkHeadlineCompliance(effectiveHeadline);
 
   const copyText = async (txt: string, label: string) => {
-    await copyTextWithComplianceCheck(txt, label);
+    await copyTextWithComplianceCheck(txt, label, ws);
   };
 
   const handlePrintCard = () => {
     const pal = getClientCardPalette(template);
-    printCardElement('clean-morning-card', `${columnTitle} - ${ws?.today_date || ''}`, pal.cardBg);
+    printCardElement('clean-morning-card', `${columnTitle} - ${ws?.today_date || ''}`, pal.cardBg, ws);
   };
 
   const handleExportPng = async (copyToClipboard = false) => {
@@ -171,6 +171,7 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
     try {
       const modeSuffix = viewMode === 'cover' ? '_封面卡' : '';
       await exportCardElementToPng({
+        facts: ws,
         elementId: 'clean-morning-card',
         filename: `${columnTitle}_${template}${modeSuffix}_${ws?.today_date || '盘前'}.png`,
         copyToClipboard,

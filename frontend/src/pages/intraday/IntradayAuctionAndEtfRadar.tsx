@@ -61,7 +61,7 @@ export const IntradayAuctionAndEtfRadar: React.FC<IntradayAuctionAndEtfRadarProp
               <Button
                 size="small"
                 icon={<CopyOutlined />}
-                onClick={() => copyTextWithComplianceCheck(openingAuction.wechat_brief, '09:25 开盘竞价速评')}
+                onClick={() => copyTextWithComplianceCheck(openingAuction.wechat_brief, '09:25 开盘竞价速评', openingAuction)}
               >
                 复制竞价速评
               </Button>

@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import base64
 import hashlib
 import hmac
@@ -138,7 +140,8 @@ def _feishu_sign(timestamp: int, secret: str) -> str:
     return base64.b64encode(hmac_code).decode("utf-8")
 
 
-def send_feishu(title: str, markdown_body: str, level: str = "P2", cfg: dict[str, Any] | None = None) -> None:
+def send_feishu(title: str, markdown_body: str, level: str = "P2", cfg: dict[str, Any] | None = None, *, facts: Any = None) -> None:
+    require_numeric_grounding({"title": title, "body": markdown_body}, facts)
     fs = cfg or get_notify_config(masked=False)["feishu"]
     webhook = str(fs.get("webhook_url") or "").strip()
     if not webhook:
@@ -184,7 +187,8 @@ def send_feishu(title: str, markdown_body: str, level: str = "P2", cfg: dict[str
         raise ValueError(f"飞书返回错误({data.get('code')}): {data.get('msg')}")
 
 
-def send_email(title: str, markdown_body: str, level: str = "P2", cfg: dict[str, Any] | None = None) -> None:
+def send_email(title: str, markdown_body: str, level: str = "P2", cfg: dict[str, Any] | None = None, *, facts: Any = None) -> None:
+    require_numeric_grounding({"title": title, "body": markdown_body}, facts)
     em = cfg or get_notify_config(masked=False)["email"]
     host = str(em.get("smtp_host") or "").strip()
     port = int(em.get("smtp_port") or 465)
@@ -256,8 +260,10 @@ def dispatch_notification(
     level: str = "P2",
     channels: str = "feishu",
     bypass_dnd: bool = False,
+    facts: Any = None,
 ) -> dict[str, Any]:
     """统一执行免打扰检查与多通道推送。返回推送状态字典。"""
+    require_numeric_grounding({"title": title, "body": body}, facts)
     cfg = get_notify_config(masked=False)
     dnd_cfg = cfg["dnd"]
 
@@ -278,7 +284,7 @@ def dispatch_notification(
 
     if "feishu" in wanted and cfg["feishu"].get("enabled"):
         try:
-            send_feishu(title, body, level=level, cfg=cfg["feishu"])
+            send_feishu(title, body, level=level, cfg=cfg["feishu"], facts=facts)
             _record_log(level, "feishu", title, body, "sent")
             results["feishu"] = "sent"
         except Exception as e:  # noqa: BLE001
@@ -287,7 +293,7 @@ def dispatch_notification(
 
     if "email" in wanted and cfg["email"].get("enabled"):
         try:
-            send_email(title, body, level=level, cfg=cfg["email"])
+            send_email(title, body, level=level, cfg=cfg["email"], facts=facts)
             _record_log(level, "email", title, body, "sent")
             results["email"] = "sent"
         except Exception as e:  # noqa: BLE001

@@ -1,6 +1,8 @@
 """行业与主题透视镜主引擎（多篮子横向 PK + 同花顺单行业深潜 + AI 客观对比提炼）。"""
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import concurrent.futures
 import json
 import logging
@@ -408,6 +410,7 @@ def compare_sector_baskets(
         cfg["compliance_footer"],
     ])
 
+    require_numeric_grounding(wechat_lines, {"baskets": basket_summaries, "market_total_yi": market_total_yi})
     return clean_json({
         "mode": "pk",
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -744,6 +747,7 @@ def get_single_industry_lens(
         "stocks": core_fins,
     }]
 
+    require_numeric_grounding(wechat_text, {"baskets": single_basket_as_card, "market_total_yi": market_total_yi})
     return clean_json({
         "mode": "industry",
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -817,6 +821,7 @@ def save_sector_lens_custom_insight(payload: dict[str, Any]) -> dict[str, Any]:
         industry=industry,
         baskets=baskets,
     )
+    require_numeric_grounding(payload, baskets)
     saved = save_sector_insight(
         target_key=target_key,
         bench_date=bench_date,

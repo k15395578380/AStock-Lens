@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any, Iterator
 
 from . import llm
-from .fact_guard import verify_numeric_grounding
+from .fact_guard import grounded_stream, require_numeric_grounding
 from .market_calendar import latest_trade_date
 from .review_service import build_market_review_data
 from .style_memory_service import build_few_shot_style_prompt
@@ -103,9 +103,7 @@ def generate_client_write_draft(
         provider=provider,
         temperature=0.35,
     )
-    grounding = verify_numeric_grounding(ai_text, facts)
-    if not grounding["passed"]:
-        log.warning("对客写作(%s)检测到未核验数字/代码: %s", scene_type, grounding)
+    grounding = require_numeric_grounding(ai_text, facts)
     return {
         "date": date_str,
         "scene_type": scene_type,
@@ -122,14 +120,15 @@ def stream_client_write_draft(
     custom_focus: str = "",
     provider: str | None = None,
 ) -> Iterator[str]:
-    _, _, messages = _prepare_client_write_messages(
+    _, facts, messages = _prepare_client_write_messages(
         target_date=target_date,
         scene_type=scene_type,
         custom_focus=custom_focus,
     )
-    return llm.chat_stream(
+    events = llm.chat_stream(
         messages,
         scene="market_review",
         provider=provider,
         temperature=0.35,
     )
+    return grounded_stream(events, facts)

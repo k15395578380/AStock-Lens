@@ -32,9 +32,9 @@ export const MorningNewsPool: React.FC<MorningNewsPoolProps> = ({
   const [addMode, setAddMode] = useState<'manual' | 'distill'>('distill');
   const [customHeadline, setCustomHeadline] = useState<string>('');
   const [customDetail, setCustomDetail] = useState<string>('');
-  const [customSource, setCustomSource] = useState<string>('外媒快讯');
+  const [customSource, setCustomSource] = useState<string>('');
   const [longMemoText, setLongMemoText] = useState<string>('');
-  const [memoSource, setMemoSource] = useState<string>('纪要/研报脱水');
+  const [memoSource, setMemoSource] = useState<string>('');
   const [addingCustom, setAddingCustom] = useState<boolean>(false);
 
   const handleSearchAndPolish = async () => {
@@ -75,7 +75,7 @@ export const MorningNewsPool: React.FC<MorningNewsPoolProps> = ({
         body: JSON.stringify({
           headline: customHeadline.trim(),
           detail: customDetail.trim(),
-          source: customSource.trim() || '手工补充线索',
+          source: customSource.trim(),
         }),
       });
       setCustomHeadline('');
@@ -102,7 +102,7 @@ export const MorningNewsPool: React.FC<MorningNewsPoolProps> = ({
         method: 'POST',
         body: JSON.stringify({
           raw_text: raw,
-          source: memoSource.trim() || '纪要/研报脱水',
+          source: memoSource.trim(),
         }),
       });
       setLongMemoText('');

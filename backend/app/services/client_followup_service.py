@@ -14,6 +14,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import hashlib
 import logging
 import re
@@ -227,6 +229,7 @@ def compute_watchlist_followup(watchlist_id: str) -> dict[str, Any]:
     else:
         followup_copy = f"您好，最近市场节奏变化较快，您之前关注的「{wl_name}」需不需要我帮您做一次最新基本面与估值体检？"
 
+    require_numeric_grounding(followup_copy, diffs)
     comp = check_advisor_compliance(followup_copy)
     return clean_json({
         "ok": True,
@@ -383,6 +386,7 @@ def rewrite_brief_multi_channel(
     if not force:
         cached_obj = _load_multi_channel_cache(fp)
         if cached_obj:
+            require_numeric_grounding([c["text"] for c in cached_obj["channels"]], {"source_text": raw})
             return clean_json({
                 **cached_obj,
                 "cached": True,
@@ -480,6 +484,7 @@ def rewrite_brief_multi_channel(
         },
     ]
 
+    require_numeric_grounding(final_map, {"source_text": raw})
     out_payload = {
         "ok": True,
         "scene": scene_key,

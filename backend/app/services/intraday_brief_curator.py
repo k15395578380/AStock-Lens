@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import json
 import logging
 import re
@@ -447,6 +449,7 @@ def _execute_curate_pipeline(
     # 仅在 AI 真正成功产出时写入 30 分钟缓存与持久化记录；失败则触发 120s 负缓存冷却，绝不毒化缓存也不重试风暴
     global _fail_cooldown_until
     if ai_ok:
+        require_numeric_grounding(res, [indices_bar, me, vp, ss, up_sectors, down_sectors, candidates])
         _fail_cooldown_until = 0.0
         cache.set(cache_key, res, ttl=1800)
         set_setting(f"intraday_flash_last:{curve_date}", res)

@@ -85,13 +85,14 @@ export const IpoWeeklyClientCard: React.FC<IpoWeeklyClientCardProps> = ({
   ];
 
   const handlePrint = () => {
-    printCardElement('ipo-weekly-client-card', `每周打新雷达 - ${ws?.week_label || ''}`, pal.cardBg);
+    printCardElement('ipo-weekly-client-card', `每周打新雷达 - ${ws?.week_label || ''}`, pal.cardBg, ws);
   };
 
   const handleExport = async (copyToClipboard = false) => {
     setExporting(true);
     try {
       await exportCardElementToPng({
+        facts: ws,
         elementId: 'ipo-weekly-client-card',
         filename: `每周打新雷达_${template}_${ws?.week_start || 'week'}.png`,
         copyToClipboard,

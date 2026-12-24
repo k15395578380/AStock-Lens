@@ -14,6 +14,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import NumericGroundingError, has_explicit_source, require_numeric_grounding
+
 import concurrent.futures
 import json
 import logging
@@ -89,6 +91,9 @@ def list_custom_morning_news(today_str: str | None = None) -> list[dict[str, Any
 def add_custom_morning_news(payload: dict[str, Any]) -> list[dict[str, Any]]:
     headline = str(payload.get("headline") or payload.get("title") or "").strip()
     detail = str(payload.get("detail") or payload.get("content") or "").strip()
+    source_name = str(payload.get("source") or "").strip()
+    if not has_explicit_source(source_name):
+        require_numeric_grounding(payload)
     if not headline and not detail:
         raise ValueError("请输入自备线索标题或内容")
     if not headline:
@@ -103,7 +108,7 @@ def add_custom_morning_news(payload: dict[str, Any]) -> list[dict[str, Any]]:
     entry = {
         "id": next_id,
         "pub_time": str(payload.get("pub_time") or now_str).strip(),
-        "source": str(payload.get("source") or "手工补充线索").strip(),
+        "source": source_name,
         "level": "P1",
         "sentiment": str(payload.get("sentiment") or "中性").strip() or "中性",
         "focus_category": str(payload.get("focus_category") or "产业催化与前瞻").strip(),
@@ -129,7 +134,7 @@ def clear_custom_morning_news(today_str: str | None = None) -> list[dict[str, An
 def distill_long_memo_to_morning_news(payload: dict[str, Any]) -> dict[str, Any]:
     """将粘贴的长篇纪要/研报或整篇公众号早报一键 AI 脱水拆条为多条合规对客资讯入池，并提取定调提示。"""
     raw_text = str(payload.get("raw_text") or "").strip()
-    source_name = str(payload.get("source") or "早报/纪要脱水").strip() or "早报/纪要脱水"
+    source_name = str(payload.get("source") or "").strip()
     if len(raw_text) < 25:
         raise ValueError("粘贴内容过短（建议至少 25 字），短线索可直接用手工标题添加")
 
@@ -160,6 +165,7 @@ def distill_long_memo_to_morning_news(payload: dict[str, Any]) -> dict[str, Any]
     parsed = json.loads(cleaned)
 
     raw_items: list[dict[str, Any]] = []
+    require_numeric_grounding(parsed, {"raw_text": raw_text[:8500]} if has_explicit_source(source_name) else None)
     viewpoint_hint = ""
     if isinstance(parsed, dict):
         viewpoint_hint = str(parsed.get("viewpoint_hint") or "").strip()
@@ -908,6 +914,7 @@ def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
     selected = [n for n in news_list if n.get("default_selected")] or news_list[:5]
     key_points = _build_key_points(intraday, anchors, selected, rev, ind_rank)
     drafts = _compose_structured_client_copy(cfg, today_str, anchors, selected, rev, today_events)
+    require_numeric_grounding(drafts, [anchors, selected, rev, today_events])
     spec = drafts["card_spec"]
     record_morning_scenarios(
         trade_date=today_str,
@@ -933,6 +940,7 @@ def get_morning_brief_workspace(force: bool = False) -> dict[str, Any]:
         "yesterday_snapshot": {
             "indices": (rev.get("indices") or [])[:4],
             "total_turnover_yi": rev.get("total_turnover_yi"),
+            "turnover_diff_pct": rev.get("turnover_diff_pct"),
             "sentiment_temp": (rev.get("sentiment") or {}).get("temperature"),
             "main_themes": [x.get("name") for x in (rev.get("main_themes") or [])[:4] if x.get("name")],
             "industry_rank": ind_rank,
@@ -1067,6 +1075,7 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         out_sigs = ws["drafts"]["card_spec"].get("watch_signals") or []
 
+    require_numeric_grounding(parsed, ws)
     if out_verdict or out_sigs:
         m_gen_chk = audit_anti_ai_slop("\n".join([out_verdict, out_vars, *out_sigs]))
         if m_gen_chk["passed"]:
@@ -1132,6 +1141,8 @@ def send_morning_brief_email(manual: bool = False, custom_text: str | None = Non
             wechat_copy = ai_res.get("wechat_short") or wechat_copy
             div_copy = ai_res.get("dividend_client_script") or div_copy
             gro_copy = ai_res.get("growth_client_script") or gro_copy
+        except NumericGroundingError:
+            raise
         except Exception as e:
             log.warning("盘前速递定时AI润色降级至白盒模板: %s", e)
 
@@ -1143,7 +1154,9 @@ def send_morning_brief_email(manual: bool = False, custom_text: str | None = Non
         f"- **🚀 面向进取/成长型客户**：{gro_copy}\n"
     )
 
+    require_numeric_grounding({"title": col_title, "body": email_body}, ws)
     res = notifier.dispatch_notification(
+        facts=ws,
         title=f"【{col_title}】{today_str} 盘前对客沟通草稿已就绪",
         body=email_body,
         level="P1",
@@ -1221,6 +1234,8 @@ def polish_morning_viewpoint(payload: dict[str, Any]) -> dict[str, Any]:
         out_sigs = [re.sub(r"^[\d①②③④•·.\s、]+", "", str(x).strip()).strip() for x in p_sigs if str(x or "").strip()][:3]
     else:
         out_sigs = sig_list[:3]
+
+    require_numeric_grounding({"stage_verdict": out_verdict, "key_variables": out_vars, "watch_signals": out_sigs}, ws)
 
     record_morning_scenarios(
         trade_date=str(ws.get("today_date") or datetime.now().strftime("%Y-%m-%d")),

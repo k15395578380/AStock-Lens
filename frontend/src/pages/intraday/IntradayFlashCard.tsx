@@ -136,7 +136,7 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
     watchSignals.length > 0 ? watchSignals : brief.stage_verdict ? [brief.stage_verdict] : [];
 
   const copyFlashText = async (txt: string) => {
-    await copyTextWithComplianceCheck(txt, '《盘中快报》文字版');
+    await copyTextWithComplianceCheck(txt, '《盘中快报》文字版', brief);
   };
 
   const handleExportFlashPng = async (copyToClipboard = false) => {
@@ -145,6 +145,7 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
     try {
       const modeSuffix = viewMode === 'cover' ? '_封面卡' : '';
       await exportCardElementToPng({
+        facts: brief,
         elementId: 'intraday-flash-card',
         filename: `盘中快报_${template}${modeSuffix}_${brief.curve_date || ''}_${(brief.snapshot_time || '').replace(':', '')}.png`,
         copyToClipboard,

@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import logging
 import re
 from datetime import datetime
@@ -351,6 +353,10 @@ def get_portfolio_dashboard() -> dict[str, Any]:
             f"（模拟盘坚持公开透明记录，知行合一，盈亏同源，仅供投研交流参考）"
         )
 
+        require_numeric_grounding(wechat_report, {
+            "cum_pct": cum_pct, "benchmark_pct": bench_pct, "alpha_pct": alpha_pct, "position_pct": pos_pct,
+            "positions": pos_list, "trades": [{k: v for k, v in trade.items() if k != "reason"} for trade in trade_list],
+        })
         return clean_json({
             "account": {
                 "id": acc.id,

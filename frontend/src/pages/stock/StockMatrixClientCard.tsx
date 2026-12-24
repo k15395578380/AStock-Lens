@@ -73,6 +73,7 @@ export const StockMatrixClientCard: React.FC<StockMatrixClientCardProps> = ({
     setExporting(true);
     try {
       await exportCardElementToPng({
+        facts: items,
         elementId: 'clean-stock-matrix-card',
         filename: `L1跨市场基本面总览_${groupMode}_${template}_${(data?.updated_at || '').slice(0, 10) || 'report'}.png`,
         copyToClipboard,

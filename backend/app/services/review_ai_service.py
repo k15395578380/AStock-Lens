@@ -12,7 +12,7 @@ from sqlalchemy import select
 from ..db import Report, SessionLocal
 from . import llm
 from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK, HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop
-from .fact_guard import verify_numeric_grounding
+from .fact_guard import grounded_stream, require_numeric_grounding
 from .market_calendar import latest_trade_date
 from .scenario_tracker_service import record_review_scenarios
 from .style_memory_service import build_few_shot_style_prompt
@@ -88,6 +88,7 @@ def generate_review_ai_report(
     data = build_market_review_data(date_str, force=False)
 
     if not force and data.get("ai_report") and data["ai_report"].get("content"):
+        require_numeric_grounding(data["ai_report"]["content"], data)
         return data["ai_report"]
 
     messages = _build_review_ai_messages(date_str, data)
@@ -97,10 +98,8 @@ def generate_review_ai_report(
         provider=provider,
         temperature=0.35,
     )
-    grounding = verify_numeric_grounding(ai_text, data)
+    grounding = require_numeric_grounding(ai_text, data)
     style_audit = audit_anti_ai_slop(ai_text)
-    if not grounding["passed"]:
-        log.warning("盘后AI复盘报告(%s)检测到未核验数字/代码: %s", date_str, grounding)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     _persist_review_ai_report(date_str, data, ai_text, model_name)
     return {"content": ai_text, "model": model_name, "grounding": grounding, "style_audit": style_audit, "updated_at": now_str}
@@ -115,12 +114,14 @@ def stream_review_ai_report(
     date_str = target_date or latest_trade_date()
     data = build_market_review_data(date_str, force=False)
     messages = _build_review_ai_messages(date_str, data)
-    return llm.chat_stream(
+    events = llm.chat_stream(
         messages,
         scene="market_review",
         provider=provider,
         temperature=0.35,
-        on_complete=lambda txt, mdl: _persist_review_ai_report(date_str, data, txt, mdl),
+    )
+    return grounded_stream(
+        events, data, on_complete=lambda txt, mdl: _persist_review_ai_report(date_str, data, txt, mdl),
     )
 
 
@@ -187,6 +188,7 @@ def polish_or_generate_review_scenarios(payload: dict[str, Any]) -> dict[str, An
     else:
         out_sigs = draft_sigs[:3]
 
+    require_numeric_grounding({"stage_verdict": out_verdict, "key_variables": out_vars, "watch_signals": out_sigs}, rev)
     record_review_scenarios(
         trade_date=date_str,
         total_turnover_yi=rev.get("total_turnover_yi"),

@@ -75,6 +75,7 @@ export interface DeclarativeCardSpec {
 
 export interface DeclarativeCardEngineProps {
   spec: DeclarativeCardSpec;
+  facts: unknown;
   defaultTemplate?: ClientCardTemplateKey;
   defaultViewMode?: CardViewMode;
   showToolbar?: boolean;
@@ -88,6 +89,7 @@ const VIEW_OPTIONS: Array<{ label: string; value: CardViewMode }> = [
 
 export const DeclarativeCardEngine: React.FC<DeclarativeCardEngineProps> = ({
   spec,
+  facts,
   defaultTemplate = 'classic',
   defaultViewMode = 'full',
   showToolbar = true,
@@ -115,6 +117,7 @@ export const DeclarativeCardEngine: React.FC<DeclarativeCardEngineProps> = ({
     setExporting(true);
     try {
       await exportCardElementToPng({
+        facts: facts,
         elementId: spec.elementId,
         filename: spec.filename,
         copyToClipboard,
@@ -409,7 +412,7 @@ export const DeclarativeCardEngine: React.FC<DeclarativeCardEngineProps> = ({
               <Button
                 size="small"
                 icon={<CopyOutlined />}
-                onClick={() => copyTextWithComplianceCheck(spec.wechatCopyText || '', spec.cardLabel || '微信话术')}
+                onClick={() => copyTextWithComplianceCheck(spec.wechatCopyText || '', spec.cardLabel || '微信话术', facts)}
               >
                 复制微信文字
               </Button>

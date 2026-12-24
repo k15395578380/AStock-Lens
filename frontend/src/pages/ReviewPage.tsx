@@ -343,13 +343,14 @@ export const ReviewPage: React.FC = () => {
   };
 
   const copyText = async (txt: string, label: string) => {
-    await copyTextWithComplianceCheck(txt, label);
+    await copyTextWithComplianceCheck(txt, label, data);
   };
 
   const handleExportPng = async (copyToClipboard = false) => {
     setExportingImg(true);
     try {
       await exportCardElementToPng({
+        facts: data,
         elementId: 'clean-review-card',
         filename: `${cardTitle}_${data?.date || '盘后'}.png`,
         copyToClipboard,

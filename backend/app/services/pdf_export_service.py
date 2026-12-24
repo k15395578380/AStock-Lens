@@ -6,12 +6,16 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import logging
 import os
 import shutil
 import subprocess
 import tempfile
+from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -43,11 +47,39 @@ def find_headless_browser() -> str | None:
     return None
 
 
-def render_html_to_pdf_bytes(html_content: str, timeout_sec: int = 30) -> tuple[bytes, str]:
+class _ReportText(HTMLParser):
+    """拼接相邻行内标签，保留块级边界，不扫描 CSS、SVG 属性或脚本常量。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.hidden = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("style", "script"):
+            self.hidden = True
+        if tag in ("div", "p", "br", "tr", "td", "li", "section"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("style", "script"):
+            self.hidden = False
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def render_html_to_pdf_bytes(html_content: str, timeout_sec: int = 30, *, facts: Any = None) -> tuple[bytes, str]:
     """将完整独立 HTML5 文档静默渲染为 A4 矢量 PDF 字节流，返回 (pdf_bytes, engine_name)。"""
     html = str(html_content or "").strip()
     if not html:
         raise ValueError("HTML 内容不能为空")
+
+    parser = _ReportText()
+    parser.feed(html)
+    parser.close()
+    require_numeric_grounding({"pdf": "".join(parser.parts)}, facts)
 
     browser = find_headless_browser()
     if browser:

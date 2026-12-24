@@ -6,7 +6,7 @@ from typing import Any
 
 from .anti_ai_slop import HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop
 from .etf_flow_service import get_etf_flow_overview
-from .fact_guard import build_review_fact_trace
+from .fact_guard import build_review_fact_trace, require_numeric_grounding
 from .review_catalyst_service import extract_market_catalysts_async
 from .scenario_tracker_service import get_saved_review_scenarios, record_review_scenarios
 
@@ -388,6 +388,7 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         if not slop_chk["passed"]:
             log.info("盘后复盘 %s 旧版 AI 情景归档命中反AI腔规则 %s，自动回退干净规则基线", date_str, slop_chk["hits"])
             use_saved = False
+    facts = [payload, etf_summary, ladder_structure, catalysts, lhb_summary, transmission_graph, hard_defenses]
     if use_saved:
         stage_verdict = str(saved_sc.get("stage_verdict") or rule_verdict).strip()
         key_variables = str(saved_sc.get("key_variables") or rule_vars).strip()
@@ -397,6 +398,7 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
     else:
         stage_verdict, key_variables, watch_signals = rule_verdict, rule_vars, rule_sigs
         counter_thesis, falsify_line = rule_counter, rule_falsify
+        require_numeric_grounding([stage_verdict, key_variables, watch_signals, counter_thesis, falsify_line], facts)
         record_review_scenarios(
             trade_date=date_str,
             total_turnover_yi=tot_yi,
@@ -448,6 +450,7 @@ def build_review_extras(payload: dict[str, Any], force: bool = False) -> dict[st
         wechat_lines.append(f"{next_idx + 3}. {falsify_line}")
     wechat_lines.append(f"（{HUMAN_COMPLIANCE_FOOTER}）")
 
+    require_numeric_grounding({"wechat": wechat_lines, "counter_thesis": counter_thesis}, facts)
     from .compliance_guard import build_review_card_hero
 
     card_hero = build_review_card_hero(

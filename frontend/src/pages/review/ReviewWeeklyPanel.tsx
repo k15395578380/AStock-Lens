@@ -163,7 +163,7 @@ export const ReviewWeeklyPanel: React.FC = () => {
                       size="small"
                       type="primary"
                       icon={<CopyOutlined />}
-                      onClick={() => copyTextWithComplianceCheck(weeklyDraft, '对客周度复盘与日历')}
+                      onClick={() => copyTextWithComplianceCheck(weeklyDraft, '对客周度复盘与日历', data)}
                     >
                       复制周报
                     </Button>

@@ -11,12 +11,13 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select
 
 from .config import FRONTEND_DIST
+from .services.fact_guard import NumericGroundingError, require_numeric_grounding
 from .datasource.akshare_source import health as source_health
 from .db import Report, SessionLocal, get_setting, init_db, set_setting
 from .market_store import market_store
@@ -168,6 +169,17 @@ def api_health() -> dict[str, Any]:
     }
 
 
+@app.exception_handler(NumericGroundingError)
+async def numeric_grounding_error(request: Request, exc: NumericGroundingError) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
+@app.post("/api/compliance/numeric-grounding")
+def api_check_export(payload: dict[str, Any]) -> dict[str, bool]:
+    require_numeric_grounding(payload.get("text"), payload.get("facts"))
+    return {"passed": True}
+
+
 @app.post("/api/compliance/check-headline")
 def api_check_compliance_headline(payload: dict[str, Any]) -> dict[str, Any]:
     from .services.compliance_guard import check_advisor_compliance
@@ -250,6 +262,7 @@ def api_distill_morning_memo(payload: dict[str, Any]) -> dict[str, Any]:
 @app.put("/api/morning-brief/scenarios")
 def api_save_morning_scenarios(payload: dict[str, Any]) -> dict[str, Any]:
     today_str = str(payload.get("date") or datetime.now().strftime("%Y-%m-%d"))
+    require_numeric_grounding(payload, get_morning_brief_workspace(force=False))
     record_morning_scenarios(
         trade_date=today_str,
         stage_verdict=str(payload.get("stage_verdict") or payload.get("interpretation") or ""),
@@ -350,6 +363,7 @@ def api_generate_intraday_ai_brief(payload: dict[str, Any] | None = None) -> dic
 @app.put("/api/intraday/cockpit/scenarios")
 def api_save_intraday_scenarios(payload: dict[str, Any]) -> dict[str, Any]:
     curve_date = str(payload.get("date") or datetime.now().strftime("%Y-%m-%d"))
+    require_numeric_grounding(payload, get_cockpit_snapshot(force=False))
     saved = save_intraday_scenarios_override(curve_date, payload)
     sync_scenarios_to_memory(curve_date, saved)
     return {"ok": True, "scenarios": saved}
@@ -468,7 +482,13 @@ def api_export_periodic_pdf(payload: dict[str, Any]) -> Response:
     if not filename.endswith(".pdf"):
         filename += ".pdf"
     try:
-        pdf_bytes, engine = render_html_to_pdf_bytes(html)
+        facts = None
+        if payload.get("period_key_date"):
+            from .services.periodic_report_service import get_periodic_report_workspace
+            facts = get_periodic_report_workspace(
+                granularity=payload.get("granularity") or "weekly", end_date=payload["period_key_date"],
+            )
+        pdf_bytes, engine = render_html_to_pdf_bytes(html, facts=facts)
         encoded_name = quote(filename)
         return Response(
             content=pdf_bytes,
@@ -499,6 +519,7 @@ def api_save_review_config(payload: dict[str, Any]) -> dict[str, Any]:
 @app.put("/api/review/scenarios")
 def api_save_review_scenarios(payload: dict[str, Any]) -> dict[str, Any]:
     date_str = str(payload.get("date") or datetime.now().strftime("%Y-%m-%d")).strip()
+    require_numeric_grounding(payload, build_market_review_data(target_date=date_str, force=False))
     record_review_scenarios(
         trade_date=date_str,
         stage_verdict=str(payload.get("stage_verdict") or payload.get("interpretation") or ""),
@@ -719,6 +740,7 @@ def api_get_news_brief() -> dict[str, Any]:
             select(Report).where(Report.kind == "news_brief", Report.ref == "daily", Report.date == today_str)
         ).scalar_one_or_none()
         if saved and saved.ai_text:
+            require_numeric_grounding(saved.ai_text, saved.data)
             return {
                 "has_brief": True,
                 "date": today_str,

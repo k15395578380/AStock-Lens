@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import logging
 from datetime import datetime
 from typing import Any
@@ -192,12 +194,14 @@ def check_and_alert_thesis_triggers(notify: bool = True) -> dict[str, Any]:
 
         dispatch_res: dict[str, Any] = {"sent": False, "muted": False, "results": {}}
         if notify:
+            require_numeric_grounding({"title": title, "body": "\n".join(body_lines)}, it)
             try:
                 dispatch_res = notifier.dispatch_notification(
                     title=title,
                     body="\n".join(body_lines),
                     level="P1",
                     channels="auto",
+                    facts=it,
                 )
             except Exception as e:  # noqa: BLE001
                 log.warning("逻辑证伪告警推送异常(%s): %s", code, e)
@@ -219,4 +223,3 @@ def check_and_alert_thesis_triggers(notify: bool = True) -> dict[str, Any]:
         "triggered": triggered,
         "newly_alerted": newly_alerted,
     })
-

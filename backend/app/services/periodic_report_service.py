@@ -31,7 +31,7 @@ from . import cache, llm
 from .anti_ai_slop import AI_SLOP_PATTERNS, HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop
 from .compliance_guard import check_advisor_compliance
 from .etf_flow_service import get_etf_flow_overview
-from .fact_guard import verify_numeric_grounding
+from .fact_guard import NumericGroundingError, require_numeric_grounding
 from .market_calendar import is_trade_date, latest_trade_date
 from .periodic_data_ledger import (
     backfill_daily_facts_from_reports,
@@ -524,6 +524,7 @@ def _build_rule_narrative(
     weekly_rhythm: list[dict[str, Any]] | None = None,
     ipo_digest: dict[str, Any] | None = None,
     annual_quarters: list[dict[str, Any]] | None = None,
+    derived: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """基于 DuckDB 客观事实生成确定性四幕基线（严格去 AI 腔，采用主笔单一鲜明动作）。"""
     meta = GRANULARITY_META.get(granularity) or GRANULARITY_META["weekly"]
@@ -568,6 +569,8 @@ def _build_rule_narrative(
     tv_txt = f"两市日均成交 {avg_tv} 亿元" + (f"（较前期 {'放量' if tv_diff >= 0 else '缩量'} {tv_diff:+.1f}%）" if tv_diff is not None else "") if avg_tv else ""
 
     style_diff = safe_round((cy.get("period_pct") or 0) - (hs300.get("period_pct") or 0), 2)
+    if derived is not None and cy.get("period_pct") is not None and hs300.get("period_pct") is not None:
+        derived["cy_minus_hs300_pct"] = style_diff
     style_note = "成长中小盘更活跃" if (style_diff or 0) > 0.5 else ("大盘权重更抗跌" if (style_diff or 0) < -0.5 else "大小盘走得比较均衡")
 
     extra_recap = ""
@@ -650,7 +653,11 @@ def _build_rule_narrative(
         sim_dash = get_portfolio_dashboard()
         acc = sim_dash.get("account") or {}
         if (sim_dash.get("positions") or []) or (sim_dash.get("trades") or []):
-            sim_note = f" 模拟盘同步验证：当前总资产收益率 {acc.get('total_return_pct', 0):+.2f}%（仓位 {acc.get('position_ratio_pct', 0):.0f}%）。"
+            if derived is not None:
+                derived["portfolio"] = {"cum_pct": acc["cum_pct"], "position_pct": acc["position_pct"]}
+            sim_note = f" 模拟盘同步验证：当前总资产收益率 {acc['cum_pct']:+.2f}%（仓位 {acc['position_pct']:.0f}%）。"
+    except NumericGroundingError:
+        raise
     except Exception:
         pass
 
@@ -979,7 +986,9 @@ def get_periodic_report_workspace(
                 saved_model = rec.ai_model or ""
                 saved_updated_at = rec.updated_at.strftime("%Y-%m-%d %H:%M:%S") if rec.updated_at else ""
 
+    derived = {}
     if saved_payload and not force:
+        derived = saved_payload.get("derived_facts") or {}
         narrative = {
             "executive_summary": str(saved_payload.get("executive_summary") or ""),
             "review": saved_payload.get("review") or {},
@@ -992,20 +1001,25 @@ def get_periodic_report_workspace(
             g_key, bounds, narrative, cfg
         )
         compliance = saved_payload.get("compliance") or {"passed": True, "hits": []}
-        grounding = saved_payload.get("grounding") or {"passed": True}
         style_audit = audit_anti_ai_slop(wechat_copy)
     else:
         narrative = _build_rule_narrative(
             g_key, bounds, idx_pack["indices"], cross_assets, attribution, ind_pack,
             macro_snap, turnover_summary, etf_note, upcoming_cal, prior_verif,
-            weekly_rhythm=weekly_rhythm, ipo_digest=ipo_digest, annual_quarters=annual_quarters,
+            weekly_rhythm=weekly_rhythm, ipo_digest=ipo_digest, annual_quarters=annual_quarters, derived=derived,
         )
         source_mode = "rule_baseline"
         wechat_copy = _assemble_wechat_copy(g_key, bounds, narrative, cfg)
         compliance = check_advisor_compliance(wechat_copy)
-        grounding = {"passed": True}
         style_audit = audit_anti_ai_slop(wechat_copy)
 
+    grounding = require_numeric_grounding(
+        {**narrative, "wechat_copy": wechat_copy},
+        {"indices": idx_pack["indices"], "cross_assets": cross_assets, "attribution": attribution,
+         "industries": ind_pack, "macro": macro_snap, "turnover": turnover_summary, "etf": etf_note,
+         "calendar": upcoming_cal, "prior": prior_verif, "weekly": weekly_rhythm, "ipo": ipo_digest,
+         "quarters": annual_quarters, "derived": derived, "style": style_diagnostics, "theses": theses_brief},
+    )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     return clean_json({
@@ -1037,6 +1051,7 @@ def get_periodic_report_workspace(
         "theses_brief": theses_brief,
         "theses_count": len(active_theses or []),
         "track_record": track_record,
+        "derived_facts": derived,
         "report": {
             **narrative,
             "wechat_copy": wechat_copy,
@@ -1276,7 +1291,8 @@ def generate_periodic_ai_report(
 
     wechat_copy = _assemble_wechat_copy(g_key, bounds, narrative, cfg)
     comp = check_advisor_compliance(wechat_copy)
-    grounding = verify_numeric_grounding(wechat_copy, user_sections)
+    derived = {"news": key_news}
+    grounding = require_numeric_grounding({**narrative, "wechat_copy": wechat_copy}, {**fact_packet, **derived})
     style_audit = audit_anti_ai_slop(wechat_copy)
 
     persist_data = {
@@ -1284,6 +1300,7 @@ def generate_periodic_ai_report(
         "period_start": bounds["review_start"],
         "period_end": bounds["review_end"],
         "bounds": bounds,
+        "derived_facts": derived,
         **narrative,
         "wechat_copy": wechat_copy,
         "source_mode": "ai",
@@ -1354,6 +1371,9 @@ def save_periodic_five_lenses(payload: dict[str, Any]) -> dict[str, Any]:
     wechat_copy = str(payload.get("wechat_copy") or "").strip() or _assemble_wechat_copy(
         g_key, bounds, narrative, cfg
     )
+    ws = get_periodic_report_workspace(granularity=g_key, end_date=key_date)
+    derived = ws.get("derived_facts") or {}
+    grounding = require_numeric_grounding({**narrative, "wechat_copy": wechat_copy}, ws)
     comp = check_advisor_compliance(wechat_copy)
     style_audit = audit_anti_ai_slop(wechat_copy)
 
@@ -1362,11 +1382,12 @@ def save_periodic_five_lenses(payload: dict[str, Any]) -> dict[str, Any]:
         "period_start": bounds["review_start"],
         "period_end": bounds["review_end"],
         "bounds": bounds,
+        "derived_facts": derived,
         **narrative,
         "wechat_copy": wechat_copy,
         "source_mode": "custom",
         "compliance": comp,
-        "grounding": {"passed": True},
+        "grounding": grounding,
         "style_audit": style_audit,
     }
     with SessionLocal() as s:
@@ -1413,6 +1434,7 @@ def run_scheduled_periodic_report(granularity: str = "weekly", manual: bool = Fa
     if llm.available():
         res = generate_periodic_ai_report(granularity=g_key)
         rep = res.get("report") or {}
+        ws = get_periodic_report_workspace(granularity=g_key, end_date=res.get("period_key_date"))
         key_date = res.get("period_key_date") or bounds["review_key_date"]
     else:
         ws = get_periodic_report_workspace(granularity=g_key, force=True)
@@ -1435,14 +1457,15 @@ def run_scheduled_periodic_report(granularity: str = "weekly", manual: bool = Fa
                 "请打开 AStock Lens「周期战略研报」页面精修确认，一键导出【一页通简报 PNG】或【完整版 A4 PDF】。",
             ]
             md_body = "\n".join(md_lines)
+            require_numeric_grounding({"title": title, "body": md_body}, ws)
             if ncfg.get("feishu_enabled"):
-                fr = notifier.send_feishu(title, md_body, level="P2", cfg=ncfg)
-                if fr.get("ok"):
-                    pushed.append("feishu")
+                notifier.send_feishu(title, md_body, level="P2", cfg=ncfg.get("feishu", ncfg), facts=ws)
+                pushed.append("feishu")
             if ncfg.get("email_enabled"):
-                er = notifier.send_email(title, md_body, level="P2", cfg=ncfg)
-                if er.get("ok"):
-                    pushed.append("email")
+                notifier.send_email(title, md_body, level="P2", cfg=ncfg.get("email", ncfg), facts=ws)
+                pushed.append("email")
+    except NumericGroundingError:
+        raise
     except Exception as e:  # noqa: BLE001
         log.warning("周期研报自动预审推送异常: %s", e)
 

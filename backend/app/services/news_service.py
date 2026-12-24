@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import hashlib
 import logging
 import re
@@ -355,6 +357,7 @@ def flush_p2_alert_digest(slot_label: str = "定时汇总") -> dict[str, Any]:
         body="\n\n".join(lines),
         level="P2",
         channels="auto",
+        facts=deduped,
     )
     set_setting(PENDING_P2_DIGEST_KEY, [])
     return {"sent": bool(res.get("sent")), "count": len(deduped)}
@@ -393,6 +396,7 @@ def _dispatch_new_items(new_items: list[tuple[NewsItem, str]]) -> int:
                     body=body,
                     level="P1",
                     channels="auto",
+                    facts={"title": item.title, "content": item.content, "code": item.code},
                 )
                 if res.get("sent") or res.get("muted"):
                     _mark_pushed_uid(item.uid)
@@ -490,6 +494,7 @@ def backtest_p1_funnel(push_missed_digest: bool = False) -> dict[str, Any]:
             level="P1",
             channels="auto",
             bypass_dnd=True,
+            facts=true_p1_list,
         )
         if d_res.get("sent"):
             pushed_digest = True
@@ -724,6 +729,8 @@ def query_news_feed(
             title_clean = re.sub(r"^【[^】]{4,60}】\s*", "", str(r.title or "")).strip()
             if titles.is_duplicate_or_add(title_clean):
                 continue
+            if r.ai_summary:
+                require_numeric_grounding(r.ai_summary, [r.title, r.content, r.code])
             items.append({
                 "id": r.id,
                 "kind": r.kind,
@@ -793,6 +800,7 @@ def generate_news_item_ai_digest(item_id: int) -> dict[str, Any]:
         if not item:
             raise ValueError("该条资讯不存在")
         if item.ai_summary:
+            require_numeric_grounding(item.ai_summary, [item.title, item.content, item.code])
             return {"id": item.id, "ai_summary": item.ai_summary, "cached": True}
         payload = {
             "类型": "上市公司公告" if item.kind == "announcement" else "7x24财经电报",
@@ -815,6 +823,7 @@ def generate_news_item_ai_digest(item_id: int) -> dict[str, Any]:
         scene="policy_digest",
         temperature=0.25,
     )
+    require_numeric_grounding(ai_text, payload)
     final_txt = f"{ai_text}\n\n*(由 {model_name} 生成，仅供参考)*"
     with SessionLocal() as s:
         item = s.get(NewsItem, item_id)
@@ -832,6 +841,7 @@ def generate_daily_news_brief(force: bool = False) -> dict[str, Any]:
             select(Report).where(Report.kind == "news_brief", Report.ref == "daily", Report.date == today_str)
         ).scalar_one_or_none()
         if saved and saved.ai_text and not force:
+            require_numeric_grounding(saved.ai_text, saved.data)
             return {
                 "date": today_str,
                 "content": saved.ai_text,
@@ -879,6 +889,7 @@ def generate_daily_news_brief(force: bool = False) -> dict[str, Any]:
         scene="policy_digest",
         temperature=0.3,
     )
+    require_numeric_grounding(ai_text, digest_input)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with SessionLocal() as s:
         row = s.execute(
@@ -887,6 +898,7 @@ def generate_daily_news_brief(force: bool = False) -> dict[str, Any]:
         if row is None:
             row = Report(kind="news_brief", ref="daily", date=today_str, data={"count": len(digest_input)})
             s.add(row)
+        row.data = {"count": len(digest_input), "news": digest_input}
         row.ai_text = ai_text
         row.ai_model = model_name
         row.updated_at = datetime.now()

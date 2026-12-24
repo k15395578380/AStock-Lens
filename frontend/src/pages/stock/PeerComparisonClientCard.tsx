@@ -220,6 +220,7 @@ export const PeerComparisonClientCard: React.FC<PeerComparisonClientCardProps> =
     setExporting(true);
     try {
       await exportCardElementToPng({
+        facts: peers,
         elementId: 'clean-peer-pk-card',
         filename: `L2.5横向PK_${peers.map((p) => p.name).join('vs')}_${(updatedAt || '').slice(0, 10) || 'report'}.png`,
         copyToClipboard,

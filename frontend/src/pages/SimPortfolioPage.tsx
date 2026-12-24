@@ -278,6 +278,7 @@ export const SimPortfolioPage: React.FC = () => {
     setExporting(true);
     try {
       await exportCardElementToPng({
+        facts: data,
         elementId: 'sim-portfolio-client-card',
         filename: `模拟盘实盘跟踪_${data?.updated_at?.slice(0, 10) || 'latest'}.png`,
         copyToClipboard: true,
@@ -330,7 +331,7 @@ export const SimPortfolioPage: React.FC = () => {
             <Button icon={<ReloadOutlined />} onClick={loadData} loading={loading}>刷新现价</Button>
             <Button
               icon={<CopyOutlined />}
-              onClick={() => copyTextWithComplianceCheck(data?.wechat_report || '', '模拟盘实盘汇报')}
+              onClick={() => copyTextWithComplianceCheck(data?.wechat_report || '', '模拟盘实盘汇报', data)}
             >
               复制对客汇报
             </Button>

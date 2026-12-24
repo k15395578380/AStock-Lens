@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+from .fact_guard import require_numeric_grounding
+
 import json
 import logging
 import re
@@ -386,6 +388,7 @@ def _run_catalyst_attribution(
         expected_type=dict,
         read_timeout=40.0,
     )
+    require_numeric_grounding(parsed, [sampled, indices, ind_top, ind_bottom, market_stats, turning_pts])
     if isinstance(parsed, dict):
         raw_items = parsed.get("items") or []
         fb_note = str(parsed.get("fallback_note") or "").strip()

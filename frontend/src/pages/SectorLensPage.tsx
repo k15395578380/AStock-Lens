@@ -276,6 +276,7 @@ export const SectorLensPage: React.FC = () => {
     try {
       const tagName = mode === 'pk' ? groupId : industryName;
       await exportCardElementToPng({
+        facts: data,
         elementId: 'sector-lens-client-card',
         filename: `AStockLens_${tagName}_${template}_${data?.benchmark_date || 'card'}.png`,
         copyToClipboard,
@@ -440,7 +441,7 @@ export const SectorLensPage: React.FC = () => {
                 onGenerateAi={handleGenerateAi}
                 exportingImg={exportingImg}
                 onExportPng={handleExportPng}
-                onCopyWechatText={() => copyTextWithComplianceCheck(wechatText, '行业透视微信文字版')}
+                onCopyWechatText={() => copyTextWithComplianceCheck(wechatText, '行业透视微信文字版', data)}
               />
             </Col>
           </Row>

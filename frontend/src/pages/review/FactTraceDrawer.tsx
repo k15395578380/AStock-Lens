@@ -1,3 +1,4 @@
+import { validateExport } from '../../utils/cardExport';
 import React, { useState } from 'react';
 import { Alert, Badge, Button, Drawer, Empty, Space, Tag, Tooltip, Typography, message } from 'antd';
 import {
@@ -44,6 +45,7 @@ export const FactTraceDrawer: React.FC<FactTraceDrawerProps> = ({
       ),
     ];
     try {
+      if (!(await validateExport(lines.join('\n'), items.filter(it => it.source.trim())))) return;
       await navigator.clipboard.writeText(lines.join('\n'));
       message.success(`已复制 ${items.length} 项数据验真台账`);
     } catch {
