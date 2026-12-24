@@ -85,7 +85,7 @@ def generate_review_ai_report(
     from .review_service import build_market_review_data
 
     date_str = target_date or latest_trade_date()
-    data = build_market_review_data(date_str, force=False)
+    data = build_market_review_data(date_str, force=False, include_ai_report=not force)
 
     if not force and data.get("ai_report") and data["ai_report"].get("content"):
         require_numeric_grounding(data["ai_report"]["content"], data)
@@ -112,7 +112,7 @@ def stream_review_ai_report(
     from .review_service import build_market_review_data
 
     date_str = target_date or latest_trade_date()
-    data = build_market_review_data(date_str, force=False)
+    data = build_market_review_data(date_str, force=False, include_ai_report=False)
     messages = _build_review_ai_messages(date_str, data)
     events = llm.chat_stream(
         messages,

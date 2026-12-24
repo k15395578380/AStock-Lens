@@ -195,7 +195,9 @@ def _compute_sentiment_temp(
     }
 
 
-def build_market_review_data(target_date: str | None = None, force: bool = False) -> dict[str, Any]:
+def build_market_review_data(
+    target_date: str | None = None, force: bool = False, *, include_ai_report: bool = True,
+) -> dict[str, Any]:
     latest_td = latest_trade_date()
     date_str = target_date or latest_td
     phase = market_phase_label()
@@ -210,12 +212,13 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                 out = dict(saved.data)
                 has_6_idx = any(str(x.get("symbol") or "") == "sh000680" for x in (out.get("indices") or []))
                 if has_6_idx or date_str < latest_td:
-                    require_numeric_grounding(saved.ai_text, out)
+                    if include_ai_report:
+                        require_numeric_grounding(saved.ai_text, out)
                     out["ai_report"] = {
                         "content": saved.ai_text or "",
                         "model": saved.ai_model or "",
                         "updated_at": saved.updated_at.strftime("%Y-%m-%d %H:%M:%S") if saved.updated_at else "",
-                    } if saved.ai_text else None
+                    } if include_ai_report and saved.ai_text else None
                     if out.get("prev_turnover_yi") is None:
                         prev_yi = get_prev_day_turnover_fallback(date_str)
                         tot_yi = out.get("total_turnover_yi")
@@ -640,7 +643,7 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                 s.add(row)
             else:
                 row.data = review_payload
-                if row.ai_text:
+                if include_ai_report and row.ai_text:
                     require_numeric_grounding(row.ai_text, review_payload)
                     ai_rep = {
                         "content": row.ai_text,
