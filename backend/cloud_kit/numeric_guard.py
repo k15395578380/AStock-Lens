@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from decimal import Decimal
 from typing import Any
 
@@ -191,7 +192,7 @@ def _decimal(raw: str) -> Decimal:
 def _signed_value(text: str, start: int, number: str, bucket: str) -> Decimal:
     value = _decimal(number)
     if bucket in ("pct", "amount_yi", "shares_yi") and re.search(
-        r"(?:(?<!涨)跌|下降|减少|缩量|流出|净卖|回落|回调|下滑)(?:幅|了|达|约)?\s*$", text[:start]
+        r"(?:(?<!涨)跌|下降|减少|缩量|流出|净卖|回落|回调|下滑)(?:幅|了|达|约)?\s*$", text[max(0, start - 36):start]
     ):
         return -abs(value)
     return value
@@ -250,6 +251,8 @@ def _collect_facts_bucketed(facts: Any):
                 10000 if unit in ("万亿", "万亿元") else 1
             )
             buckets.setdefault(bucket, []).append((value, path))
+    for entries in buckets.values():
+        entries.sort()
     return buckets
 
 
@@ -260,6 +263,7 @@ def verify_numeric_grounding(
     buckets = _collect_facts_bucketed(facts_payload)
     evidence, issues, missing, codes, mismatches = [], [], [], [], []
     for path, key, text in _leaves(draft_text, "output"):
+        line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
         tokens = _tokens(text)
         if _bucket(key) and re.fullmatch(_NUMBER, text):
             tokens = [(re.fullmatch(_NUMBER, text), text, "", _bucket(key))]
@@ -271,8 +275,9 @@ def verify_numeric_grounding(
             value *= scale
             if bucket in ("code", "count", "board", "volume", "lots"):
                 tolerance = Decimal(0)
-            prefix = text[: match.start()]
-            for ref, ref_path in buckets.get(bucket, []):
+            entries = buckets.get(bucket, [])
+            pos = bisect_left(entries, (value,))
+            for ref, ref_path in entries[max(0, pos - 1):pos + 1][::-1]:
                 if value == ref or (value * ref > 0 and abs(value - ref) <= tolerance):
                     evidence.append(
                         {
@@ -286,12 +291,13 @@ def verify_numeric_grounding(
                     break
             else:
                 (codes if bucket == "code" else missing).append(token)
-                line = prefix.count("\n") + 1
-                column = match.start() - prefix.rfind("\n")
+                line = bisect_left(line_starts, match.start() + 1)
+                column = match.start() - line_starts[line - 1] + 1
                 issues.append(f"{path} 第{line}行第{column}列「{token}」缺少同单位事实出处（{bucket}）")
                 for other, entries in buckets.items():
-                    cross = next((p for v, p in entries if v == value), None)
-                    if cross:
+                    pos = bisect_left(entries, (value,))
+                    if pos < len(entries) and entries[pos][0] == value:
+                        cross = entries[pos][1]
                         mismatches.append(
                             {
                                 "token": token,

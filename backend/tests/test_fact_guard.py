@@ -199,6 +199,14 @@ def test_pdf_validates_split_text_before_creating_file():
         browser.assert_not_called()
 
 
+def test_export_api_limits_and_invalid_payload():
+    client = TestClient(app)
+    url = "/api/compliance/numeric-grounding"
+    assert client.post(url, json={"text": "a" * 100_001}).status_code == 413
+    assert client.post(url, json={"text": "ok", "facts": "a" * 4_194_304}).status_code == 413
+    assert client.post(url, json={"text": {}}).status_code == 422
+
+
 def test_export_api_rechecks_edits_against_independent_facts():
     client = TestClient(app)
     url = "/api/compliance/numeric-grounding"

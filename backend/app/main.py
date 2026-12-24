@@ -4,11 +4,13 @@
 """
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -175,8 +177,22 @@ async def numeric_grounding_error(request: Request, exc: NumericGroundingError) 
 
 
 @app.post("/api/compliance/numeric-grounding")
-def api_check_export(payload: dict[str, Any]) -> dict[str, bool]:
-    require_numeric_grounding(payload.get("text"), payload.get("facts"))
+async def api_check_export(request: Request) -> dict[str, bool]:
+    # 先限制整个工作台快照，再解析 JSON；同时覆盖分块上传。
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 4 * 1024 * 1024:
+            raise HTTPException(413, "导出校验数据超过 4 MiB，已阻止导出")
+        body.extend(chunk)
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(422, "无效的导出校验数据") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+        raise HTTPException(422, "缺少待校验的导出文本")
+    if len(payload["text"]) > 100_000:
+        raise HTTPException(413, "待校验文本超过 10 万字符，已阻止导出")
+    await run_in_threadpool(require_numeric_grounding, payload["text"], payload.get("facts"))
     return {"passed": True}
 
 
