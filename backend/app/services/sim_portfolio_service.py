@@ -400,6 +400,23 @@ def lookup_security_quote(raw_code: str) -> dict[str, Any]:
     return q
 
 
+def _validate_account_copy(s: Any, acc: SimAccount, pending_code: str = "") -> None:
+    """与看板一致，账户文案中的证券代码可来自持仓及最近 100 笔交割单。"""
+    held = s.scalars(
+        select(SimPosition.code).where(SimPosition.account_id == acc.id, SimPosition.shares > 0)
+    ).all()
+    recent = s.scalars(
+        select(SimTrade.code)
+        .where(SimTrade.account_id == acc.id)
+        .order_by(desc(SimTrade.id))
+        .limit(99 if pending_code else 100)
+    ).all()
+    require_numeric_grounding(
+        {"account": acc.name, "philosophy": acc.philosophy},
+        {"held_codes": held, "trade_codes": recent, "pending_code": pending_code},
+    )
+
+
 def execute_sim_trade(payload: dict[str, Any]) -> dict[str, Any]:
     """执行模拟买入或卖出（100 股整数倍 + T+1 + 真实手续费 + 调仓理由）。"""
     side = str(payload.get("side") or "BUY").strip().upper()
@@ -434,7 +451,7 @@ def execute_sim_trade(payload: dict[str, Any]) -> dict[str, Any]:
 
     with SessionLocal() as s:
         acc = _get_or_create_default_account(s)
-        require_numeric_grounding({"account": acc.name, "philosophy": acc.philosophy})
+        _validate_account_copy(s, acc, code)
         _refresh_t1_if_needed(s, acc, today_str)
 
         pos = s.execute(
@@ -532,7 +549,7 @@ def update_sim_account(payload: dict[str, Any]) -> dict[str, Any]:
             acc.name = str(payload["name"]).strip()[:80]
         if payload.get("philosophy") is not None:
             acc.philosophy = str(payload["philosophy"]).strip()
-        require_numeric_grounding({"account": acc.name, "philosophy": acc.philosophy})
+        _validate_account_copy(s, acc)
         s.commit()
     return get_portfolio_dashboard()
 

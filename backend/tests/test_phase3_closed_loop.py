@@ -84,6 +84,14 @@ class Phase3ClosedLoopTests(unittest.TestCase):
             self.assertEqual(pos["target_price"], 1750.0)
             self.assertEqual(pos["thesis_status"], "tracking")
 
+            sim_portfolio_service.update_sim_account({"name": "跟踪600519"})
+            second = sim_portfolio_service.execute_sim_trade({
+                "side": "BUY", "code": "600519", "shares": 100, "price": 1500, "reason": "追加观察仓",
+            })
+            self.assertEqual(second["positions"][0]["shares"], 200)
+            with self.assertRaisesRegex(ValueError, "600000"):
+                sim_portfolio_service.update_sim_account({"name": "跟踪600000"})
+
             # 跌破证伪价 1400 -> 首次扫描应触发 P1 告警
             quote_box["df"] = fake_quotes_drop
             res1 = thesis_service.check_and_alert_thesis_triggers(notify=True)
