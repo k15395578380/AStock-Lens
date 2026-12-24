@@ -410,9 +410,16 @@ def compare_sector_baskets(
         cfg["compliance_footer"],
     ])
 
-    require_numeric_grounding(wechat_lines, {"baskets": basket_summaries, "market_total_yi": market_total_yi})
+    comparison = {
+        "spread_pct": spread_v,
+        "recent_gap_5d_pct": recent_gap_5d,
+        "benchmark_pct": hs300_ret,
+        "scissors": scissors,
+    }
+    require_numeric_grounding(wechat_lines, [basket_summaries, comparison, {"market_total_yi": market_total_yi}])
     return clean_json({
         "mode": "pk",
+        "comparison": comparison,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "benchmark_date": bench_date,
         "group_id": target_group["id"],
@@ -747,7 +754,13 @@ def get_single_industry_lens(
         "stocks": core_fins,
     }]
 
-    require_numeric_grounding(wechat_text, {"baskets": single_basket_as_card, "market_total_yi": market_total_yi})
+    require_numeric_grounding(wechat_text, {
+        "baskets": single_basket_as_card,
+        "market_total_yi": market_total_yi,
+        "alpha_5d_delta_pct": alpha_5d_delta,
+        "net_inflow_yi": tot_net_yi if has_net else None,
+        "sub_industries": sub_breakdown,
+    })
     return clean_json({
         "mode": "industry",
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
