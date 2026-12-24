@@ -1018,6 +1018,7 @@ def get_periodic_report_workspace(
         {"indices": idx_pack["indices"], "cross_assets": cross_assets, "attribution": attribution,
          "industries": ind_pack, "macro": macro_snap, "turnover": turnover_summary, "etf": etf_note,
          "calendar": upcoming_cal, "prior": prior_verif, "weekly": weekly_rhythm, "ipo": ipo_digest,
+         "annual_matrix": annual_matrix, "annual_roadmap": annual_roadmap,
          "quarters": annual_quarters, "derived": derived, "style": style_diagnostics, "theses": theses_brief},
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
