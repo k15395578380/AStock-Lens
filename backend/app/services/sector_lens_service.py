@@ -682,7 +682,8 @@ def get_single_industry_lens(
         "median_roe": safe_median([s.get("roe") for s in clean_core], 1),
     }
 
-    net_str = f"主力净流入 {tot_net_yi:+.2f} 亿" if has_net else f"总成交 {tot_amt_yi:.1f} 亿"
+    net_inflow_yi = safe_round(tot_net_yi, 2) if has_net else None
+    net_str = f"主力净流入 {net_inflow_yi:+.2f} 亿" if net_inflow_yi is not None else f"总成交 {tot_amt_yi:.1f} 亿"
     heavyweights = sorted(clean_core, key=lambda x: float(x.get("amount_yi") or 0.0), reverse=True)[:3]
     heavy_str = "、".join(f"{x['name']}({_fmt_opt(x.get('pct'))})" for x in heavyweights) or "--"
     top3_leaders = sorted(clean_core, key=lambda x: x.get("pct") or -999.0, reverse=True)[:3]
@@ -756,9 +757,9 @@ def get_single_industry_lens(
 
     require_numeric_grounding(wechat_text, {
         "baskets": single_basket_as_card,
-        "market_total_yi": market_total_yi,
+        "market_total_yi": safe_round(market_total_yi, 1) if market_total_yi > 0 else None,
         "alpha_5d_delta_pct": alpha_5d_delta,
-        "net_inflow_yi": tot_net_yi if has_net else None,
+        "net_inflow_yi": net_inflow_yi,
         "sub_industries": sub_breakdown,
     })
     return clean_json({
@@ -778,7 +779,7 @@ def get_single_industry_lens(
             "today_pct": today_pct,
             "amount_yi": safe_round(tot_amt_yi, 1),
             "crowding_pct": crowding_pct,
-            "net_inflow_yi": safe_round(tot_net_yi, 2) if has_net else None,
+            "net_inflow_yi": net_inflow_yi,
             "up_count": up_cnt,
             "down_count": down_cnt,
             "persistence": persistence_info,
