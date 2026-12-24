@@ -334,7 +334,10 @@ def get_portfolio_dashboard() -> dict[str, Any]:
         ]
 
         # 对客实盘汇报简报（一键复制发微信）
-        top_pos_str = "、".join(f"{x['name']}({x['weight_pct']}%)" for x in pos_list[:4]) if pos_list else "空仓观望"
+        top_pos_str = "、".join(
+            f"{'代码 ' if x['name'] == x['code'] else ''}{x['name']}({x['weight_pct']}%)"
+            for x in pos_list[:4]
+        ) or "空仓观望"
         recent_t = trade_list[0] if trade_list else None
         recent_str = (
             f"最近调仓：{recent_t['trade_date']} {'买入' if recent_t['side'] == 'BUY' else '卖出'} "
@@ -353,7 +356,9 @@ def get_portfolio_dashboard() -> dict[str, Any]:
             f"（模拟盘坚持公开透明记录，知行合一，盈亏同源，仅供投研交流参考）"
         )
 
+        trade_codes = _trade_codes(s, acc.id)
         require_numeric_grounding(wechat_report, {
+            "trade_codes": trade_codes,
             "cum_pct": cum_pct, "benchmark_pct": bench_pct, "alpha_pct": alpha_pct, "position_pct": pos_pct,
             "positions": pos_list, "trades": [{k: v for k, v in trade.items() if k != "reason"} for trade in trade_list],
         })
@@ -384,6 +389,7 @@ def get_portfolio_dashboard() -> dict[str, Any]:
             },
             "positions": pos_list,
             "trades": trade_list,
+            "trade_codes": trade_codes,
             "nav_curve": nav_curve,
             "wechat_report": wechat_report,
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -400,20 +406,18 @@ def lookup_security_quote(raw_code: str) -> dict[str, Any]:
     return q
 
 
+def _trade_codes(s: Any, account_id: int) -> list[str]:
+    """交易流水展示只取最近 100 笔，代码出处可追溯到同一账户的全部交割单。"""
+    return list(s.scalars(select(SimTrade.code).where(SimTrade.account_id == account_id).distinct()))
+
+
 def _validate_account_copy(s: Any, acc: SimAccount, pending_code: str = "") -> None:
-    """与看板一致，账户文案中的证券代码可来自持仓及最近 100 笔交割单。"""
     held = s.scalars(
         select(SimPosition.code).where(SimPosition.account_id == acc.id, SimPosition.shares > 0)
     ).all()
-    recent = s.scalars(
-        select(SimTrade.code)
-        .where(SimTrade.account_id == acc.id)
-        .order_by(desc(SimTrade.id))
-        .limit(99 if pending_code else 100)
-    ).all()
     require_numeric_grounding(
         {"account": acc.name, "philosophy": acc.philosophy},
-        {"held_codes": held, "trade_codes": recent, "pending_code": pending_code},
+        {"held_codes": held, "trade_codes": _trade_codes(s, acc.id), "pending_code": pending_code},
     )
 
 

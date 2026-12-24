@@ -19,7 +19,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from app.db import Base, Report
+from app.db import Base, Report, SimAccount, SimTrade
 from app.services import (
     client_followup_service,
     scenario_tracker_service,
@@ -106,6 +106,31 @@ class Phase3ClosedLoopTests(unittest.TestCase):
             self.assertEqual(res2["triggered_count"], 1)
             self.assertEqual(res2["newly_alerted_count"], 0)
             self.assertEqual(len(sent_calls), 1)
+
+    def test_old_trade_code_remains_traceable_after_100_newer_orders(self) -> None:
+        sessions = _make_memory_session_factory()
+        with sessions() as db:
+            acc = SimAccount(name="跟踪600519")
+            db.add(acc)
+            db.flush()
+            for code in ["600519"] + ["600000"] * 99:
+                db.add(SimTrade(
+                    account_id=acc.id, code=code, trade_date="2026-12-10", price=10,
+                    shares=100, amount=1000, side="BUY", fee=0,
+                ))
+            db.commit()
+        with (
+            patch.object(sim_portfolio_service, "SessionLocal", sessions),
+            patch.object(sim_portfolio_service, "_fetch_live_quotes", return_value={}),
+            patch.object(sim_portfolio_service, "_fetch_benchmark_point", return_value=(3900, 0.2)),
+        ):
+            result = sim_portfolio_service.execute_sim_trade({
+                "code": "600000", "shares": 100, "price": 10, "reason": "增加持仓",
+            })
+        self.assertEqual(len(result["trades"]), 100)
+        self.assertNotIn("600519", [row["code"] for row in result["trades"]])
+        self.assertIn("600519", result["trade_codes"])
+        self.assertIn("跟踪600519", result["wechat_report"])
 
     def test_module_b_verification_ledger_and_transparency_card(self) -> None:
         mem_session = _make_memory_session_factory()
