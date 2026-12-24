@@ -834,7 +834,10 @@ def save_sector_lens_custom_insight(payload: dict[str, Any]) -> dict[str, Any]:
         industry=industry,
         baskets=baskets,
     )
-    require_numeric_grounding(payload, baskets)
+    require_numeric_grounding(
+        {key: payload.get(key) for key in ("stage_verdict", "key_variables", "watch_signals")},
+        {key: payload.get(key) for key in ("baskets", "comparison", "capital", "scissors", "market_total_yi")},
+    )
     saved = save_sector_insight(
         target_key=target_key,
         bench_date=bench_date,

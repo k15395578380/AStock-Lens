@@ -169,6 +169,35 @@ def test_manual_report_checks_hidden_fields_and_copy_before_db():
         db.assert_not_called()
 
 
+def test_auction_can_be_rechecked_from_response():
+    import pandas as pd
+
+    from app.services import intraday_p2_enhancements as auction
+
+    quotes = pd.DataFrame([
+        {"name": "甲", "open": 103, "pre_close": 100},
+        {"name": "乙", "open": 99, "pre_close": 100},
+    ])
+    with patch.object(auction.cache, "cached", return_value=quotes):
+        result = auction.build_opening_auction_digest(
+            "2026-12-11", None, pd.DataFrame([{"代码": "600519", "名称": "甲"}]),
+            pd.DataFrame([{"name": "银行", "pct": 4.56}]), "09:25",
+        )
+    assert "1/2 家" in result["wechat_brief"]
+    require_numeric_grounding(result["wechat_brief"], result)
+
+
+def test_sector_save_checks_spread_independently_of_draft():
+    from app.services import sector_lens_service as sector
+
+    payload = {"target_key": "pk", "comparison": {"spread_pct": 4.5}, "stage_verdict": "差距4.5%"}
+    with patch.object(sector, "save_sector_insight", return_value={}) as save:
+        sector.save_sector_lens_custom_insight(payload)
+        with pytest.raises(NumericGroundingError):
+            sector.save_sector_lens_custom_insight({**payload, "stage_verdict": "差距4.9%"})
+        save.assert_called_once()
+
+
 def test_rejected_trade_never_opens_transaction():
     from app.services import sim_portfolio_service as sim
 

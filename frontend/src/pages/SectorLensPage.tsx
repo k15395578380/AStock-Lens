@@ -256,12 +256,16 @@ export const SectorLensPage: React.FC = () => {
             benchmark_date: data.benchmark_date,
             period: data.period,
             baskets: data.baskets,
+            comparison: data.comparison,
+            capital: data.capital,
+            scissors: data.chart?.scissors,
+            market_total_yi: data.market_total_yi,
             stage_verdict: nextVerdict,
             key_variables: nextVars,
             watch_signals: nextSigs,
             custom_focus: customFocus,
           }),
-        }).catch(() => {});
+        }).catch(err => message.error(err.message || '保存行业定调失败'));
       }, 800);
     }
   };
