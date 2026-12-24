@@ -169,6 +169,15 @@ def test_manual_report_checks_hidden_fields_and_copy_before_db():
         db.assert_not_called()
 
 
+def test_rejected_trade_never_opens_transaction():
+    from app.services import sim_portfolio_service as sim
+
+    with patch.object(sim, "_fetch_live_quotes", return_value={}), patch.object(sim, "SessionLocal") as db:
+        with pytest.raises(NumericGroundingError, match="9%"):
+            sim.execute_sim_trade({"code": "600519", "price": 1500, "shares": 100, "reason": "上涨9%"})
+        db.assert_not_called()
+
+
 def test_dispatch_and_direct_transports_block_before_side_effects():
     with patch.object(notifier, "get_notify_config") as config, patch.object(notifier, "_record_log") as log:
         for send in (

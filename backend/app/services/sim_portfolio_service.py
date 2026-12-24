@@ -427,9 +427,14 @@ def execute_sim_trade(payload: dict[str, Any]) -> dict[str, Any]:
     today_str = datetime.now().strftime("%Y-%m-%d")
     amount = round(price * shares, 2)
     fee = _calc_fee(code, side, amount)
+    require_numeric_grounding(
+        {"name": sec_name, "reason": reason},
+        {"code": code, "price": price, "shares": shares, "amount": amount},
+    )
 
     with SessionLocal() as s:
         acc = _get_or_create_default_account(s)
+        require_numeric_grounding({"account": acc.name, "philosophy": acc.philosophy})
         _refresh_t1_if_needed(s, acc, today_str)
 
         pos = s.execute(
@@ -527,6 +532,7 @@ def update_sim_account(payload: dict[str, Any]) -> dict[str, Any]:
             acc.name = str(payload["name"]).strip()[:80]
         if payload.get("philosophy") is not None:
             acc.philosophy = str(payload["philosophy"]).strip()
+        require_numeric_grounding({"account": acc.name, "philosophy": acc.philosophy})
         s.commit()
     return get_portfolio_dashboard()
 
@@ -548,5 +554,6 @@ def reset_sim_account(payload: dict[str, Any] | None = None) -> dict[str, Any]:
             acc.name = str(p["name"]).strip()[:80]
         if p.get("philosophy"):
             acc.philosophy = str(p["philosophy"]).strip()
+        require_numeric_grounding({"account": acc.name, "philosophy": acc.philosophy})
         s.commit()
     return get_portfolio_dashboard()
