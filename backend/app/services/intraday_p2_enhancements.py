@@ -240,7 +240,15 @@ def build_opening_auction_digest(
         + "• 观察锚点：早盘前 30 分钟重点观察量能配合度，高开方向勿盲目追高，留意回踩分时均线承接力。"
     )
 
-    require_numeric_grounding(wechat_brief, {"indices": open_indices, "prev_zt_open_avg_pct": prev_zt_open_avg})
+    auction_facts = {
+        "open_indices": open_indices,
+        "prev_zt_open_avg_pct": prev_zt_open_avg,
+        "sample_count": prev_zt_total,
+        "high_open_count": prev_zt_high_open_cnt,
+        "top_auction_leaders": top_auction_leaders,
+        "top_industries": top_inds,
+    }
+    require_numeric_grounding(wechat_brief, auction_facts)
     is_morning_window = "09:20" <= str(latest_hhmm or "") <= "10:05"
     return {
         "available": len(open_indices) > 0,
@@ -248,9 +256,7 @@ def build_opening_auction_digest(
         "is_morning_window": is_morning_window,
         "tone_tag": tone_tag,
         "tone_color": tone_color,
-        "open_indices": open_indices,
-        "prev_zt_open_avg_pct": prev_zt_open_avg,
+        **auction_facts,
         "prev_zt_high_open_ratio": f"{prev_zt_high_open_cnt}/{prev_zt_total}" if prev_zt_total else "--",
-        "top_auction_leaders": top_auction_leaders,
         "wechat_brief": wechat_brief,
     }
