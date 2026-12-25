@@ -1,0 +1,256 @@
+/* AStock Lens Pro Light High-Contrast Trading Terminal Theme (护眼高对比浅色专业看盘终端) */
+.astock-terminal {
+  --term-bg: #eef2f6;
+  --term-panel: #ffffff;
+  --term-panel-elevated: #f8fafc;
+  --term-border: #cbd5e1;
+  --term-border-strong: #2563eb;
+  --term-text: #0f172a;
+  --term-text-muted: #475569;
+  --term-accent: #1d4ed8;
+  --term-accent-soft: #eff6ff;
+  --term-up: #d91e2a;
+  --term-up-bg: #fff1f2;
+  --term-down: #008a5e;
+  --term-down-bg: #ecfdf5;
+
+  background: var(--term-bg);
+  color: var(--term-text);
+  min-height: calc(100vh - 56px);
+  margin: -16px;
+  padding: 12px 14px 20px;
+  font-size: 14px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.astock-terminal .term-mono {
+  font-family: "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.astock-terminal .term-panel {
+  background: var(--term-panel);
+  border: 1px solid var(--term-border);
+  border-radius: 8px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+  overflow: hidden;
+}
+
+.astock-terminal .term-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.2px;
+  color: #0f172a;
+}
+
+/* 顶部行情跑马灯与心跳条 */
+.astock-terminal .term-topbar {
+  background: #ffffff;
+  border: 1px solid var(--term-border);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+  position: relative;
+  overflow: hidden;
+}
+
+.astock-terminal .term-countdown-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 3px;
+  background: linear-gradient(90deg, var(--term-accent), var(--term-up));
+  transition: width 0.95s linear;
+}
+
+/* 真实三栏盯盘工作区（适度加宽左右栏以容纳大字号高对比显示） */
+.astock-terminal .term-grid-3col {
+  display: grid;
+  grid-template-columns: 335px minmax(0, 1fr) 375px;
+  gap: 12px;
+  align-items: start;
+}
+
+@media (max-width: 1360px) {
+  .astock-terminal .term-grid-3col {
+    grid-template-columns: 300px minmax(0, 1fr) 340px;
+  }
+}
+
+@media (max-width: 1080px) {
+  .astock-terminal .term-grid-3col {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* 实时心跳脉搏动画 */
+@keyframes termPulseDot {
+  0% { box-shadow: 0 0 0 0 rgba(217, 30, 42, 0.7); }
+  70% { box-shadow: 0 0 0 8px rgba(217, 30, 42, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(217, 30, 42, 0); }
+}
+
+.astock-terminal .term-live-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--term-up);
+  display: inline-block;
+  animation: termPulseDot 1.6s infinite;
+}
+
+.astock-terminal .term-live-dot.paused {
+  background: #94a3b8;
+  animation: none;
+}
+
+/* 报价跳动闪烁反馈（浅色高对比看盘刺激感） */
+@keyframes tickFlashUp {
+  0% { background-color: rgba(217, 30, 42, 0.24); }
+  100% { background-color: transparent; }
+}
+
+@keyframes tickFlashDown {
+  0% { background-color: rgba(0, 138, 94, 0.22); }
+  100% { background-color: transparent; }
+}
+
+.astock-terminal .term-flash-up {
+  animation: tickFlashUp 0.95s ease-out;
+}
+
+.astock-terminal .term-flash-down {
+  animation: tickFlashDown 0.95s ease-out;
+}
+
+/* 左侧自选行（高对比大字号） */
+.astock-terminal .term-watch-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 74px 76px;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  border-bottom: 1px solid #e2e8f0;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.astock-terminal .term-watch-row:hover {
+  background: #f1f5f9;
+}
+
+.astock-terminal .term-watch-row.active {
+  background: #eff6ff;
+  border-left: 4px solid var(--term-accent);
+  padding-left: 8px;
+}
+
+/* 指数卡片 */
+.astock-terminal .term-index-chip {
+  padding: 6px 11px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+  min-width: 132px;
+}
+
+.astock-terminal .term-index-chip:hover {
+  border-color: var(--term-accent);
+  background: #f1f5f9;
+}
+
+.astock-terminal .term-index-chip.active {
+  border: 2px solid var(--term-accent);
+  background: #eff6ff;
+  padding: 5px 10px;
+}
+
+/* 盘口异动行 */
+.astock-terminal .term-tape-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #e2e8f0;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.astock-terminal .term-tape-row:hover {
+  background: #f1f5f9;
+}
+
+/* 多空博弈张力条 */
+.astock-terminal .term-tug-track {
+  height: 9px;
+  border-radius: 5px;
+  background: #e2e8f0;
+  overflow: hidden;
+  display: flex;
+}
+
+/* 滚动条浅色高对比定制 */
+.astock-terminal ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.astock-terminal ::-webkit-scrollbar-track {
+  background: #f1f5f9;
+}
+.astock-terminal ::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 3px;
+}
+.astock-terminal ::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Ant Design 浅色高对比终端增强（仅作用于 .astock-terminal 内部） */
+.astock-terminal .ant-tabs-nav {
+  margin-bottom: 10px !important;
+}
+
+.astock-terminal .ant-tabs-tab {
+  color: #475569 !important;
+  padding: 8px 12px !important;
+  font-size: 14px !important;
+  font-weight: 600 !important;
+}
+
+.astock-terminal .ant-tabs-tab-active .ant-tabs-tab-btn {
+  color: var(--term-accent) !important;
+  font-weight: 800 !important;
+}
+
+.astock-terminal .ant-tabs-ink-bar {
+  background: var(--term-accent) !important;
+  height: 3px !important;
+}
+
+.astock-terminal .ant-table-thead > tr > th {
+  background: #f8fafc !important;
+  color: #334155 !important;
+  font-size: 13px !important;
+  font-weight: 700 !important;
+  padding: 8px 10px !important;
+}
+
+.astock-terminal .ant-table-tbody > tr > td {
+  padding: 8px 10px !important;
+  font-size: 13.5px !important;
+  color: #0f172a !important;
+}
+
+.astock-terminal .ant-table-tbody > tr:hover > td {
+  background: #f1f5f9 !important;
+}

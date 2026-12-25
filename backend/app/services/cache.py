@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import atexit
+import concurrent.futures
 import logging
 import pickle
 import sqlite3
@@ -31,6 +32,7 @@ MAX_ENTRY_BYTES = 512 * 1024  # 单条压缩上限 512KB，防止超大表膨胀
 _AUTO_GC_EVERY = 50
 
 _mem: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+_swr_written_at: dict[str, float] = {}
 _mem_lock = threading.Lock()
 _locks: dict[str, threading.Lock] = {}
 _glock = threading.Lock()
@@ -38,6 +40,7 @@ _stats_lock = threading.Lock()
 _hits_mem = 0
 _hits_disk = 0
 _misses = 0
+_hits_swr = 0
 _writes_since_gc = 0
 
 _db_write_lock = threading.Lock()
@@ -154,6 +157,7 @@ def set(key: str, val: Any, ttl: float) -> None:  # noqa: A001
     with _mem_lock:
         _mem[key] = (exp, val)
         _mem.move_to_end(key)
+        _swr_written_at[key] = now
         while len(_mem) > MAX_MEM_ITEMS:
             _mem.popitem(last=False)
     try:
@@ -240,9 +244,10 @@ def cached(
     stale_on_error: bool = True,
     force_refresh: bool = False,
     valid: Callable[[Any], bool] | None = None,
+    allow_stale: bool = False,
 ) -> Any:
     if not force_refresh:
-        v = get(key)
+        v = get(key, allow_stale=allow_stale)
         if v is not None and (valid is None or valid(v)):
             return v
     with _glock:
@@ -269,6 +274,89 @@ def cached(
         return v
 
 
+def cached_swr(
+    key: str,
+    ttl: float,
+    stale_ttl: float,
+    fn: Callable[[], Any],
+    stale_on_error: bool = True,
+    force_refresh: bool = False,
+    valid: Callable[[Any], bool] | None = None,
+) -> Any:
+    """SWR 变体：
+
+    - 新鲜（< ttl）：直接返回；
+    - 陈旧（< stale_ttl）：返回旧值，同时后台 single-flight 触发一次 fn 刷新（不阻塞读）；
+    - 完全过期或无值 / force_refresh：同步等待 fn（带锁去重）。
+
+    陈旧值后台刷新采用模块级 single-flight：同一 key 同时只有一个在途线程，重复调用复用同一 future。
+    """
+    global _hits_swr
+    if not force_refresh:
+        v = get(key, allow_stale=True)
+        if v is not None and (valid is None or valid(v)):
+            with _mem_lock:
+                written_at = _swr_written_at.get(key)
+            if written_at is not None:
+                age = time.time() - written_at
+                if age < ttl:
+                    return v
+                if age < stale_ttl:
+                    with _stats_lock:
+                        _hits_swr += 1
+                    _swr_refresh_singleflight(key, fn, ttl, stale_on_error, valid)
+                    return v
+    return cached(
+        key,
+        ttl=ttl,
+        fn=fn,
+        stale_on_error=stale_on_error,
+        force_refresh=force_refresh,
+        valid=valid,
+    )
+
+
+_swr_bg = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="swr-bg")
+_swr_inflight: dict[str, "concurrent.futures.Future"] = {}
+_swr_inflight_lock = threading.Lock()
+
+
+def _swr_refresh_singleflight(key: str, fn: Callable[[], Any], ttl: float,
+                             stale_on_error: bool, valid: Callable[[Any], bool] | None) -> None:
+    """后台 single-flight 刷新：同 key 同时只有一个在途，失败静默（下次读会再次触发）。"""
+    with _swr_inflight_lock:
+        fut = _swr_inflight.get(key)
+        if fut is not None:
+            return
+        fut = _swr_bg.submit(
+            lambda: cached(key, ttl=ttl, fn=fn, stale_on_error=stale_on_error, force_refresh=True, valid=valid)
+        )
+        _swr_inflight[key] = fut
+
+        def _cleanup(_f):
+            with _swr_inflight_lock:
+                if _swr_inflight.get(key) is _f:
+                    _swr_inflight.pop(key, None)
+            try:
+                _f.result()
+            except Exception:
+                # 刷新失败：保留旧值（stale 直出已成功返回），下次陈旧读会再触发
+                pass
+
+        fut.add_done_callback(_cleanup)
+
+
+def flush_writes() -> None:
+    """测试/进程退出用：等待在途后台 SWR 刷新完成，保证落盘一致。"""
+    with _swr_inflight_lock:
+        futures = list(_swr_inflight.values())
+    for fut in futures:
+        try:
+            fut.result(timeout=5.0)
+        except Exception:
+            pass
+
+
 def stats() -> dict[str, Any]:
     """返回 L1 内存与 L2 SQLite 缓存精确运行指标。"""
     now = time.time()
@@ -276,6 +364,7 @@ def stats() -> dict[str, Any]:
         mem_cnt = len(_mem)
     with _stats_lock:
         hm, hd, ms = _hits_mem, _hits_disk, _misses
+        hs = _hits_swr
     tot_req = hm + hd + ms
     hit_rate = round((hm + hd) / tot_req * 100.0, 1) if tot_req > 0 else 0.0
     disk_rows = 0
@@ -303,6 +392,7 @@ def stats() -> dict[str, Any]:
         "wal_kb": wal_kb,
         "hits_mem": hm,
         "hits_disk": hd,
+        "hits_swr": hs,
         "misses": ms,
         "hit_rate_pct": hit_rate,
     }

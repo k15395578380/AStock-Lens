@@ -1,20 +1,26 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
-import { ConfigProvider, Layout, Menu, Segmented, Space, Spin, Tag, Typography } from 'antd';
+import { Button, ConfigProvider, Input, Layout, Menu, Modal, Segmented, Space, Spin, Tag, Typography, message } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import {
   AimOutlined,
   CalendarOutlined,
   CompassOutlined,
   DashboardOutlined,
+  FireOutlined,
   FundProjectionScreenOutlined,
   LineChartOutlined,
+  LockOutlined,
+  LogoutOutlined,
   RadarChartOutlined,
   SettingOutlined,
   SoundOutlined,
 } from '@ant-design/icons';
 import { BrowserRouter, useLocation, useNavigate } from 'react-router-dom';
-import { apiFetch } from './api';
+import { apiFetch, invalidateApiCache } from './api';
+import { DailyOpsBar } from './components/DailyOpsBar';
 import { PageErrorBoundary } from './components/PageErrorBoundary';
+import { AccessModeProvider, useAccessMode } from './utils/accessMode';
+import { getRecommendedDailyPath } from './utils/dailyOpsStore';
 
 type PageLoader = () => Promise<{ default: React.ComponentType<any> }>;
 
@@ -36,14 +42,16 @@ function withChunkRetry(loader: PageLoader, delays = [350, 900]): PageLoader {
 }
 
 const PAGE_LOADERS: Record<string, PageLoader> = {
+  '/client-watch': () => import('./pages/ClientWatchPage').then((m) => ({ default: m.ClientWatchPage })),
   '/morning-brief': () => import('./pages/MorningBriefPage').then((m) => ({ default: m.MorningBriefPage })),
   '/intraday-cockpit': () => import('./pages/IntradayCockpitPage').then((m) => ({ default: m.IntradayCockpitPage })),
   '/review': () => import('./pages/ReviewPage').then((m) => ({ default: m.ReviewPage })),
+  '/ipo-radar': () => import('./pages/IpoRadarPage').then((m) => ({ default: m.IpoRadarPage })),
+  '/etf-heat': () => import('./pages/EtfHeatPage').then((m) => ({ default: m.EtfHeatPage })),
   '/periodic-reports': () => import('./pages/PeriodicReportPage').then((m) => ({ default: m.PeriodicReportPage })),
   '/sim-portfolio': () => import('./pages/SimPortfolioPage').then((m) => ({ default: m.SimPortfolioPage })),
   '/sector-lens': () => import('./pages/SectorLensPage').then((m) => ({ default: m.SectorLensPage })),
   '/stock-research': () => import('./pages/StockResearchPage').then((m) => ({ default: m.StockResearchPage })),
-  '/ipo-radar': () => import('./pages/IpoRadarPage').then((m) => ({ default: m.IpoRadarPage })),
   '/settings': () => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
 };
 
@@ -53,11 +61,11 @@ function createLazyPage(path: string): React.LazyExoticComponent<React.Component
 }
 
 const PAGE_COMPONENTS: Record<string, React.LazyExoticComponent<React.ComponentType<any>>> = Object.fromEntries(
-  Object.keys(PAGE_LOADERS).map((p) => [p, createLazyPage(p)])
+  Object.keys(PAGE_LOADERS).map((p) => [p, createLazyPage(p)]),
 );
 
 const PREFETCH_MAP: Record<string, () => Promise<any>> = Object.fromEntries(
-  Object.entries(PAGE_LOADERS).map(([p, loader]) => [p, () => loader().catch(() => {})])
+  Object.entries(PAGE_LOADERS).map(([p, loader]) => [p, () => loader().catch(() => {})]),
 );
 
 interface WorkbenchTab {
@@ -76,20 +84,20 @@ interface WorkbenchGroup {
   tabs: WorkbenchTab[];
 }
 
-// Phase 2：9 页收口为 3 大高频工作台，100% 兼容原有 9 条路由与全部功能
-const WORKBENCHES: WorkbenchGroup[] = [
+// 主理人工作台（极简聚焦版）：盘前/盘中/盘后出稿 + 打新雷达 + 个股/行业透视 + 系统设置（已隐藏低频周期研报与模拟盘）
+const ADVISOR_WORKBENCHES: WorkbenchGroup[] = [
   {
     key: 'daily',
-    label: '每日实战台',
-    icon: <DashboardOutlined />,
-    defaultPath: '/review',
+    label: '对客出稿',
+    icon: <SoundOutlined />,
+    defaultPath: getRecommendedDailyPath(),
     tabs: [
       {
         path: '/morning-brief',
         label: '盘前速递',
         icon: <SoundOutlined />,
-        title: '盘前速递（对客）',
-        subtitle: '隔夜外盘 · 精选催化 · 微信长卡',
+        title: '盘前对客工作台',
+        subtitle: '隔夜外盘 · 精选催化 · 微信长卡出稿',
       },
       {
         path: '/intraday-cockpit',
@@ -101,18 +109,25 @@ const WORKBENCHES: WorkbenchGroup[] = [
       {
         path: '/review',
         label: '盘后复盘',
-        icon: <DashboardOutlined />,
+        icon: <CompassOutlined />,
         title: '盘后复盘与辅助写作',
-        subtitle: '量能情绪 · 梯队催化 · 宽基ETF',
+        subtitle: '量能情绪 · 梯队催化 · 宽基ETF资金观察',
       },
     ],
   },
   {
     key: 'research',
-    label: '深度投研台',
+    label: '深度投研',
     icon: <FundProjectionScreenOutlined />,
     defaultPath: '/stock-research',
     tabs: [
+      {
+        path: '/ipo-radar',
+        label: '打新雷达',
+        icon: <CalendarOutlined />,
+        title: '每周打新雷达',
+        subtitle: 'A股/北交所 · 可转债 · 港股IPO · 自动推送',
+      },
       {
         path: '/stock-research',
         label: '个股估值',
@@ -127,35 +142,14 @@ const WORKBENCHES: WorkbenchGroup[] = [
         title: '行业与主题透视镜',
         subtitle: '多篮子 PK · 单行业深潜 · 多模板长图',
       },
-      {
-        path: '/periodic-reports',
-        label: '周期研报',
-        icon: <CompassOutlined />,
-        title: '周期战略研报（周/月/年）',
-        subtitle: '谁涨谁跌 · 为什么 · 看什么 · 操作思路',
-      },
     ],
   },
   {
     key: 'ops',
-    label: '资产与系统',
-    icon: <CalendarOutlined />,
-    defaultPath: '/ipo-radar',
+    label: '系统与资产',
+    icon: <SettingOutlined />,
+    defaultPath: '/settings',
     tabs: [
-      {
-        path: '/ipo-radar',
-        label: '打新雷达',
-        icon: <CalendarOutlined />,
-        title: '每周打新雷达',
-        subtitle: 'A股/北交所 · 可转债 · 港股IPO · 自动推送',
-      },
-      {
-        path: '/sim-portfolio',
-        label: '模拟盘',
-        icon: <LineChartOutlined />,
-        title: '知行合一 · 公开模拟盘',
-        subtitle: '实时净值曲线 · A股T+1撮合 · 调仓理由留痕',
-      },
       {
         path: '/settings',
         label: '系统设置',
@@ -167,8 +161,74 @@ const WORKBENCHES: WorkbenchGroup[] = [
   },
 ];
 
-const ALL_TABS: WorkbenchTab[] = WORKBENCHES.flatMap((w) => w.tabs);
-const TAB_BY_PATH: Record<string, WorkbenchTab> = Object.fromEntries(ALL_TABS.map((t) => [t.path, t]));
+// 客户看盘端（云端对客默认视图，免登录）：纯看盘与自助投研，无出稿与系统设置
+const CLIENT_WORKBENCHES: WorkbenchGroup[] = [
+  {
+    key: 'daily',
+    label: '私享看盘',
+    icon: <AimOutlined />,
+    defaultPath: '/client-watch',
+    tabs: [
+      {
+        path: '/client-watch',
+        label: '看盘大厅',
+        icon: <DashboardOutlined />,
+        title: '私享实时看盘大厅',
+        subtitle: '核心指数温度 · 自选持仓盯盘与本地隐私盈亏 · 行业热力与7×24电报',
+      },
+      {
+        path: '/intraday-cockpit',
+        label: '深度盘口',
+        icon: <AimOutlined />,
+        title: '盘中分时与五维情绪',
+        subtitle: 'SSE 实时分时 · 五维情绪指标 · 盘中量能节奏',
+      },
+      {
+        path: '/review',
+        label: '盘后复盘',
+        icon: <CompassOutlined />,
+        title: '盘后大盘复盘',
+        subtitle: '量能情绪 · 涨跌梯队 · 宽基ETF资金观察',
+      },
+      {
+        path: '/ipo-radar',
+        label: '打新测算',
+        icon: <CalendarOutlined />,
+        title: '每周打新与北交测算',
+        subtitle: 'A股/北交所 · 可转债排期 · 冻资效率计算器',
+      },
+      {
+        path: '/etf-heat',
+        label: 'ETF热度',
+        icon: <FireOutlined />,
+        title: 'ETF 资产热度表',
+        subtitle: '8大类资金温度 · 21只头部ETF · 扣费历史轮动测算与防凑巧体检',
+      },
+    ],
+  },
+  {
+    key: 'research',
+    label: '自助投研',
+    icon: <FundProjectionScreenOutlined />,
+    defaultPath: '/stock-research',
+    tabs: [
+      {
+        path: '/stock-research',
+        label: '个股估值',
+        icon: <RadarChartOutlined />,
+        title: 'A+H 个股估值透视',
+        subtitle: '分行业估值范式 · 历史分位 · 白盒财务体检',
+      },
+      {
+        path: '/sector-lens',
+        label: '行业透视',
+        icon: <FundProjectionScreenOutlined />,
+        title: '行业与主题透视镜',
+        subtitle: '多篮子横向对比 · 单行业资金与估值深潜',
+      },
+    ],
+  },
+];
 
 const { Header, Sider, Content, Footer } = Layout;
 const { Text } = Typography;
@@ -176,19 +236,58 @@ const { Text } = Typography;
 const MainShell: React.FC = () => {
   const location = useLocation();
   const navigate = useNavigate();
-  const [collapsed, setCollapsed] = useState(false);
-  const [health, setHealth] = useState<any>(null);
+  const {
+    deployMode,
+    serverRole,
+    isClientView,
+    canSwitchPreview,
+    setPreviewClient,
+    loginAdvisor,
+    logoutAdvisor,
+  } = useAccessMode();
 
-  const matchedTab = ALL_TABS.find((t) => location.pathname.startsWith(t.path));
-  const activeTab = matchedTab || ALL_TABS[2];
+  const [collapsed, setCollapsed] = useState(false);
+  const [largeFont, setLargeFont] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.localStorage.getItem('astock_large_font_v1') === '1';
+  });
+  const [health, setHealth] = useState<any>(null);
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [loginToken, setLoginToken] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackText, setFeedbackText] = useState('');
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+  const [feedbackListOpen, setFeedbackListOpen] = useState(false);
+  const [feedbackItems, setFeedbackItems] = useState<any[]>([]);
+
+  const toggleLargeFont = () => {
+    setLargeFont((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('astock_large_font_v1', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      message.success(next ? '已开启大字护眼模式' : '已切回标准字号');
+      return next;
+    });
+  };
+
+  const workbenches = isClientView ? CLIENT_WORKBENCHES : ADVISOR_WORKBENCHES;
+  const allTabs = workbenches.flatMap((w) => w.tabs);
+  const tabByPath = Object.fromEntries(allTabs.map((t) => [t.path, t]));
+
+  const matchedTab = allTabs.find((t) => location.pathname.startsWith(t.path));
+  const activeTab = matchedTab || allTabs[0];
   const activeWorkbench =
-    WORKBENCHES.find((w) => w.tabs.some((t) => t.path === activeTab.path)) || WORKBENCHES[0];
+    workbenches.find((w) => w.tabs.some((t) => t.path === activeTab.path)) || workbenches[0];
 
   const [remountVersions, setRemountVersions] = useState<Record<string, number>>({});
 
   useEffect(() => {
     if (!matchedTab) {
-      navigate('/review', { replace: true });
+      navigate(isClientView ? '/client-watch' : getRecommendedDailyPath(), { replace: true });
       return;
     }
     const raf = window.requestAnimationFrame(() => {
@@ -215,14 +314,64 @@ const MainShell: React.FC = () => {
 
   const bumpRemount = (path: string) => {
     if (PAGE_LOADERS[path]) {
-      // 重建 React.lazy 实例，避免复用上一次失败后被 React 永久缓存的 rejected Promise
       PAGE_COMPONENTS[path] = createLazyPage(path);
     }
     setRemountVersions((prev) => ({ ...prev, [path]: (prev[path] || 0) + 1 }));
   };
 
+  const handleAdvisorLogin = async () => {
+    const token = loginToken.trim();
+    if (!token) {
+      message.warning('请输入主理人口令');
+      return;
+    }
+    setLoginBusy(true);
+    try {
+      await loginAdvisor(token);
+      message.success('已解锁主理人工作台');
+      setLoginOpen(false);
+      setLoginToken('');
+    } catch (err: any) {
+      message.error(err?.message || '主理人身份验证失败');
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const submitFeedback = async () => {
+    const text = feedbackText.trim();
+    if (!text) {
+      message.warning('请先填写体验建议');
+      return;
+    }
+    setFeedbackBusy(true);
+    try {
+      const res: any = await apiFetch('/api/client/feedback', {
+        method: 'POST',
+        body: JSON.stringify({ text, page: location.pathname }),
+      });
+      if (!res?.ok) throw new Error('提交失败');
+      message.success('感谢建议，主理人会逐条查看');
+      setFeedbackText('');
+      setFeedbackOpen(false);
+    } catch {
+      message.error('提交失败，请稍后再试');
+    } finally {
+      setFeedbackBusy(false);
+    }
+  };
+
+  const loadFeedback = async () => {
+    try {
+      const res: any = await apiFetch('/api/advisor/feedback');
+      setFeedbackItems(Array.isArray(res?.items) ? res.items : []);
+    } catch {
+      setFeedbackItems([]);
+    }
+  };
+
   return (
-    <Layout style={{ minHeight: '100vh', background: '#F4F6FA' }}>
+    <Layout style={{ minHeight: '100vh', background: '#F4F6FA' }} className={largeFont ? 'astock-large-font' : undefined}>
       <Sider
         className="astock-sider"
         collapsible
@@ -241,7 +390,7 @@ const MainShell: React.FC = () => {
             cursor: 'pointer',
             userSelect: 'none',
           }}
-          onClick={() => navigate('/review')}
+          onClick={() => navigate(activeWorkbench.defaultPath)}
         >
           <span
             style={{
@@ -260,7 +409,7 @@ const MainShell: React.FC = () => {
                 AStock Lens
               </span>
               <span style={{ color: 'rgba(212, 180, 106, 0.8)', fontSize: 10.5, letterSpacing: 1.1, marginTop: 2 }}>
-                三工作台 · PRO
+                {isClientView ? '私享看盘端 · 护眼版' : '主理人工作台 · PRO'}
               </span>
             </div>
           )}
@@ -271,12 +420,12 @@ const MainShell: React.FC = () => {
           mode="inline"
           selectedKeys={[activeWorkbench.key]}
           onClick={({ key }) => {
-            const target = WORKBENCHES.find((w) => w.key === key);
+            const target = workbenches.find((w) => w.key === key);
             if (target) {
               navigate(target.tabs.some((t) => t.path === activeTab.path) ? activeTab.path : target.defaultPath);
             }
           }}
-          items={WORKBENCHES.map((wb) => ({
+          items={workbenches.map((wb) => ({
             key: wb.key,
             icon: wb.icon,
             label: <span onMouseEnter={() => prefetchWorkbench(wb)}>{wb.label}</span>,
@@ -286,7 +435,7 @@ const MainShell: React.FC = () => {
         {!collapsed && (
           <div style={{ padding: '14px 16px', marginTop: 'auto', opacity: 0.72 }}>
             <div style={{ fontSize: 11, color: 'rgba(248,250,252,0.55)', marginBottom: 6 }}>
-              当前工作台直达
+              {isClientView ? '功能直达' : '当前工作台直达'}
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               {activeWorkbench.tabs.map((t) => {
@@ -329,7 +478,7 @@ const MainShell: React.FC = () => {
         >
           <Space size={14} align="center" wrap={false}>
             <Segmented
-              key={activeWorkbench.key}
+              key={`${isClientView ? 'client' : 'advisor'}_${activeWorkbench.key}`}
               value={activeTab.path}
               onChange={(val) => navigate(String(val))}
               options={activeWorkbench.tabs.map((t) => ({
@@ -346,64 +495,48 @@ const MainShell: React.FC = () => {
             </Text>
           </Space>
 
-          <Space size={10}>
-            {health?.market && (
-              <>
-                <Tag
-                  bordered={false}
-                  style={{
-                    marginInlineEnd: 0,
-                    padding: '2px 10px',
-                    borderRadius: 999,
-                    fontWeight: 500,
-                    background: health.market.is_market_open ? 'rgba(16, 185, 129, 0.12)' : '#F1F5F9',
-                    color: health.market.is_market_open ? '#047857' : '#475569',
-                  }}
-                >
-                  {health.market.is_market_open && <span className="astock-live-dot" />}
-                  {health.market.status_label}
-                </Tag>
-                <Text
-                  className="financial-num"
-                  style={{
-                    fontSize: 12.5,
-                    color: '#475569',
-                    background: '#F8FAFC',
-                    border: '1px solid rgba(15, 23, 42, 0.07)',
-                    borderRadius: 999,
-                    padding: '2px 10px',
-                    lineHeight: '20px',
-                  }}
-                >
-                  基准日 {health.market.benchmark_date}
-                </Text>
-              </>
+          <Space size={10} wrap>
+            {canSwitchPreview && (
+              <Button
+                size="small"
+                icon={isClientView ? <LockOutlined /> : <EyeOutlined2 />}
+                type={isClientView ? 'primary' : 'default'}
+                ghost={isClientView}
+                onClick={() => {
+                  const next = !isClientView;
+                  setPreviewClient(next);
+                  navigate(next ? '/client-watch' : getRecommendedDailyPath(), { replace: true });
+                }}
+              >
+                {isClientView ? '切回主理人台' : '客户看盘端'}
+              </Button>
             )}
-            <Tag
-              bordered={false}
-              style={{
-                cursor: 'pointer',
-                marginInlineEnd: 0,
-                padding: '2px 10px',
-                borderRadius: 999,
-                fontWeight: 500,
-                background:
-                  health === null
-                    ? '#F1F5F9'
-                    : health.ai_configured
-                      ? 'rgba(29, 78, 216, 0.1)'
-                      : 'rgba(217, 119, 6, 0.12)',
-                color:
-                  health === null ? '#64748B' : health.ai_configured ? '#1D4ED8' : '#B45309',
-              }}
-              onClick={() => navigate('/settings')}
+            {deployMode === 'cloud' && serverRole === 'client' && (
+              <Button
+                size="small"
+                icon={<LockOutlined />}
+                type="primary"
+                onClick={() => setLoginOpen(true)}
+              >
+                主理人入口
+              </Button>
+            )}
+            {deployMode === 'cloud' && serverRole === 'advisor' && (
+              <Button
+                size="small"
+                icon={<LogoutOutlined />}
+                onClick={() => logoutAdvisor()}
+              >
+                退出主理人
+              </Button>
+            )}
+            <Button
+              size="small"
+              onClick={toggleLargeFont}
             >
-              {health === null
-                ? '状态检测中...'
-                : health.ai_configured
-                  ? '● AI 引擎就绪'
-                  : '点击配置 AI Key'}
-            </Tag>
+              {largeFont ? '标准字号' : '大字护眼'}
+            </Button>
+            {!isClientView && <DailyOpsBar />}
           </Space>
         </Header>
 
@@ -411,7 +544,7 @@ const MainShell: React.FC = () => {
           {(() => {
             const path = activeTab.path;
             const PageComp = PAGE_COMPONENTS[path];
-            const tab = TAB_BY_PATH[path];
+            const tab = tabByPath[path];
             if (!PageComp || !tab) return null;
             return (
               <div key={path} className="astock-page-stage">
@@ -432,12 +565,132 @@ const MainShell: React.FC = () => {
         </Content>
 
         <Footer style={{ textAlign: 'center', color: '#94A3B8', fontSize: 12, padding: '16px 24px', background: 'transparent' }}>
-          AStock Lens 投研与对客内容工作台 · 本工具数据与分析仅供投研参考，不构成任何投资建议
+          <span>
+            {isClientView
+              ? 'AStock Lens 私享看盘与投研观察 · 本平台数据与图表仅供信息参考，不构成任何投资建议'
+              : 'AStock Lens 投研与对客内容工作台 · 本工具数据与分析仅供投研参考，不构成任何投资建议'}
+          </span>
+          {deployMode === 'cloud' && serverRole === 'client' && (
+            <Button
+              type="link"
+              size="small"
+              icon={<LockOutlined />}
+              style={{ fontSize: 11.5, color: '#94A3B8', marginLeft: 8 }}
+              onClick={() => setLoginOpen(true)}
+            >
+              主理人入口
+            </Button>
+          )}
+          {deployMode === 'cloud' && serverRole === 'client' && (
+            <Button
+              type="link"
+              size="small"
+              style={{ fontSize: 11.5, color: '#94A3B8', marginLeft: 8 }}
+              onClick={() => setFeedbackOpen(true)}
+            >
+              体验建议
+            </Button>
+          )}
+          {!isClientView && (
+            <Button
+              type="link"
+              size="small"
+              style={{ fontSize: 11.5, color: '#94A3B8', marginLeft: 8 }}
+              onClick={() => {
+                setFeedbackListOpen(true);
+                loadFeedback();
+              }}
+            >
+              客户建议
+            </Button>
+          )}
         </Footer>
       </Layout>
+
+      <Modal
+        open={loginOpen}
+        title="主理人身份验证"
+        okText="解锁工作台"
+        cancelText="取消"
+        confirmLoading={loginBusy}
+        onOk={handleAdvisorLogin}
+        onCancel={() => {
+          setLoginOpen(false);
+          setLoginToken('');
+        }}
+        width={380}
+      >
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <Text type="secondary" style={{ fontSize: 12.5 }}>
+            输入云端环境变量 <code>ASTOCK_ADVISOR_TOKEN</code> 即可解锁对客长文、话术库、运营闭环与系统设置。
+          </Text>
+          <Input.Password
+            placeholder="请输入主理人口令"
+            value={loginToken}
+            onChange={(e) => setLoginToken(e.target.value)}
+            onPressEnter={handleAdvisorLogin}
+            autoFocus
+          />
+        </Space>
+      </Modal>
+
+      <Modal
+        open={feedbackOpen}
+        title="体验建议"
+        okText="提交"
+        cancelText="取消"
+        confirmLoading={feedbackBusy}
+        onOk={submitFeedback}
+        onCancel={() => setFeedbackOpen(false)}
+        width={420}
+      >
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <Text type="secondary" style={{ fontSize: 12.5 }}>
+            使用中遇到任何问题或改进想法都可以写在这里，主理人会逐条查看。
+          </Text>
+          <Input.TextArea
+            rows={4}
+            maxLength={500}
+            showCount
+            placeholder="例如：看盘大厅希望加一个自选股涨跌幅排序…"
+            value={feedbackText}
+            onChange={(e) => setFeedbackText(e.target.value)}
+            autoFocus
+          />
+        </Space>
+      </Modal>
+
+      <Modal
+        open={feedbackListOpen}
+        title={`客户体验建议（${feedbackItems.length}）`}
+        footer={null}
+        onCancel={() => setFeedbackListOpen(false)}
+        width={560}
+      >
+        {feedbackItems.length === 0 ? (
+          <Text type="secondary" style={{ fontSize: 13 }}>
+            暂无客户反馈。
+          </Text>
+        ) : (
+          <Space direction="vertical" size={8} style={{ width: '100%' }}>
+            {feedbackItems.map((it: any, i: number) => (
+              <div key={i} style={{ fontSize: 13, lineHeight: 1.7, borderBottom: '1px solid #f1f5f9', paddingBottom: 8 }}>
+                <div style={{ color: '#94A3B8', fontSize: 11.5 }}>
+                  {it.ts} · {it.page || '未记录页面'}
+                </div>
+                {it.text}
+              </div>
+            ))}
+          </Space>
+        )}
+      </Modal>
     </Layout>
   );
 };
+
+const EyeOutlined2 = () => {
+  return <span>👁</span>;
+}
 
 export const App: React.FC = () => {
   return (
@@ -471,9 +724,11 @@ export const App: React.FC = () => {
         },
       }}
     >
-      <BrowserRouter>
-        <MainShell />
-      </BrowserRouter>
+      <AccessModeProvider>
+        <BrowserRouter>
+          <MainShell />
+        </BrowserRouter>
+      </AccessModeProvider>
     </ConfigProvider>
   );
 };

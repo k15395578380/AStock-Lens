@@ -130,8 +130,17 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+from .access_control import (
+    ADVISOR_COOKIE_NAME,
+    AccessControlMiddleware,
+    access_summary,
+    get_request_role,
+    is_cloud_mode,
+    verify_advisor_token,
+)
 from .tenant import TenantContextMiddleware
 
+app.add_middleware(AccessControlMiddleware)
 app.add_middleware(TenantContextMiddleware)
 app.add_middleware(
     CORSMiddleware,
@@ -167,15 +176,266 @@ class NotifyTestPayload(BaseModel):
 
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
-    ncfg = notifier.get_notify_config(masked=True)
-    return {
+    role = get_request_role()
+    res: dict[str, Any] = {
         "ok": True,
         "version": "5.0.0",
         "market": market_phase_label(),
-        "ai_configured": llm.available(),
-        "notify_configured": bool(ncfg["feishu"].get("enabled") or ncfg["email"].get("enabled")),
-        "in_dnd": notifier.is_in_dnd(),
+        "access": access_summary(role),
     }
+    if role == "advisor":
+        ncfg = notifier.get_notify_config(masked=True)
+        res["ai_configured"] = llm.available()
+        res["notify_configured"] = bool(ncfg["feishu"].get("enabled") or ncfg["email"].get("enabled"))
+        res["in_dnd"] = notifier.is_in_dnd()
+    else:
+        res["ai_configured"] = False
+        res["notify_configured"] = False
+        res["in_dnd"] = False
+    return res
+
+
+@app.get("/api/access/me")
+def api_access_me() -> dict[str, Any]:
+    return {"ok": True, **access_summary()}
+
+
+@app.post("/api/access/advisor-login")
+def api_advisor_login(payload: dict[str, Any], response: Response) -> dict[str, Any]:
+    token = str((payload or {}).get("token") or "").strip()
+    if not is_cloud_mode():
+        return {"ok": True, **access_summary("advisor")}
+    if not verify_advisor_token(token):
+        raise HTTPException(status_code=401, detail="主理人口令不正确")
+    response.set_cookie(
+        key=ADVISOR_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=7 * 24 * 3600,
+        path="/",
+    )
+    return {"ok": True, **access_summary("advisor")}
+
+
+@app.post("/api/access/advisor-logout")
+def api_advisor_logout(response: Response) -> dict[str, Any]:
+    response.delete_cookie(ADVISOR_COOKIE_NAME, path="/")
+    next_role = "client" if is_cloud_mode() else "advisor"
+    return {"ok": True, **access_summary(next_role)}
+
+
+@app.get("/api/client/quotes")
+def api_client_batch_quotes(
+    codes: str = Query(..., description="逗号分隔的 6 位 A 股/ETF 代码，最多 30 只"),
+) -> dict[str, Any]:
+    """客户看盘大厅高速批量实时行情接口（腾讯极速源 + 短缓存防并发穿透）。"""
+    from .services.client_watch_service import fetch_batch_quotes_Snapshot
+
+    return fetch_batch_quotes_Snapshot(codes, ttl_open=5.0)
+
+
+@app.get("/api/client/quotes/stream")
+def api_client_quotes_stream(
+    codes: str = Query(..., description="逗号分隔的 6 位 A 股/ETF 代码，最多 30 只"),
+    interval_sec: float = Query(default=3.0, ge=1.5, le=15.0, description="盘中推送间隔秒数"),
+):
+    """客户看盘自选股秒级 SSE 增量行情推送（首帧 snapshot 全量，后续仅推变动 delta，失败前端自动回退轮询）。"""
+    from .services.client_watch_service import stream_watchlist_quotes_sse
+
+    gen = stream_watchlist_quotes_sse(codes=codes, interval_open_sec=interval_sec)
+    return StreamingResponse(
+        gen,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@app.get("/api/client/watchlist")
+def api_get_client_watchlist() -> dict[str, Any]:
+    """读取服务端持久化的看盘自选股、持仓成本与价格预警配置。"""
+    from .services.client_watch_service import get_persisted_watchlist
+
+    return get_persisted_watchlist()
+
+
+@app.post("/api/client/watchlist")
+def api_save_client_watchlist(payload: dict[str, Any]) -> dict[str, Any]:
+    """保存或首次迁移看盘自选股、持仓成本与价格预警配置至服务端 SQLite。"""
+    from .services.client_watch_service import save_persisted_watchlist
+
+    body = payload if isinstance(payload, dict) else {}
+    return save_persisted_watchlist(
+        body.get("items") or [],
+        migrate_only=bool(body.get("migrate_only", False)),
+    )
+
+
+@app.get("/api/client/watchlist/enrichment")
+def api_client_watchlist_enrichment(
+    codes: str = Query(default="", description="逗号分隔的 6 位 A 股代码，留空则读取当前自选池"),
+) -> dict[str, Any]:
+    """零外网批量读取自选池的双轴研判徽章、安全垫预警带与近5日龙虎榜记录。"""
+    from .services.client_watch_service import get_persisted_watchlist, get_watchlist_enrichment
+
+    target_codes = codes.strip()
+    if not target_codes:
+        wl = get_persisted_watchlist().get("items") or []
+        target_codes = ",".join(str(x.get("code") or "") for x in wl if x.get("code"))
+    return get_watchlist_enrichment(target_codes)
+
+
+@app.post("/api/client/watchlist/apply-alert")
+def api_client_watchlist_apply_alert(payload: dict[str, Any]) -> dict[str, Any]:
+    """一键将投研测算的安全垫观察带写入自选股预警。"""
+    from .services.client_watch_service import apply_watchlist_alert
+
+    body = payload if isinstance(payload, dict) else {}
+    try:
+        return apply_watchlist_alert(
+            code=str(body.get("code") or ""),
+            high_line=float(body.get("high_line") or 0),
+            low_line=float(body.get("low_line") or 0),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/client/tape-radar")
+def api_client_tape_radar(
+    force: bool = Query(default=False, description="强制刷新盘口情绪周期与异动雷达"),
+) -> dict[str, Any]:
+    """客户看盘端盘中盘口异动雷达（零 AI 消耗、纯本地白盒统计）。"""
+    from .services.tape_radar_service import get_tape_sentiment_radar
+
+    return get_tape_sentiment_radar(force=force)
+
+
+@app.get("/api/client/smart-money")
+def api_client_smart_money(
+    force: bool = Query(default=False, description="强制刷新"),
+) -> dict[str, Any]:
+    """客户看盘端主力/杠杆资金温度计（零 AI 消耗）。"""
+    from .services.tape_radar_service import build_smart_money_resonance
+
+    return build_smart_money_resonance()
+
+
+@app.get("/api/client/continuity-brief")
+def api_client_continuity_brief(
+    force: bool = Query(default=False, description="强制刷新"),
+) -> dict[str, Any]:
+    """客户看盘端连续性简报（今日盘面定调与自选相关事件）。"""
+    from .services.client_continuity_service import get_client_continuity_brief
+
+    return get_client_continuity_brief(force=force)
+
+
+@app.get("/api/client/kline")
+def api_client_kline(
+    symbol: str = Query(..., description="6位代码或带交易所前缀代码"),
+    is_index: bool = Query(default=False, description="是否为指数"),
+    period: str = Query(default="day", description="K线周期: day / week / month"),
+    days: int = Query(default=90, ge=20, le=240, description="返回K线根数"),
+) -> dict[str, Any]:
+    """客户看盘终端高速多周期K线（日K/周K/月K）+ MA5/10/20/60 + 短长微三维白盒诊断（零 AI 成本）。"""
+    from .services.client_kline_service import get_client_kline
+
+    try:
+        return get_client_kline(symbol=symbol, is_index=is_index, days=days, period=period)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"加载多周期K线失败：{exc}") from exc
+
+
+@app.get("/api/client/panorama")
+def api_client_panorama(
+    force: bool = Query(default=False, description="强制刷新宏观、外盘、宽基ETF与同花顺产业全景"),
+) -> dict[str, Any]:
+    """宏观罗盘 × 全球外盘 × 宽基ETF长线资金 × 同花顺一/二级产业全景（对客只读、零 AI 成本）。"""
+    from .services.client_panorama_service import get_client_panorama
+
+    try:
+        return get_client_panorama(force=force)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"加载全维度全景指挥台失败：{exc}") from exc
+
+
+@app.get("/api/client/screener")
+def api_client_screener(
+    preset: str = Query(default="", description="预设策略: main_up / limit_surge / pullback / high_turnover / turnover_top"),
+    keyword: str = Query(default="", description="代码或股票简称模糊过滤"),
+    board: str = Query(default="all", description="板块过滤: all / main / cyb / kcb / bse"),
+    min_pct: float | None = Query(default=None, description="最小涨跌幅(%)"),
+    max_pct: float | None = Query(default=None, description="最大涨跌幅(%)"),
+    min_amount_yi: float | None = Query(default=None, ge=0, description="最小成交额(亿元)"),
+    min_turnover: float | None = Query(default=None, ge=0, description="最小换手率(%)"),
+    min_amp: float | None = Query(default=None, ge=0, description="最小振幅(%)"),
+    exclude_st: bool = Query(default=True, description="是否排除 ST/退市股"),
+    sort_by: str = Query(default="amount_yi", description="排序字段: amount_yi / pct / turnover / amplitude_pct / vol_ratio"),
+    limit: int = Query(default=30, ge=1, le=80),
+) -> dict[str, Any]:
+    """客户看盘端实时异动选股筛选接口（零 AI 消耗、全只读、多源容错）。"""
+    from .services.client_screener_service import screen_a_share_stocks
+
+    return screen_a_share_stocks(
+        preset=preset,
+        keyword=keyword,
+        board=board,
+        min_pct=min_pct,
+        max_pct=max_pct,
+        min_amount_yi=min_amount_yi,
+        min_turnover=min_turnover,
+        min_amp=min_amp,
+        exclude_st=exclude_st,
+        sort_by=sort_by,
+        limit=limit,
+    )
+
+
+@app.get("/api/client/telemetry")
+def api_get_client_telemetry(days: int = Query(default=14, ge=1, le=30)) -> dict[str, Any]:
+    """读取本地看盘依赖度统计（每日打开次数、预警触发次数、停留时长、自选数量，零外传）。"""
+    from .services.client_watch_service import get_watch_telemetry_summary
+
+    return get_watch_telemetry_summary(days=days)
+
+
+@app.post("/api/client/feedback")
+def api_post_client_feedback(payload: dict[str, Any]) -> dict[str, Any]:
+    """客户体验建议收集：写入服务端 settings（按日去重、上限 500 条 FIFO），主理人端可查。"""
+    from .services.client_feedback_service import record_client_feedback
+
+    body = payload if isinstance(payload, dict) else {}
+    text = str(body.get("text") or "").strip()
+    if not text or len(text) > 500:
+        raise HTTPException(status_code=400, detail="反馈内容为空或超过 500 字")
+    return record_client_feedback(text, page=str(body.get("page") or "")[:64])
+
+
+@app.get("/api/advisor/feedback")
+def api_get_advisor_feedback() -> dict[str, Any]:
+    """主理人端读取客户体验建议列表（云模式下对客户看盘端 403）。"""
+    from .services.client_feedback_service import list_client_feedback
+
+    return list_client_feedback()
+
+
+@app.post("/api/client/telemetry")
+def api_post_client_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
+    """上报本地看盘依赖度埋点事件（page_open / alert_triggered / dwell）。"""
+    from .services.client_watch_service import record_watch_telemetry
+
+    body = payload if isinstance(payload, dict) else {}
+    return record_watch_telemetry(
+        str(body.get("event") or ""),
+        dwell_sec=int(body.get("dwell_sec") or 0),
+        watchlist_count=body.get("watchlist_count") if isinstance(body.get("watchlist_count"), int) else None,
+        alert_count=int(body.get("alert_count") or 1),
+    )
 
 
 @app.post("/api/compliance/check-headline")
@@ -1391,6 +1651,55 @@ def api_ipo_radar_send_push(payload: dict[str, Any] | None = None) -> dict[str, 
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=f"打新周报推送未成功：{res.get('dispatch')}")
     return res
+
+
+# ---------- ETF 资产热度表与多因子轮动回测 ----------
+@app.get("/api/etf-heat")
+def api_get_etf_heat(
+    lookback_days: int = Query(default=20, ge=10, le=40, description="动量/热度回看交易日（10–40）"),
+    window: str = Query(default="1y", description="回测窗口：1y / 3y"),
+    mode: str = Query(default="top2_defense", description="轮动模式：top1 / top2 / top2_defense"),
+    fee_bps: float = Query(default=3.0, ge=0.0, le=50.0, description="单边佣金(万分之几，默认3.0=万3)"),
+    min_fee_yuan: float = Query(default=5.0, ge=0.0, le=50.0, description="单笔最低起收佣金(元，默认5.0)"),
+    capital_wan: float = Query(default=10.0, ge=1.0, le=10000.0, description="模拟投入本金(万元，默认10.0)"),
+    rebalance_days: int = Query(default=1, ge=1, le=20, description="调仓检查间隔(交易日)"),
+    force: bool = Query(default=False, description="是否跳过缓存强制刷新实盘行情"),
+) -> dict[str, Any]:
+    from .services.etf_heat_service import get_etf_heat_workspace
+
+    try:
+        return get_etf_heat_workspace(
+            lookback_days=lookback_days,
+            window=window,
+            mode=mode,
+            fee_bps=fee_bps,
+            min_fee_yuan=min_fee_yuan,
+            capital_wan=capital_wan,
+            rebalance_days=rebalance_days,
+            force=force,
+        )
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"加载 ETF 资产热度表失败：{e}") from e
+
+
+@app.post("/api/etf-heat/backtest")
+def api_post_etf_heat_backtest(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.etf_heat_service import get_etf_heat_workspace
+
+    p = payload or {}
+    try:
+        return get_etf_heat_workspace(
+            lookback_days=int(p.get("lookback_days", 20)),
+            window=str(p.get("window", "1y")),
+            mode=str(p.get("mode", "top2_defense")),
+            fee_bps=float(p.get("fee_bps", 3.0)),
+            min_fee_yuan=float(p.get("min_fee_yuan", 5.0)),
+            capital_wan=float(p.get("capital_wan", 10.0)),
+            rebalance_days=int(p.get("rebalance_days", 1)),
+            force=bool(p.get("force", False)),
+        )
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"ETF 资产热度回测计算失败：{e}") from e
 
 
 # ---------- 知行合一 · 公开模拟盘 ----------
