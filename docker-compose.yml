@@ -1,29 +1,28 @@
-# 预留云服务器部署配置（本机日常使用无需启动 Docker，直接双击 start.command 即可）
+# 云端部署配置（默认开启对客看盘端 + 主理人登录隔离；本机日常使用直接双击 start.command 即可）
+# 体验期单 VPS 轻量部署：纯 SQLite（业务库 + 行情库均落 ./data），客户并发低，省一个容器与口令管理。
+# 客户数上 20 并发瓶颈出现时再切 PostgreSQL（见 CLOUD_DEPLOY.md）。
 services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: astock
-      POSTGRES_PASSWORD: change_me_in_prod
-      POSTGRES_DB: astock_lens
-      TZ: Asia/Shanghai
-    volumes:
-      - pg_data:/var/lib/postgresql/data
-
   astock-lens:
     build: .
     restart: unless-stopped
-    depends_on:
-      - postgres
+    # 只绑定本机回环，公网一律走 Nginx/Caddy 反代 + TLS
     ports:
-      - "8686:8686"
+      - "127.0.0.1:8686:8686"
     environment:
       ASTOCK_HOST: "0.0.0.0"
       ASTOCK_PORT: "8686"
-      ASTOCK_DATABASE_URL: "postgresql+psycopg://astock:change_me_in_prod@postgres:5432/astock_lens"
+      ASTOCK_DEPLOY_MODE: "cloud"
+      # 不设 ASTOCK_DATABASE_URL → 默认 SQLite /app/data/app.db（随卷持久化）
+      ASTOCK_ADVISOR_TOKEN: "${ASTOCK_ADVISOR_TOKEN:?请在 .env 中设置 ASTOCK_ADVISOR_TOKEN（openssl rand -hex 24）}"
     volumes:
       - ./data:/app/data
-
-volumes:
-  pg_data:
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 8686), 3); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
