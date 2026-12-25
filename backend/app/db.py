@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import (JSON, Column, DateTime, Float, Integer, String, Text,
                         UniqueConstraint, create_engine, event, inspect, select)
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from .config import DATABASE_URL
@@ -447,6 +448,7 @@ def init_db() -> None:
 _SETTINGS_MISSING = object()
 _SETTINGS_CACHE_TTL_SEC = 60.0
 _settings_cache_lock = __import__("threading").RLock()
+_settings_write_lock = __import__("threading").RLock()
 _settings_cache: dict[str, tuple[float, Any]] = {}
 
 
@@ -497,14 +499,26 @@ def set_setting(key: str, value: Any) -> None:
     from .tenant import scoped_setting_key
 
     eff_key = scoped_setting_key(key)
-    with SessionLocal() as s:
-        row = s.get(Setting, eff_key)
-        data = json.dumps(value, ensure_ascii=False)
-        if row is None:
-            s.add(Setting(key=eff_key, value=data))
-        else:
-            row.value = data
-        s.commit()
+    with _settings_write_lock:
+        with SessionLocal() as s:
+            row = s.get(Setting, eff_key)
+            data = json.dumps(value, ensure_ascii=False)
+            if row is None:
+                try:
+                    s.add(Setting(key=eff_key, value=data))
+                    s.commit()
+                except IntegrityError:
+                    # 并发首插冲突：回滚后改为更新，彻底消除 UNIQUE constraint failed
+                    s.rollback()
+                    row = s.get(Setting, eff_key)
+                    if row is None:
+                        s.add(Setting(key=eff_key, value=data))
+                    else:
+                        row.value = data
+                    s.commit()
+            else:
+                row.value = data
+                s.commit()
     with _settings_cache_lock:
         _settings_cache[eff_key] = (__import__("time").monotonic() + _SETTINGS_CACHE_TTL_SEC, _clone_setting_value(value))
 
