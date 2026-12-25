@@ -1,0 +1,50 @@
+name: Bug 工单
+description: 故障、算错数、数据异常先建此工单，再开分支修复
+title: "[Bug] "
+labels: ["bug", "agent-task"]
+body:
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 现象（错在哪）
+      placeholder: 例：某ETF份额显示骤降97.6%，页面仍给出看多结论
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现（日期、页面、输入、数据来源与口径）
+      placeholder: |
+        日期：
+        页面/接口：
+        数据源：
+        期望 vs 实际：
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 修 bug 先交能复现的失败测试（红），修完转绿，两份输出贴 PR
+      placeholder: |
+        - [ ] 复现测试修复前失败、修复后通过
+        - [ ] 同类入口逐个排查并在 PR 列明
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: 执行智能体
+      placeholder: 待派
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: 严重度
+      options:
+        - Blocker 算错数/误导结论
+        - Major 功能不可用
+        - Minor 显示/体验问题
+    validations:
+      required: true

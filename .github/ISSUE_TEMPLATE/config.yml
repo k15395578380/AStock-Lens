@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 智能体协作流程
+    url: https://github.com/k15395578380/AStock-Lens/blob/main/docs/AGENT_WORKFLOW.md
+    about: 先建工单、再开分支、提交标注作者、合并前 tai 评审

@@ -1,0 +1,58 @@
+name: 智能体任务工单
+description: 功能、改造、文档等一切改动先建此工单，再开分支干活
+title: "[任务] "
+labels: ["agent-task"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标（做完是什么样）
+      description: 一句话说清交付物，不写过程
+      placeholder: 例：ETF份额单日骤降超90%时，页面熔断不出结论并标明异常源
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 范围（改什么 / 不改什么）
+      placeholder: |
+        改：backend/...、frontend/...
+        不改：数据源口径、现有页面布局
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准（可判定）
+      description: 写能跑的测试、能对的数字、能看的页面，不写“优化一下”
+      placeholder: |
+        - [ ] 跑通 tests/test_xxx.py，结果贴 PR
+        - [ ] 用 2026-12-20 数据复现，页面显示熔断提示
+    validations:
+      required: true
+  - type: textarea
+    id: redlines
+    attributes:
+      label: 红线（绝不能碰）
+      placeholder: 例：不换数据源、不降质检阈值、不动 tai 维护的生产配置
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: 执行智能体
+      description: dakang / devin / pi / codex / monk-coding / gemini，未定填“待派”
+      placeholder: 待派
+    validations:
+      required: true
+  - type: dropdown
+    id: priority
+    attributes:
+      label: 优先级（数据真实 > 证伪 > UI）
+      options:
+        - P0 数据真实/算错数
+        - P1 证伪闭环
+        - P2 功能
+        - P3 UI/体验
+    validations:
+      required: true
