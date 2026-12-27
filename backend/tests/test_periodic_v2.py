@@ -280,6 +280,16 @@ def test_stage3_versioned_snapshot_custom_protection_and_early_etag_304():
         r_304 = client.get("/api/periodic-reports?granularity=weekly&end_date=2026-01-16", headers={"If-None-Match": etag})
         assert r_304.status_code == 304
 
+    # 部署新工作台校验逻辑后，旧版本的 ETag 必须触发完整响应。
+    with patch.object(periodic_report_service, "WORKSPACE_VERSION", "v5"):
+        old_etag, _ = periodic_report_service.get_periodic_etag_hint(end_date="2026-01-16")
+    assert old_etag
+    r_updated = client.get("/api/periodic-reports?granularity=weekly&end_date=2026-01-16",
+                           headers={"If-None-Match": old_etag})
+    assert r_updated.status_code == 200
+    assert r_updated.headers["etag"] == etag
+    assert r_updated.json()["report"]["source_mode"] == "custom"
+
 
 def test_stage3_holiday_week_scheduler_boundary():
     """阶段 3：节假日周（周五休市、周四为最后交易日）定时周报与自然周期边界 100% 统一。"""

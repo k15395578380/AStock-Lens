@@ -227,6 +227,68 @@ def test_periodic_stream_rejects_before_partial_output_or_save():
         save.assert_not_called()
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["sync", "sse"])
+@pytest.mark.parametrize("protected", [False, True], ids=["saved-ai", "protected-cache"])
+@pytest.mark.parametrize("supported", [False, True], ids=["stale", "grounded"])
+def test_periodic_generation_revalidates_fingerprint_cache(stream, protected, supported):
+    from app.services import periodic_report_service as periodic
+
+    ctx = {
+        "g_key": "weekly",
+        "key_date": "2026-12-11",
+        "bounds": {"review_start": "2026-12-07", "review_end": "2026-12-11"},
+        "ai_fingerprint": "test",
+        "fact_hash": "test-fact",
+        "facts": {"pct": 7.49},
+        "ws": {"materials": {"items": [{"ai_distilled": True, "digest": "ROE 8%"}]}},
+        "sys_prompt": "",
+        "user_content": "",
+        "prior_verif": {},
+        "cfg": {},
+    }
+    parsed = {"review": {"headline": "ROE 7.49%"}}
+    cached_headline = "ROE 7.5%" if supported else "ROE 8%"
+    cached = {
+        "source_mode": "ai",
+        "ai_fingerprint": "test",
+        "review": {"headline": cached_headline},
+        "wechat_outreach": {"broadcast": cached_headline},
+        "grounding": {"passed": True},
+        "model": "cached",
+    }
+    row = Mock(data={"source_mode": "custom"} if protected else cached, updated_at=None)
+    with (
+        patch.object(periodic, "SessionLocal") as db,
+        patch.object(periodic.cache, "get", return_value=cached) as protected_cache,
+        patch.object(periodic, "_prepare_ai_inputs", return_value=ctx),
+        patch.object(periodic.llm, "available", return_value=True),
+        patch.object(periodic.llm, "chat_json", return_value=(parsed, "fresh")) as chat_json,
+        patch.object(periodic.llm, "chat_stream", return_value=iter([("delta", json.dumps(parsed))])) as chat_stream,
+        patch.object(periodic, "_normalize_ai_narrative", return_value=(parsed, {})),
+        patch.object(periodic, "_assemble_wechat_copy", return_value="ROE 7.49%"),
+        patch.object(periodic, "_persist_ai_report") as save,
+        patch.object(periodic, "_list_periodic_history", return_value=[]),
+    ):
+        db.return_value.__enter__.return_value.execute.return_value.scalar_one_or_none.return_value = row
+        if stream:
+            output = "".join(periodic.stream_periodic_ai_report())
+            assert "event: error" not in output
+            result = json.loads(output.rsplit("event: result\ndata: ", 1)[1])
+        else:
+            result = periodic.generate_periodic_ai_report()
+        assert result["cached"] is supported
+        assert result["report"]["review"]["headline"] == (cached_headline if supported else "ROE 7.49%")
+        if protected:
+            protected_cache.assert_called_once_with("periodic:protected:test")
+        if supported:
+            chat_json.assert_not_called()
+            chat_stream.assert_not_called()
+            save.assert_not_called()
+        else:
+            (chat_stream if stream else chat_json).assert_called_once()
+            save.assert_called_once()
+
+
 def test_sector_rejects_placeholder_morning_sources():
     from app.services import sector_lens_ai_service as sector
 
@@ -292,11 +354,11 @@ def test_partial_edit_cannot_overwrite_hidden_periodic_sections():
         assert row.data == previous
 
 
-@pytest.mark.parametrize("figure, expected_ai", [("7%", True), ("99%", False)])
+@pytest.mark.parametrize("figure, expected_ai", [("7.490%", True), ("7.5%", False), ("99%", False)])
 def test_periodic_ai_digest_must_ground_numbers_in_original(figure, expected_ai):
     from app.services import periodic_materials_service as materials
 
-    original = "公司营收增长7%。" + "业务经营稳定，风险仍需观察。" * 120
+    original = "公司营收增长7.49%。" + "业务经营稳定，风险仍需观察。" * 120
     digest = f"公司营收增长{figure}。" + "结合公开业绩和风险因素继续观察。" * 5
     with (
         patch.object(materials, "get_period_materials", return_value={"items": []}),
@@ -307,14 +369,16 @@ def test_periodic_ai_digest_must_ground_numbers_in_original(figure, expected_ai)
         result = materials.add_period_material("weekly", "2026-12-11", content=original)
     assert result["item"]["ai_distilled"] == expected_ai
     sources = materials.material_numeric_sources(result["materials"])
-    require_numeric_grounding("公司营收增长7%", sources)
-    with pytest.raises(NumericGroundingError, match="99%"):
-        require_numeric_grounding("公司营收增长99%", sources)
+    require_numeric_grounding("公司营收增长7.5%", sources)
+    for unsupported in ("8%", "99%"):
+        with pytest.raises(NumericGroundingError, match=unsupported):
+            require_numeric_grounding(f"公司营收增长{unsupported}", sources)
 
 
-def test_old_ai_digest_cannot_supply_numeric_evidence():
+@pytest.mark.parametrize("verified", [{}, {"numeric_verified": True}], ids=["unverified", "legacy-verified"])
+def test_old_ai_digest_cannot_supply_numeric_evidence(verified):
     from app.services.periodic_materials_service import material_numeric_sources
 
-    materials = {"items": [{"digest": "营收增长99%", "ai_distilled": True}]}
-    with pytest.raises(NumericGroundingError, match="99%"):
-        require_numeric_grounding("营收增长99%", material_numeric_sources(materials))
+    materials = {"items": [{"digest": "营收增长7.5%", "ai_distilled": True, **verified}]}
+    with pytest.raises(NumericGroundingError, match="8%"):
+        require_numeric_grounding("营收增长8%", material_numeric_sources(materials))
