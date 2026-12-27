@@ -69,7 +69,7 @@ log = logging.getLogger(__name__)
 
 PERIODIC_CFG_KEY = "periodic_report_config_v1"
 PERIODIC_SCHEMA_VERSION = "v3"
-WORKSPACE_VERSION = "v5"
+WORKSPACE_VERSION = "v6"  # 数字核验规则变更时，同时使工作台缓存和前置 ETag 失效。
 AI_PROMPT_VERSION = "jianwei-3"
 DEFAULT_PERIODIC_CONFIG: dict[str, Any] = {
     "card_title": "见微",
@@ -1835,10 +1835,12 @@ def _check_cached_ai_report(ctx: dict[str, Any], force: bool) -> dict[str, Any] 
             "advice": pdata.get("advice") or {},
         }
         outreach = pdata.get("wechat_outreach") or _build_default_wechat_outreach(g_key, bounds, narrative_stub)
-        grounding = require_numeric_grounding(
+        grounding = verify_numeric_grounding(
             [narrative_stub, outreach, pdata.get("wechat_copy"), pdata.get("reasoning_brief")],
             _periodic_sources(ctx),
         )
+        if not grounding["passed"]:
+            return None
         return clean_json({
             "ok": True,
             "cached": True,
@@ -2108,11 +2110,7 @@ def stream_periodic_ai_report(
         yield _sse_event("error", {"detail": f"事实包构建失败：{e}"})
         return
 
-    try:
-        cached_res = _check_cached_ai_report(ctx, force=force)
-    except NumericGroundingError as exc:
-        yield _sse_event("error", {"detail": str(exc)})
-        return
+    cached_res = _check_cached_ai_report(ctx, force=force)
     if cached_res is not None:
         cached_res["elapsed_sec"] = round(time.perf_counter() - t0, 2)
         yield _sse_event("stage", {"stage": "done", "label": "命中同事实指纹缓存，秒级恢复"})

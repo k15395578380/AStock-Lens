@@ -267,9 +267,9 @@ def _collect_facts_bucketed(facts: Any):
 
 
 def verify_numeric_grounding(
-    draft_text: Any, facts_payload: Any, *, tolerance_pct: float = 0
+    draft_text: Any, facts_payload: Any, *, tolerance_pct: float = 0, allow_rounding: bool = True
 ) -> dict[str, Any]:
-    """只允许同单位事实路径与显示精度内的四舍五入，按出现位置保留全部问题。"""
+    """按同单位事实核验数字；作为下游出处的中间文本可禁用舍入。"""
     buckets = _collect_facts_bucketed(facts_payload)
     evidence, issues, missing, codes, mismatches = [], [], [], [], []
     for path, key, text in _leaves(draft_text, "output"):
@@ -283,7 +283,7 @@ def verify_numeric_grounding(
             scale = 10000 if unit in ("万亿", "万亿元") else 1
             tolerance = Decimal("0.5").scaleb(value.as_tuple().exponent) * scale
             value *= scale
-            if bucket in ("code", "count", "board", "volume", "lots"):
+            if not allow_rounding or bucket in ("code", "count", "board", "volume", "lots"):
                 tolerance = Decimal(0)
             entries = buckets.get(bucket, [])
             pos = bisect_left(entries, (value,))

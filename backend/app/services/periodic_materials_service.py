@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 MATERIALS_SETTING_PREFIX = "periodic_materials_v2:"
 MAX_MATERIALS_PER_PERIOD = 8
 MAX_DIGEST_CHARS = 1400
+MATERIAL_NUMERIC_VERIFICATION_VERSION = 2
 
 # 三周期彻底分家：独立专栏眉标与副标签（一级眉标克制专业，真正放大展示的是动态观点主标题）
 PERIODIC_SECTION_SCHEMAS: dict[str, dict[str, dict[str, str]]] = {
@@ -205,7 +206,7 @@ def _distill_material_digest(title: str, clean_text: str, granularity: str) -> t
                         "content": (
                             "你是买方投研助理。请把输入的券商研报或会议纪要脱水为 450~700 字的高密度投研摘要，"
                             "严格分三段输出：①核心判断与边际变化；②关键硬数据/盈利预测/景气指标（保留具体数字与口径）；"
-                            "③主要分歧或风险点。禁止客套话，禁止编造原文没有的数字。"
+                            "③主要分歧或风险点。禁止客套话，禁止编造数字或对原文数字舍入。"
                         ),
                     },
                     {"role": "user", "content": f"【素材标题】：{title}\n\n【正文节选】：\n{excerpt}"},
@@ -217,7 +218,7 @@ def _distill_material_digest(title: str, clean_text: str, granularity: str) -> t
                 cache_ttl=3600.0,
             )
             candidate = (digest or "").strip()[:MAX_DIGEST_CHARS]
-            if len(candidate) >= 60 and verify_numeric_grounding(candidate, excerpt)["passed"]:
+            if len(candidate) >= 60 and verify_numeric_grounding(candidate, excerpt, allow_rounding=False)["passed"]:
                 return candidate, True
         except Exception as e:
             log.warning("素材 AI 脱水失败，回退首尾关键段截取: %s", e)
@@ -297,6 +298,8 @@ def add_period_material(
         "numeric_verified": ai_distilled,
         "added_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
     }
+    if ai_distilled:
+        item["numeric_verification_version"] = MATERIAL_NUMERIC_VERIFICATION_VERSION
     items.append(item)
     state["items"] = items
     _save_period_materials(granularity, period_key, state)
@@ -324,11 +327,14 @@ def compute_materials_fingerprint(granularity: str, period_key: str) -> str:
 
 
 def material_numeric_sources(materials: dict[str, Any]) -> list[str]:
-    """直接摘录和与原文核验过的摘要可作为数字出处。"""
+    """直接摘录和与原文精确匹配的摘要可作为数字出处。旧版标记允许过舍入。"""
     return [
         str(item.get("digest") or "")
         for item in materials.get("items") or []
-        if not item.get("ai_distilled") or item.get("numeric_verified") is True
+        if not item.get("ai_distilled") or (
+            item.get("numeric_verified") is True
+            and item.get("numeric_verification_version") == MATERIAL_NUMERIC_VERIFICATION_VERSION
+        )
     ]
 
 
