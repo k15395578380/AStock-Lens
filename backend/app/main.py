@@ -298,8 +298,9 @@ def api_client_watchlist_apply_alert(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         return apply_watchlist_alert(
             code=str(body.get("code") or ""),
-            high_line=float(body.get("high_line") or 0),
-            low_line=float(body.get("low_line") or 0),
+            name=str(body.get("name") or ""),
+            alert_high=body.get("alert_high", body.get("high_line")),
+            alert_low=body.get("alert_low", body.get("low_line")),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

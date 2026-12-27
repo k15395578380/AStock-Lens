@@ -207,6 +207,7 @@ def _parse_three_statements(
         "fcf": None,
         "contract_liab": None,
         "net_cash": None,
+        "roic_est": None,
         "rd_intensity": None,
     }
 
@@ -283,6 +284,19 @@ def _parse_three_statements(
                 "debt_complete": complete,
                 "net_cash_yi": round(cash_yi - int_debt, 2) if complete else None,
             }
+
+            equity = _pick_row_val_yi(r0, ["所有者权益合计", "股东权益合计"])
+            if complete and equity is not None and not inc.empty and bs_period.endswith("-12-31"):
+                capital = equity + int_debt - cash_yi
+                matching = inc[inc["_dt"] == bs_period]
+                if capital > 0 and not matching.empty:
+                    profit = _pick_row_val_yi(matching.iloc[0], ["营业利润"])
+                    if profit is not None:
+                        out["roic_est"] = {
+                            "period": bs_period, "estimated_tax_pct": 15,
+                            "invested_capital_yi": capital,
+                            "roic_pct": round(profit * 0.85 / capital * 100, 2),
+                        }
 
     # 4) 研发投入强度（研发费用 / 营业总收入，优先完整年报或最新期）
     if not is_financial and not inc.empty:
@@ -843,6 +857,32 @@ def _build_client_plain_verdict(
     }
 
 
+def _compute_dual_axis_and_alerts(
+    *, name, val_anchors, trends, three_stmt, unlocks, consensus_forecast, div_yield_pct, mkt_cap_yi,
+):
+    """Quality combines report grade and estimated ROIC. Value uses historical rank."""
+    grade = {"A": 100, "B": 75, "C": 50, "D": 25}.get(trends.get("quality_grade"))
+    roic = (three_stmt.get("roic_est") or {}).get("roic_pct")
+    quality = grade
+    if grade is not None and roic is not None:
+        quality = round((grade + min(100, max(0, roic * 5))) / 2)
+    rank = val_anchors.get("percentile")
+    value = None
+    if val_anchors.get("history_valid") and rank is not None and 0 <= rank <= 100:
+        value = round(100 - rank)
+    quadrant = "数据不足"
+    if quality is not None and value is not None:
+        quadrant = ("好公司" if quality >= 75 else "质量待观察") + " · " + (
+            "好价格" if value >= 75 else "价格待观察"
+        )
+    alerts = {"available": False}
+    price, pe, low, high = (val_anchors.get(k) for k in ("price", "pe_ttm", "p25", "p75"))
+    if value is not None and all(x is not None and x > 0 for x in (price, pe, low, high)) and low < high:
+        alerts = {"available": True, "alert_low": round(price * low / pe, 2),
+                  "alert_high": round(price * high / pe, 2)}
+    return {"quality_score": quality, "value_score": value, "quadrant_tag": quadrant}, alerts
+
+
 def get_stock_deep_fundamentals(
     code: str,
     name: str,
@@ -953,7 +993,17 @@ def get_stock_deep_fundamentals(
         unlocks=unlocks,
     )
 
+    dual, alerts = _compute_dual_axis_and_alerts(
+        name=name, val_anchors=val_anchors or {}, trends=trends or {}, three_stmt=three_stmt,
+        unlocks=unlocks, consensus_forecast=consensus_forecast,
+        div_yield_pct=div_yield_pct, mkt_cap_yi=mkt_cap_yi,
+    )
+    axes = {"dual_axis_score": dual, "suggested_alerts": alerts}
+    if dual["quality_score"] is not None and dual["value_score"] is not None:
+        market_store.upsert_fundamental_ledger(canonical, "dual_axis_v1", raw_bundle.get("report_period") or "", axes)
+
     return clean_json({
+        **axes,
         "from_duckdb_cache": from_cache,
         "report_period": raw_bundle.get("report_period") or "",
         "fetched_at": raw_bundle.get("fetched_at") or "",

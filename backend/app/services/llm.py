@@ -1699,4 +1699,4 @@ def chat_stream(
 
         yield _sse({"type": "error", "message": last_err})
 
-    return _gen()
+    yield from _gen()

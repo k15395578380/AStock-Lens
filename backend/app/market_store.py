@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import json
 import logging
 import sqlite3
+from .read_pool import ReadPool
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -108,9 +109,7 @@ class MarketStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
         self._write_con: sqlite3.Connection | None = None
-        self._local = threading.local()
-        self._read_conns: list[sqlite3.Connection] = []
-        self._read_conns_lock = threading.Lock()
+        self._read_pool = ReadPool(self._open_conn)
         atexit.register(self.close)
         self._init_schema()
         self._try_migrate_from_duckdb()
@@ -128,21 +127,12 @@ class MarketStore:
 
     @contextmanager
     def _read_cursor(self) -> Iterator[sqlite3.Cursor]:
-        """每线程独立 SQLite WAL 读连接，实现真正无锁并发读（跨线程与跨进程均不阻塞）。"""
-        con = getattr(self._local, "con", None)
-        if con is None:
-            con = self._open_conn()
-            self._local.con = con
-            with self._read_conns_lock:
-                self._read_conns.append(con)
-        cur = con.cursor()
-        try:
-            yield cur
-        finally:
+        with self._read_pool.connection() as con:
+            cur = con.cursor()
             try:
+                yield cur
+            finally:
                 cur.close()
-            except Exception:
-                pass
 
     @contextmanager
     def _write_conn(self) -> Iterator[sqlite3.Connection]:
@@ -167,15 +157,7 @@ class MarketStore:
                 except Exception:
                     pass
                 self._write_con = None
-        with self._read_conns_lock:
-            for c in self._read_conns:
-                try:
-                    c.close()
-                except Exception:
-                    pass
-            self._read_conns.clear()
-        if hasattr(self._local, "con"):
-            self._local.con = None
+        self._read_pool.close()
 
     def _init_schema(self) -> None:
         with self._write_conn() as con:
@@ -471,6 +453,20 @@ class MarketStore:
             return pd.DataFrame(rows, columns=cols)
 
     # ---------- 日线 K 线存储 ----------
+    def save_daily_bars_from_spot_all(self, df: pd.DataFrame, date_str: str) -> int:
+        if df is None or df.empty or not {"price", "code"}.issubset(df):
+            return 0
+        work = df.copy()
+        work["code"] = work["code"].astype(str).str.strip()
+        work["close"] = pd.to_numeric(work["price"], errors="coerce")
+        work = work[work["code"].str.fullmatch(r"[0-9]{6}") & (work["close"] > 0)]
+        work = work.drop_duplicates("code", keep="last")
+        work["date"] = pd.Timestamp(date_str).strftime("%Y-%m-%d")
+        columns = ["code", "date", "open", "high", "low", "close", "volume", "amount", "pct", "turnover"]
+        rows = [tuple(_none_if_nan(v) for v in row)
+                for row in work.reindex(columns=columns).itertuples(index=False, name=None)]
+        return self._write_daily_rows(rows)
+
     def save_daily_bars(self, code: str, df: pd.DataFrame) -> int:
         if df is None or df.empty:
             return 0
@@ -488,6 +484,9 @@ class MarketStore:
             (c,) + tuple(_none_if_nan(v) for v in rec)
             for rec in work.itertuples(index=False, name=None)
         ]
+        return self._write_daily_rows(rows)
+
+    def _write_daily_rows(self, rows: list[tuple]) -> int:
         if not rows:
             return 0
         with self._write_conn() as con:
@@ -968,31 +967,32 @@ class MarketStore:
         max_age_hours: float = 2160.0,
     ) -> dict[str, Any] | None:
         key = str(canonical or "").strip().upper()
-        ds = str(dataset or "").strip()
-        if not key or not ds:
-            return None
+        return self.get_fundamental_ledger_batch([key], dataset, max_age_hours).get(key)
+
+    def get_fundamental_ledger_batch(
+        self, canonicals: list[str], dataset: str, max_age_hours: float = 2160.0,
+    ) -> dict[str, dict[str, Any]]:
+        keys = sorted({key.strip().upper() for key in canonicals if key and key.strip()})
+        result = {}
+        cutoff = datetime.now() - timedelta(hours=max_age_hours) if max_age_hours > 0 else None
         with self._read_cursor() as cur:
-            row = cur.execute(
-                "SELECT report_period, payload_json, updated_at FROM fundamental_ledger WHERE canonical = ? AND dataset = ?",
-                (key, ds),
-            ).fetchone()
-        if not row or not row[1]:
-            return None
-        ts_raw = row[2]
-        if max_age_hours > 0 and ts_raw:
-            try:
-                ts = datetime.fromisoformat(str(ts_raw)[:19])
-                if (datetime.now() - ts) > timedelta(hours=max_age_hours):
-                    return None
-            except Exception:
-                pass
-        try:
-            data = json.loads(row[1])
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
-        return None
+            for offset in range(0, len(keys), 500):
+                batch = keys[offset:offset + 500]
+                marks = ",".join("?" for _ in batch)
+                cur.execute(
+                    f"SELECT canonical, payload_json, updated_at FROM fundamental_ledger "
+                    f"WHERE dataset = ? AND canonical IN ({marks})", [dataset.strip(), *batch],
+                )
+                for key, raw, updated in cur:
+                    try:
+                        if cutoff and updated and datetime.fromisoformat(updated[:19]) < cutoff:
+                            continue
+                        data = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(data, dict):
+                        result[key] = data
+        return result
 
     # ---------- 龙虎榜与统一日历事实台账 ----------
     def upsert_lhb_daily_summary(self, date_str: str, payload: dict[str, Any]) -> None:
