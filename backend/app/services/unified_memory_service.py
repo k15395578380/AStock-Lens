@@ -241,9 +241,6 @@ def _seed_initial_unified_memory() -> list[dict[str, Any]]:
     if CORPUS_PATH.exists():
         try:
             corpus = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
-            # 仓库自带的合成语料只用于校验格式，不能作为真实改稿记忆。
-            if corpus.get("synthetic") is True:
-                corpus = {}
             for art in corpus.get("articles") or []:
                 rk = _map_corpus_regime_to_key(art.get("market_regime", ""))
                 cat = REGIME_CATALOG.get(rk, REGIME_CATALOG["oscillation_stabilize"])
