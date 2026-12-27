@@ -290,3 +290,31 @@ def test_partial_edit_cannot_overwrite_hidden_periodic_sections():
             })
         session.commit.assert_not_called()
         assert row.data == previous
+
+
+@pytest.mark.parametrize("figure, expected_ai", [("7%", True), ("99%", False)])
+def test_periodic_ai_digest_must_ground_numbers_in_original(figure, expected_ai):
+    from app.services import periodic_materials_service as materials
+
+    original = "公司营收增长7%。" + "业务经营稳定，风险仍需观察。" * 120
+    digest = f"公司营收增长{figure}。" + "结合公开业绩和风险因素继续观察。" * 5
+    with (
+        patch.object(materials, "get_period_materials", return_value={"items": []}),
+        patch.object(materials, "_save_period_materials"),
+        patch.object(materials.llm, "available", return_value=True),
+        patch.object(materials.llm, "chat", return_value=(digest, "test")),
+    ):
+        result = materials.add_period_material("weekly", "2026-12-11", content=original)
+    assert result["item"]["ai_distilled"] == expected_ai
+    sources = materials.material_numeric_sources(result["materials"])
+    require_numeric_grounding("公司营收增长7%", sources)
+    with pytest.raises(NumericGroundingError, match="99%"):
+        require_numeric_grounding("公司营收增长99%", sources)
+
+
+def test_old_ai_digest_cannot_supply_numeric_evidence():
+    from app.services.periodic_materials_service import material_numeric_sources
+
+    materials = {"items": [{"digest": "营收增长99%", "ai_distilled": True}]}
+    with pytest.raises(NumericGroundingError, match="99%"):
+        require_numeric_grounding("营收增长99%", material_numeric_sources(materials))

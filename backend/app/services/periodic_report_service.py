@@ -59,6 +59,7 @@ from .periodic_materials_service import (
     compute_materials_fingerprint,
     get_period_materials,
     get_section_labels,
+    material_numeric_sources,
 )
 from .style_memory_service import build_few_shot_style_prompt
 from .thesis_service import list_theses
@@ -1199,7 +1200,7 @@ def _build_periodic_report_workspace_uncached(
 
     grounding = verify_numeric_grounding(
         [narrative, wechat_copy, wechat_outreach, reasoning_brief],
-        [facts, issue["evidence"], period_materials.get("items"), _periodic_news(bounds)],
+        [facts, issue["evidence"], material_numeric_sources(period_materials), _periodic_news(bounds)],
     )
     # 历史文稿核验失败时保留事实工作台，供用户重新生成。
     if not grounding["passed"]:
@@ -1753,7 +1754,7 @@ def _prepare_ai_inputs(
 def _periodic_sources(ctx: dict[str, Any]) -> list[Any]:
     workspace = ctx.get("ws") or {}
     materials = workspace.get("materials") or {}
-    return [ctx["facts"], workspace.get("evidence"), materials.get("items"), ctx.get("key_news")]
+    return [ctx["facts"], workspace.get("evidence"), material_numeric_sources(materials), ctx.get("key_news")]
 
 
 def _finalize_ai_report_payload(
@@ -2250,7 +2251,7 @@ def save_periodic_five_lenses(payload: dict[str, Any]) -> dict[str, Any]:
     snap = load_latest_fact_snapshot(g_key, key_date)
     evidence = snap["facts"] if snap and snap["as_of_date"] == bounds["review_end"] else _compute_period_facts_local(g_key, bounds)
     materials = get_period_materials(g_key, key_date)
-    sources = [evidence, materials.get("items"), _periodic_news(bounds)]
+    sources = [evidence, material_numeric_sources(materials), _periodic_news(bounds)]
     grounding = require_numeric_grounding(
         {**narrative, "wechat_copy": wechat_copy, "wechat_outreach": wechat_outreach,
          "reasoning_brief": reasoning_brief}, sources
