@@ -166,11 +166,14 @@ def _fetch_em_hot_up() -> list[dict[str, Any]]:
     return _fetch_emappdata_list("getAllHisRcList", "hrcrk", "热股飙升榜(东财)")
 
 
+XQ_HOT_API_URL = "https://api.xueqiu.com/v5/stock/screener/screen"
+
+
 def _fetch_xq_hot_tweet() -> list[dict[str, Any]]:
     cookie = str(get_setting("xq_hot_cookie", "") or "").strip()
     if not cookie:
         raise CookieRequiredError("雪球热议 Cookie 未配置")
-    url = "https://xueqiu.com/service/v5/stock/screener/screen"
+    url = XQ_HOT_API_URL
     params = {
         "category": "CN",
         "size": "25",
@@ -185,13 +188,18 @@ def _fetch_xq_hot_tweet() -> list[dict[str, Any]]:
         "Referer": "https://xueqiu.com/hq",
         "Cookie": cookie,
     }
-    resp = get_http_client(follow_redirects=True).get(url, params=params, headers=headers, timeout=8.0)
-    if resp.status_code in (401, 403):
-        raise CookieRequiredError(f"雪球热议 Cookie 已失效（HTTP {resp.status_code}）")
+    client = get_http_client(follow_redirects=False)
+    resp = client.get(url, params=params, headers=headers, timeout=8.0)
+    if resp.status_code == 400:
+        token = next((part.strip() for part in cookie.split(";") if part.strip().startswith("xq_a_token=")), "")
+        if token and token != cookie:
+            resp = client.get(url, params=params, headers={**headers, "Cookie": token}, timeout=8.0)
+    if resp.status_code in (400, 401, 403) or "text/html" in resp.headers.get("content-type", ""):
+        raise CookieRequiredError(f"雪球热议登录或验证受限（HTTP {resp.status_code}）")
     resp.raise_for_status()
     payload = resp.json()
-
-    lst = ((payload.get("data") or {}).get("list")) or []
+    data = payload.get("data") or {}
+    lst = data.get("items", data.get("list", []))
     if not isinstance(lst, list) or not lst:
         msg = str(payload.get("error_description") or "")
         if msg or payload.get("error_code"):
