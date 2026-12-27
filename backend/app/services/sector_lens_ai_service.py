@@ -21,6 +21,7 @@ from sqlalchemy import desc, select
 from ..datasource.akshare_source import source
 from ..db import NewsItem, SessionLocal, get_setting, set_setting
 from . import cache, llm
+from .fact_guard import has_explicit_source
 from .morning_brief_service import _fetch_overseas_intraday, list_custom_morning_news
 from .news_similarity import TitleIndex
 from .review_catalyst_service import (
@@ -237,6 +238,8 @@ def _collect_recent_catalyst_context(
     related_lines: list[str] = []
     try:
         for cn in list_custom_morning_news()[:5]:
+            if not has_explicit_source(cn.get("source")):
+                continue
             related_lines.append(f"- [手工线索] {cn.get('headline')}：{str(cn.get('detail') or '')[:90]}")
     except Exception:
         pass

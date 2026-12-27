@@ -223,3 +223,17 @@ def test_periodic_stream_rejects_before_partial_output_or_save():
         assert "event: error" in output and "无出处数字" in output
         assert "event: partial" not in output and "event: delta" not in output
         save.assert_not_called()
+
+
+def test_sector_rejects_placeholder_morning_sources():
+    from app.services import sector_lens_ai_service as sector
+
+    notes = [
+        {"headline": "上涨9%", "source": "手工补充线索"},
+        {"headline": "上涨3%", "source": "交易所公告"},
+    ]
+    with patch.object(sector, "list_custom_morning_news", return_value=notes), patch.object(sector, "SessionLocal"):
+        related, macro = sector._collect_recent_catalyst_context("5d", "", "", [], "")
+    assert require_numeric_grounding("上涨3%", related)["passed"]
+    with pytest.raises(NumericGroundingError):
+        require_numeric_grounding("上涨9%", [related, macro])
