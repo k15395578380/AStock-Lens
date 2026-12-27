@@ -1,0 +1,115 @@
+{
+  "synthetic": true,
+  "articles": [
+    {
+      "id": "synthetic-01",
+      "market_regime": "缩量横盘",
+      "title": "箱体里的一天",
+      "content": "早盘摸到区间上沿，午后又回到开盘附近。成交比前日少了一截，尾盘也没补回来。明天先看上下沿哪边先出现连续成交。",
+      "position_stance": "等区间方向明朗",
+      "writing_highlights": [
+        "按时段写量价"
+      ]
+    },
+    {
+      "id": "synthetic-02",
+      "market_regime": "震荡磨底",
+      "title": "低点抬高，成交仍淡",
+      "content": "盘中两次回落，第二次在前低上方就有了承接。收盘还在区间下半部，离突破有距离。下一次回落的低点是观察线。",
+      "position_stance": "跟踪低点",
+      "writing_highlights": [
+        "比较两次回落"
+      ]
+    },
+    {
+      "id": "synthetic-03",
+      "market_regime": "缩量反弹",
+      "title": "反弹只走了半程",
+      "content": "昨天跌得多的板块今天先回暖，午后跟上的方向很少。成交继续收缩，前一日长阴的中点仍有压力。",
+      "position_stance": "核对反弹广度",
+      "writing_highlights": [
+        "给出压力参照"
+      ]
+    },
+    {
+      "id": "synthetic-04",
+      "market_regime": "窄幅震荡",
+      "title": "指数走平，板块换位",
+      "content": "早盘活跃的方向午后退到后排，低位板块接上。指数收在昨天附近，热点却换了一轮。明天对照两批板块的开盘表现。",
+      "position_stance": "观察轮动持续性",
+      "writing_highlights": [
+        "对比指数和板块"
+      ]
+    },
+    {
+      "id": "synthetic-05",
+      "market_regime": "普涨",
+      "title": "回暖扩散到后排",
+      "content": "开盘只有少数行业翻红，午后上涨家数逐步增加，尾盘多数板块收在日内高位。下一步看回落时还有多少板块守住今天的中点。",
+      "position_stance": "跟踪上涨覆盖面",
+      "writing_highlights": [
+        "描述扩散过程"
+      ]
+    },
+    {
+      "id": "synthetic-06",
+      "market_regime": "政策驱动上涨",
+      "title": "消息之后看承接",
+      "content": "模拟政策消息公布后，相关板块跳空走高。午间回落没有补完缺口，尾盘成交重新放大。后续跟踪缺口下沿和成交变化。",
+      "position_stance": "记录缺口位置",
+      "writing_highlights": [
+        "区分消息与行情"
+      ]
+    },
+    {
+      "id": "synthetic-07",
+      "market_regime": "放量冲高回落",
+      "title": "高位分歧留在尾盘",
+      "content": "上午放量越过前高，下午抛压增加，收盘仍比昨天高。上影线覆盖了大半段涨幅，明天再看前高附近的换手。",
+      "position_stance": "关注前高附近成交",
+      "writing_highlights": [
+        "拆分盘中与收盘"
+      ]
+    },
+    {
+      "id": "synthetic-08",
+      "market_regime": "反包上涨",
+      "title": "失地收回，强弱有别",
+      "content": "指数收复昨天的跌幅，先前走弱的几个方向只收回一半。下次分歧时，比较领涨板块和滞后板块各自的回撤。",
+      "position_stance": "观察强弱差异",
+      "writing_highlights": [
+        "用相同区间比较"
+      ]
+    },
+    {
+      "id": "synthetic-09",
+      "market_regime": "连续下跌与左侧观察",
+      "title": "低点仍在下移",
+      "content": "早盘反弹碰到昨日收盘线后转弱，午后又创本轮低点。尾盘跌幅收窄，下跌家数依旧占多数。先记录低点，等下一次回测。",
+      "position_stance": "防守观察",
+      "writing_highlights": [
+        "分开描述跌幅和广度"
+      ]
+    },
+    {
+      "id": "synthetic-10",
+      "market_regime": "外部冲击下跌",
+      "title": "跳空后的修复有限",
+      "content": "模拟外部事件引发低开，午前一度回补部分缺口。下午成交缩小，收盘靠近日内低位。明日跟踪早盘低点附近的成交。",
+      "position_stance": "观察缺口修复",
+      "writing_highlights": [
+        "交代事件与时间顺序"
+      ]
+    },
+    {
+      "id": "synthetic-11",
+      "market_regime": "周末回顾",
+      "title": "把一周分成两段看",
+      "content": "上半周成交集中在少数方向，下半周活跃范围扩大，周五尾盘又有回落。下周先比较强势板块的延续性，再核对成交有没有跟上。",
+      "position_stance": "按周复核",
+      "writing_highlights": [
+        "从周内变化引出观察项"
+      ]
+    }
+  ]
+}
