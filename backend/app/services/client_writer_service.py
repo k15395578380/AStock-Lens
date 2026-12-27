@@ -5,17 +5,14 @@
 from __future__ import annotations
 
 import json
-import logging
 from datetime import datetime
 from typing import Any, Iterator
 
 from . import llm
-from .fact_guard import verify_numeric_grounding
+from .fact_gate import grounded_stream, require_numeric_grounding
 from .market_calendar import latest_trade_date
 from .review_service import build_market_review_data
 from .style_memory_service import build_few_shot_style_prompt
-
-log = logging.getLogger(__name__)
 
 SCENE_GUIDES: dict[str, str] = {
     "盘后大盘复盘": "定位为收盘后发送给客户的《每日盘后大盘复盘》，重点汇报指数收盘、较昨日量能变化、赚钱效应与连板高度、领涨主线、宽基 ETF 动向，并以『阶段定调 + 核心变量 + 关键观察路标』收尾。",
@@ -30,7 +27,7 @@ def _prepare_client_write_messages(
     target_date: str | None = None,
     scene_type: str = "盘后大盘复盘",
     custom_focus: str = "",
-) -> tuple[str, list[dict[str, str]]]:
+) -> tuple[str, dict[str, Any], list[dict[str, str]]]:
     date_str = target_date or latest_trade_date()
     data = build_market_review_data(date_str, force=False)
     style_desc = SCENE_GUIDES.get(scene_type, SCENE_GUIDES["盘后大盘复盘"])
@@ -103,9 +100,7 @@ def generate_client_write_draft(
         provider=provider,
         temperature=0.35,
     )
-    grounding = verify_numeric_grounding(ai_text, facts)
-    if not grounding["passed"]:
-        log.warning("对客写作(%s)检测到未核验数字/代码: %s", scene_type, grounding)
+    grounding = require_numeric_grounding(ai_text, facts)
     return {
         "date": date_str,
         "scene_type": scene_type,
@@ -122,14 +117,15 @@ def stream_client_write_draft(
     custom_focus: str = "",
     provider: str | None = None,
 ) -> Iterator[str]:
-    _, _, messages = _prepare_client_write_messages(
+    _, facts, messages = _prepare_client_write_messages(
         target_date=target_date,
         scene_type=scene_type,
         custom_focus=custom_focus,
     )
-    return llm.chat_stream(
+    events = llm.chat_stream(
         messages,
         scene="market_review",
         provider=provider,
         temperature=0.35,
     )
+    return grounded_stream(events, facts)

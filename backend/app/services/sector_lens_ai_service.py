@@ -401,11 +401,12 @@ def generate_sector_causal_insight(payload: dict[str, Any]) -> dict[str, Any]:
     key_vars = str(parsed.get("key_variables") or "").strip()
     sigs = [str(x).strip() for x in (parsed.get("watch_signals") or []) if str(x).strip()][:3]
 
-    from .fact_guard import verify_numeric_grounding
+    from .fact_gate import require_numeric_grounding
 
-    grounding = verify_numeric_grounding(f"{verdict}\n{key_vars}\n" + "\n".join(sigs), user_sections)
-    if not grounding["passed"]:
-        log.warning("行业透视 AI 归因检测到未核验数字/代码: %s", grounding)
+    require_numeric_grounding(
+        {"stage_verdict": verdict, "key_variables": key_vars, "watch_signals": sigs},
+        [cross_anchors, spread_fact, basket_facts, related_news, macro_news],
+    )
 
     target_key = build_insight_target_key(mode=mode, group_id=group_id, industry=industry, baskets=baskets)
     save_sector_insight(
