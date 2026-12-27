@@ -185,12 +185,14 @@ def test_historical_report_cannot_supply_its_own_evidence():
 def test_manual_report_checks_hidden_fields_before_db():
     from app.services import periodic_report_service as periodic
 
-    bounds = {"review_key_date": "2026-12-11", "review_end": "2026-12-11"}
+    bounds = {"review_start": "2026-12-07", "review_key_date": "2026-12-11", "review_end": "2026-12-11"}
     snapshot = {"as_of_date": "2026-12-11", "facts": {"pct": 1}}
     with (
         patch.object(periodic, "resolve_natural_period_bounds", return_value=bounds),
         patch.object(periodic, "get_periodic_config", return_value={}),
         patch.object(periodic, "load_latest_fact_snapshot", return_value=snapshot),
+        patch.object(periodic, "_collect_period_key_news", return_value=[]),
+        patch.object(periodic, "get_period_materials", return_value={}),
         patch.object(periodic, "SessionLocal") as db,
     ):
         with pytest.raises(NumericGroundingError, match="output.advice.anchor"):
@@ -237,3 +239,28 @@ def test_sector_rejects_placeholder_morning_sources():
     assert require_numeric_grounding("上涨3%", related)["passed"]
     with pytest.raises(NumericGroundingError):
         require_numeric_grounding("上涨9%", [related, macro])
+
+
+def test_periodic_edit_uses_same_news_and_materials_as_generation():
+    from app.services import periodic_report_service as periodic
+
+    bounds = {"review_start": "2026-12-07", "review_key_date": "2026-12-11", "review_end": "2026-12-11"}
+    snapshot = {"as_of_date": "2026-12-11", "facts": {}, "fact_hash": "test"}
+    materials = {"items": [{"title": "行业研报", "digest": "营收增长7%"}]}
+    with (
+        patch.object(periodic, "resolve_natural_period_bounds", return_value=bounds),
+        patch.object(periodic, "get_periodic_config", return_value={}),
+        patch.object(periodic, "load_latest_fact_snapshot", return_value=snapshot),
+        patch.object(periodic, "_collect_period_key_news", return_value=["成交额123亿"]) as news,
+        patch.object(periodic, "get_period_materials", return_value=materials),
+        patch.object(periodic, "SessionLocal") as db,
+    ):
+        db.return_value.__enter__.return_value.execute.return_value.scalar_one_or_none.return_value = None
+        result = periodic.save_periodic_five_lenses({
+            "period_key_date": "2026-12-11",
+            "wechat_copy": "成交额123亿",
+            "wechat_outreach": {"broadcast": "营收增长7%"},
+        })
+        news.assert_called_once_with(start_date="2026-12-07", end_date="2026-12-11", limit=10)
+        assert result["grounding"]["checked_count"] == 2
+        db.return_value.__enter__.return_value.commit.assert_called_once()

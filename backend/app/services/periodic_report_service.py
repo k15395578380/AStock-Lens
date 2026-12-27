@@ -1199,7 +1199,7 @@ def _build_periodic_report_workspace_uncached(
 
     grounding = verify_numeric_grounding(
         [narrative, wechat_copy, wechat_outreach, reasoning_brief],
-        [facts, issue["evidence"], period_materials.get("items")],
+        [facts, issue["evidence"], period_materials.get("items"), _periodic_news(bounds)],
     )
     # 历史文稿核验失败时保留事实工作台，供用户重新生成。
     if not grounding["passed"]:
@@ -1273,6 +1273,13 @@ def _build_periodic_report_workspace_uncached(
 
 
 # ---------- Stage 4 & 5: 新闻语义去重 + 极简事实包 + 双通道低层摘要 + AI 生成与 SSE 流式 ----------
+
+def _periodic_news(bounds: dict[str, Any]) -> list[str]:
+    """生成、编辑、重读统一使用当期同一批次口径的快讯。"""
+    return _collect_period_key_news(
+        start_date=bounds["review_start"], end_date=bounds["review_end"], limit=10
+    )
+
 
 def _collect_period_key_news(
     start_date: str | None = None,
@@ -1693,12 +1700,7 @@ def _prepare_ai_inputs(
     cfg = ws["config"]
     fact_hash = str((ws.get("fact_snapshot") or {}).get("fact_hash") or "")
 
-    key_news = _collect_period_key_news(
-        start_date=bounds["review_start"],
-        end_date=bounds["review_end"],
-        lookback_days=int(meta["news_lookback_days"]),
-        limit=10,
-    )
+    key_news = _periodic_news(bounds)
     style_hint = build_few_shot_style_prompt(f"{meta['short_label']}展望", max_examples=1)
     prior_verif = _load_prior_period_verification(g_key, key_date, ws["indices"], bounds["review_end"])
     fact_packet = _build_compact_fact_packet(ws, prior_verif, g_key)
@@ -2247,9 +2249,11 @@ def save_periodic_five_lenses(payload: dict[str, Any]) -> dict[str, Any]:
     style_audit = audit_anti_ai_slop(wechat_copy)
     snap = load_latest_fact_snapshot(g_key, key_date)
     evidence = snap["facts"] if snap and snap["as_of_date"] == bounds["review_end"] else _compute_period_facts_local(g_key, bounds)
+    materials = get_period_materials(g_key, key_date)
+    sources = [evidence, materials.get("items"), _periodic_news(bounds)]
     grounding = require_numeric_grounding(
         {**narrative, "wechat_copy": wechat_copy, "wechat_outreach": wechat_outreach,
-         "reasoning_brief": reasoning_brief}, evidence
+         "reasoning_brief": reasoning_brief}, sources
     )
 
     persist_data = {
