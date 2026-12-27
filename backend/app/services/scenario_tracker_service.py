@@ -690,10 +690,15 @@ def build_verification_ledger(days: int = 30) -> dict[str, Any]:
         ],
     }
 
+    from .ledger_scorecard_service import compute_ledger_scorecard
+
+    scorecard = compute_ledger_scorecard(days=days)
     return clean_json({
         "ok": True,
         "days": days,
+        "scorecard": scorecard,
         "stats": {
+            "proposition_hit_rate_pct": scorecard["overall"]["hit_rate_pct"],
             "tracked_days": tracked_days,
             "morning_days": morning_days,
             "review_days": review_days,

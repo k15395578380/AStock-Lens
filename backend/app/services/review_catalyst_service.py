@@ -273,6 +273,7 @@ def _cluster_and_align_news(
     all_clean: list[dict[str, Any]],
     date_str: str,
     max_clusters: int | None = None,
+    sector_keywords: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """本地零 Token 同题事件聚类 + 盘中分时拐点时空对齐；默认保留全时段去重事件簇不做硬截断。"""
     turning_pts = _load_intraday_turning_points(date_str)
@@ -301,6 +302,8 @@ def _cluster_and_align_news(
     for cl in clusters:
         rep = cl["rep"]
         score = 30.0 if rep.get("level") == "P1" else 15.0
+        if any(word and word in rep["title"] for word in sector_keywords or []):
+            score += 12.0
         score += min(cl["mentions"] - 1, 5) * 8.0
         n_min = _hhmm_to_min(str(rep.get("pub_time") or "")[11:16])
         aligned_tag = ""
@@ -460,6 +463,8 @@ def _run_catalyst_attribution(
 
 def _persist_clean_result(date_str: str, res: dict[str, Any]) -> None:
     """仅当结果健康且非报错时写入 30 分钟缓存与 SQLite 持久化记录。"""
+    if not _is_closed_trading_day(date_str):
+        return
     if is_poisoned_catalyst_result(res):
         return
     cache_key = f"review:ai_catalysts:v3:{date_str}"
@@ -526,6 +531,8 @@ def extract_market_catalysts_async(
     market_stats: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str, bool]:
     """用上下文理解提取当日真正解释盘面涨跌的 0~4 条核心驱动事件，已收盘历史日永久冻结（0 重复 LLM 消耗）。"""
+    if not _is_closed_trading_day(date_str):
+        return [], "盘后生成催化事件", False
     cache_key = f"review:ai_catalysts:v3:{date_str}"
     if force:
         cache.invalidate(cache_key)

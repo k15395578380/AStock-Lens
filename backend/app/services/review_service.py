@@ -233,6 +233,64 @@ def _compute_sentiment_temp(
     }
 
 
+def _compute_sector_vane_and_extremes(
+    indices, total_turnover_yi, industry_top, industry_bottom, ladder, limit_up=None,
+    limit_down_stocks=None, broken_stocks=None, *, breadth=None, zt_industry_counter=None,
+    dt_industry_counter=None, zb_industry_counter=None,
+):
+    top = industry_top or []
+    bottom = industry_bottom or []
+    limit_up = (breadth or {}).get("limit_up", limit_up)
+    leaders = {}
+    for level in sorted(ladder or [], key=lambda x: x.get("streak", 0), reverse=True):
+        for stock in level.get("stocks", []):
+            leaders.setdefault(stock.get("industry"), (stock.get("name"), level.get("streak")))
+    strong = []
+    for row in top:
+        name = row["name"]
+        count = (zt_industry_counter or {}).get(name, row.get("zt_count") or 0)
+        if count:
+            leader, streak = leaders.get(name, (row.get("leader"), None))
+            strong.append(dict(row, zt_count=count, leader=leader, leader_streak=streak))
+    strong.sort(key=lambda row: row["zt_count"], reverse=True)
+    weak = []
+    for row in bottom:
+        name = row["name"]
+        dt = (dt_industry_counter or {}).get(name, row.get("dt_count") or 0)
+        zb = (zb_industry_counter or {}).get(name, row.get("zb_count") or 0)
+        stocks = [x["name"] for x in (limit_down_stocks or []) + (broken_stocks or [])
+                  if x.get("industry") == name and x.get("name")]
+        weak.append(dict(row, dt_count=dt, zb_count=zb, representative_stocks=stocks[:3]))
+    weak.sort(key=lambda row: (row["dt_count"], row["zb_count"]), reverse=True)
+    pct = {x["name"]: x["pct"] for x in indices if x.get("pct") is not None}
+    spread = None
+    style = "风格数据不足"
+    if "创业板指" in pct and "沪深300" in pct:
+        spread = round(pct["创业板指"] - pct["沪深300"], 2)
+        style = "中小盘偏强" if spread > 0 else "大盘蓝筹偏强" if spread < 0 else "风格均衡"
+    amount = sum(x.get("amount_yi") or 0 for x in top[:3])
+    count = sum(x["zt_count"] for x in strong[:3])
+    vane = {
+        "top3_amount_share_pct": round(amount * 100 / total_turnover_yi, 2) if total_turnover_yi and amount else None,
+        "zt_concentration_pct": round(count * 100 / limit_up, 2) if limit_up else None,
+        "top_focus_sector": strong[0]["name"] if strong else "",
+        "style_label": style, "style_spread_pct": spread,
+    }
+    return {"sector_vane": vane, "zt_sector_top": strong[:3], "smash_sector_top": weak[:3]}
+
+
+def _pool_stocks(frame):
+    stocks = []
+    for row in frame.to_dict("records"):
+        name = str(row.get("名称") or "")
+        if not name or "ST" in name.upper():
+            continue
+        stocks.append({"code": str(row.get("代码") or ""), "name": name,
+                       "industry": str(row.get("所属行业") or row.get("行业") or ""),
+                       "pct": safe_round(parse_cn_num(row.get("涨跌幅")), 2)})
+    return stocks
+
+
 def build_market_review_data(target_date: str | None = None, force: bool = False) -> dict[str, Any]:
     latest_td = latest_trade_date()
     date_str = target_date or latest_td
@@ -692,6 +750,15 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         },
         "watchlist_digest": watchlist_digest,
     })
+    down_stocks = _pool_stocks(dt_df)
+    broken_stocks = _pool_stocks(zb_df)
+    review_payload.update(limit_down_stocks=down_stocks, broken_stocks=broken_stocks)
+    review_payload.update(_compute_sector_vane_and_extremes(
+        indices, total_turnover_yi, ind_top, ind_bottom, review_payload.get("ladder"),
+        zt_non_st, down_stocks, broken_stocks, zt_industry_counter=zt_industry_counter,
+        dt_industry_counter=Counter(x["industry"] for x in down_stocks),
+        zb_industry_counter=Counter(x["industry"] for x in broken_stocks),
+    ))
     review_payload.update(build_review_extras(review_payload, force=force, persist=True))
     review_payload["prior_verification"] = build_review_verification(review_payload)
     review_payload["watchdog"] = audit_market_review(review_payload)

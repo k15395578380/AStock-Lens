@@ -42,6 +42,9 @@ COMPLIANCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 def check_advisor_compliance(text: str) -> dict[str, Any]:
     """对输入文本执行持牌投顾四大类禁用词强校验。"""
     s = str(text or "").strip()
+    # 只消除明确否定的动作和净流量术语，继续扫描同句的其他指令。
+    s = re.sub(r"净(?:买入|卖出)", "净流量", s)
+    s = re.sub(r"(?:不|别|切忌|避免|不要|勿)(?:盲目|急着)?(?:追涨杀跌|追涨|杀跌|抄底|加仓|减仓|买入|卖出)", "风险提醒", s)
     hits: list[str] = []
     categories: list[str] = []
     for cat, pat in COMPLIANCE_PATTERNS:

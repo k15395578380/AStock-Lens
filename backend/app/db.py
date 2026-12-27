@@ -349,6 +349,220 @@ class IntradayTimeseries(Base):
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
 
 
+class TimelineBetVerdict(Base):
+    __tablename__ = "timeline_bet_verdicts"
+    id = Column(Integer, primary_key=True)
+    trade_date = Column(String(10), index=True, nullable=False)
+    branch_code = Column(String(32))
+    hypothesis_text = Column(Text)
+    verdict_status = Column(String(32), default="PENDING")
+    culprit_industries = Column(Text)
+
+
+class HumanDeltaLedger(Base):
+    __tablename__ = "human_delta_ledger"
+    id = Column(Integer, primary_key=True)
+    trade_date = Column(String(10), index=True, nullable=False)
+    slot = Column(String(32))
+    market_regime = Column(Text)
+    ai_stance = Column(Text)
+    human_stance = Column(Text)
+    stance_shifted = Column(Integer, default=0)
+    next_3d_return_pct = Column(Float)
+    mood_capsule = Column(Text)
+
+
+class ResearchRow:
+    id = Column(Integer, primary_key=True)
+    tenant_id = Column(String(128), nullable=False, index=True)
+    user_id = Column(Integer, nullable=False)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ResearchSource(ResearchRow, Base):
+    __tablename__ = "research_sources"
+    __table_args__ = (UniqueConstraint("tenant_id", "source_key"),)
+    source_key = Column(Text)
+    name = Column(Text)
+    domain = Column(Text)
+    source_kind = Column(Text)
+    priority = Column(Integer)
+    base_url = Column(Text)
+    credential_type = Column(Text)
+    terms_status = Column(Text)
+    status = Column(Text)
+    config_json = Column(JSON)
+    last_error = Column(Text)
+    last_success_at = Column(DateTime)
+
+
+class ResearchDocument(ResearchRow, Base):
+    __tablename__ = "research_documents"
+    __table_args__ = (UniqueConstraint("tenant_id", "document_key"),)
+    document_key = Column(Text)
+    source_id = Column(Integer)
+    source_name = Column(Text)
+    title = Column(Text)
+    source_url = Column(Text)
+    request_params = Column(JSON)
+    published_at = Column(Text)
+    effective_at = Column(Text)
+    raw_file_path = Column(Text)
+    raw_content = Column(Text)
+    file_hash = Column(Text)
+    source_version = Column(Text)
+    meta_json = Column(JSON)
+    status = Column(Text)
+    collected_at = Column(DateTime, default=datetime.now)
+
+
+class ResearchFact(ResearchRow, Base):
+    __tablename__ = "research_facts"
+    __table_args__ = (UniqueConstraint("tenant_id", "fact_key", "revision"),)
+    fact_key = Column(Text)
+    domain = Column(Text)
+    indicator = Column(Text)
+    entity = Column(Text)
+    value_float = Column(Float)
+    value_text = Column(Text)
+    unit = Column(Text)
+    period = Column(Text)
+    published_at = Column(Text)
+    effective_at = Column(Text)
+    source_document_id = Column(Integer)
+    revision = Column(Integer)
+    status = Column(Text)
+    confidence = Column(Float)
+    provenance_json = Column(JSON)
+
+
+class ResearchMetric(ResearchRow, Base):
+    __tablename__ = "research_metrics"
+    __table_args__ = (UniqueConstraint("tenant_id", "metric_key", "calculation_version"),)
+    metric_key = Column(Text)
+    domain = Column(Text)
+    name = Column(Text)
+    value_float = Column(Float)
+    value_text = Column(Text)
+    unit = Column(Text)
+    period = Column(Text)
+    formula = Column(Text)
+    input_fact_ids = Column(JSON)
+    calculation_version = Column(Text)
+    status = Column(Text)
+
+
+class ResearchEvent(ResearchRow, Base):
+    __tablename__ = "research_events"
+    __table_args__ = (UniqueConstraint("tenant_id", "event_key"),)
+    event_key = Column(Text)
+    event_type = Column(Text)
+    name = Column(Text)
+    published_at = Column(Text)
+    effective_at = Column(Text)
+    affected_assets = Column(JSON)
+    source_document_ids = Column(JSON)
+    raw_content = Column(Text)
+    market_reaction = Column(JSON)
+    follow_up_status = Column(Text)
+    status = Column(Text)
+
+
+class ResearchSnapshot(ResearchRow, Base):
+    __tablename__ = "research_snapshots"
+    __table_args__ = (UniqueConstraint("tenant_id", "snapshot_key"),)
+    snapshot_key = Column(Text)
+    name = Column(Text)
+    domain = Column(Text)
+    as_of_time = Column(Text)
+    fact_ids = Column(JSON)
+    metric_ids = Column(JSON)
+    event_ids = Column(JSON)
+    source_hash = Column(Text)
+    schema_version = Column(Text)
+    is_sealed = Column(Integer)
+    status = Column(Text)
+    sealed_at = Column(DateTime)
+
+
+class ResearchTask(ResearchRow, Base):
+    __tablename__ = "research_tasks"
+    __table_args__ = (UniqueConstraint("tenant_id", "task_key"),)
+    task_key = Column(Text)
+    report_type = Column(Text)
+    period_start = Column(Text)
+    period_end = Column(Text)
+    as_of_time = Column(Text)
+    scope = Column(JSON)
+    core_question = Column(Text)
+    allowed_source_keys = Column(JSON)
+    snapshot_id = Column(Integer)
+    status = Column(Text)
+    review_status = Column(Text)
+
+
+class ResearchClaim(ResearchRow, Base):
+    __tablename__ = "research_claims"
+    task_id = Column(Integer)
+    claim_text = Column(Text)
+    claim_type = Column(Text)
+    support_conditions = Column(JSON)
+    falsification_conditions = Column(JSON)
+    fact_ids = Column(JSON)
+    event_ids = Column(JSON)
+    status = Column(Text)
+
+
+class ResearchReportVersion(ResearchRow, Base):
+    __tablename__ = "research_report_versions"
+    __table_args__ = (UniqueConstraint("tenant_id", "task_id", "version"),)
+    task_id = Column(Integer)
+    version = Column(Integer)
+    snapshot_id = Column(Integer)
+    output_format = Column(Text)
+    content_json = Column(JSON)
+    content_text = Column(Text)
+    ai_model = Column(Text)
+    reviewer = Column(Text)
+    review_notes = Column(Text)
+    status = Column(Text)
+    approved_at = Column(DateTime)
+    published_at = Column(DateTime)
+
+
+class ResearchEvidenceLink(ResearchRow, Base):
+    __tablename__ = "research_evidence_links"
+    task_id = Column(Integer)
+    report_version_id = Column(Integer)
+    claim_id = Column(Integer)
+    evidence_type = Column(Text)
+    evidence_id = Column(Integer)
+    locator = Column(Text)
+    note = Column(Text)
+
+
+class ResearchAIRun(ResearchRow, Base):
+    __tablename__ = "research_ai_runs"
+    task_id = Column(Integer)
+    snapshot_id = Column(Integer)
+    scene = Column(Text)
+    provider = Column(Text)
+    model = Column(Text)
+    prompt_version = Column(Text)
+    input_digest = Column(Text)
+    route_policy = Column(JSON)
+    status = Column(Text)
+    output_digest = Column(Text)
+    fallback_status = Column(Text)
+    input_tokens = Column(Integer)
+    output_tokens = Column(Integer)
+    cost_cny = Column(Float)
+    error = Column(Text)
+    finished_at = Column(DateTime)
+    started_at = Column(DateTime, default=datetime.now)
+
+
 def init_db() -> None:
     Base.metadata.create_all(engine)
     # 旧审计记录保留 NULL，避免把未测量的延迟计为零。

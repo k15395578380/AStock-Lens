@@ -90,6 +90,11 @@ def extract_json_safely(text: Any) -> Any:
                 obj, _ = decoder.raw_decode(cand[start:])
                 if isinstance(obj, (dict, list)):
                     return obj
-            except Exception:
-                continue
+            except json.JSONDecodeError as exc:
+                # Only repair an unterminated final string at the outer level.
+                if exc.msg.startswith("Unterminated string"):
+                    try:
+                        return json.loads(cand[start:] + '"' + ("}" if m.group() == "{" else "]"))
+                    except json.JSONDecodeError:
+                        pass
     return None

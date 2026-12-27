@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+STYLE_CORPUS = Path(__file__).resolve().parent / "fixtures" / "dakang_style_corpus.json"
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "backend"))
 
@@ -30,9 +31,7 @@ class TestDakang100xUpgrade(unittest.TestCase):
         os.environ["ASTOCK_DATA_DIR"] = cls._tmp.name
         os.environ["ASTOCK_DATABASE_URL"] = f"sqlite:///{cls._tmp.name}/test_app.db"
         # 复制清理后的范文库到隔离测试目录
-        src_corpus = ROOT / "data" / "dakang_style_corpus.json"
-        if src_corpus.exists():
-            (Path(cls._tmp.name) / "dakang_style_corpus.json").write_bytes(src_corpus.read_bytes())
+        (Path(cls._tmp.name) / STYLE_CORPUS.name).write_bytes(STYLE_CORPUS.read_bytes())
 
         from app.db import init_db
         init_db()
@@ -44,8 +43,7 @@ class TestDakang100xUpgrade(unittest.TestCase):
     def test_01_corpus_cleaned_and_rules_only_block_ai_slop(self) -> None:
         from app.services.anti_ai_slop import audit_anti_ai_slop
 
-        corpus_path = ROOT / "data" / "dakang_style_corpus.json"
-        corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
+        corpus = json.loads(STYLE_CORPUS.read_text(encoding="utf-8"))
         self.assertEqual(len(corpus["articles"]), 11)
         for art in corpus["articles"]:
             self.assertFalse(art["content"].startswith("大家好，我是老虎"))

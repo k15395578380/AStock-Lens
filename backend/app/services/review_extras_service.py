@@ -23,6 +23,15 @@ def _build_watchlist_digest() -> dict[str, Any]:
     }
 
 
+def _build_rule_headline(*, diff_yi, up_cnt, down_cnt, top_ind_name, bot_ind_name, **metrics):
+    volume = "量能持平" if diff_yi == 0 else "量能待核" if diff_yi is None else "放量" if diff_yi > 0 else "缩量"
+    if up_cnt > down_cnt:
+        return f"{volume}，上涨家数占优，{top_ind_name or '强势行业'}领涨"
+    if down_cnt > up_cnt:
+        return f"{volume}，下跌家数占优，{bot_ind_name or '弱势行业'}承压"
+    return f"{volume}，涨跌家数持平，板块分化"
+
+
 def _build_dynamic_rule_review_verdict(
     sh_pct: float,
     cy_pct: float,
@@ -41,6 +50,8 @@ def _build_dynamic_rule_review_verdict(
     top_ind_str: str,
     bot_ind_str: str,
     etf_summary: dict[str, Any],
+    top_leader_name: str = "",
+    dt_leader_name: str = "",
 ) -> tuple[str, str, list[str]]:
     """按当日真实收盘市况生成黄金三段式（收盘阶段定调 + 核心变量 + 次日关键观察信号），彻底告别绿黄红三态两头堵。"""
     tot_stocks = max(1, up_cnt + down_cnt)
@@ -50,6 +61,11 @@ def _build_dynamic_rule_review_verdict(
     tot_ref = f"{tot_yi:.0f}亿" if tot_yi else "今日量能"
     etf_diff = etf_summary.get("latest_diff_yi") if etf_summary.get("available") else None
     etf_hint = f"，宽基ETF单日份额{etf_diff:+.2f}亿份" if etf_diff is not None else ""
+
+    if top_leader_name:
+        top_ind_str += f"（{top_leader_name}）"
+    if dt_leader_name:
+        bot_ind_str += f"（{dt_leader_name}）"
 
     # 分档 1：普跌调整日
     if up_ratio <= 35.0 or sh_pct <= -0.8 or cy_pct <= -1.6:
@@ -173,7 +189,7 @@ def build_review_extras(
     def _fetch_etf() -> dict[str, Any]:
         etf_res = get_etf_flow_overview(window="3m", force=False, include_spot=False)
         if not etf_res.get("available"):
-            return {"available": False}
+            return etf_res
         stats = etf_res.get("stats") or {}
         series = etf_res.get("series") or []
         latest_diff = None
@@ -345,22 +361,25 @@ def build_review_extras(
         else (etf_summary.get("summary_text") or "宽基 ETF 日频份额将在上交所收盘披露后自动更新")
     )
 
+    headline = _build_rule_headline(
+        diff_yi=diff_yi, up_cnt=up_cnt, down_cnt=down_cnt,
+        top_ind_name=ind_top[0]["name"] if ind_top else "",
+        bot_ind_name=ind_bottom[0]["name"] if ind_bottom else "",
+    )
     key_points = [
         {
-            "tag": "大盘量能",
+            "tag": "大盘与交投",
             "title": f"上证 {sh.get('pct', 0):+.2f}% / 创业板 {cy.get('pct', 0):+.2f}%，两市成交 {vol_desc}" if sh.get("pct") is not None else f"两市成交 {vol_desc}",
             "hint": f"情绪温度 {sentiment.get('temperature', '--')}℃，{sentiment.get('stage', '常规震荡')}",
         },
-        {
-            "tag": "赚钱效应",
-            "title": f"涨 {up_cnt} / 跌 {down_cnt}，涨停 {zt_cnt} / 炸板 {zb_cnt}（封板率 {seal_rate}%），昨涨停今溢价 {prem_str}（晋级率 {promo_str}）",
-            "hint": f"{ladder_struct_label} · 领涨主线：{top_ind_str}",
-        },
-        {
-            "tag": "资金与催化",
-            "title": etf_line,
-            "hint": f"关注催化：{catalysts[0]['title'][:42]}" if catalysts else f"回调方向：{bot_ind_str}",
-        },
+        {"tag": "涨跌停与情绪", "title": f"涨停 {zt_cnt} / 跌停 {dt_cnt} / 炸板 {zb_cnt}",
+         "hint": f"封板率 {seal_rate}% · {ladder_struct_label}"},
+        {"tag": "赚钱效应", "title": f"涨 {up_cnt} / 跌 {down_cnt}",
+         "hint": f"昨涨停今溢价 {prem_str}（晋级率 {promo_str}）"},
+        {"tag": "领涨爆发", "title": top_ind_str, "hint": (payload.get("sector_vane") or {}).get("style_label", "")},
+        {"tag": "领跌被砸", "title": bot_ind_str, "hint": etf_line},
+        {"tag": "核心消息面", "title": catalysts[0]["title"] if catalysts else "暂无已核实催化",
+         "hint": catalysts[0].get("source", "") if catalysts else ""},
     ]
 
     rule_verdict, rule_vars, rule_sigs = _build_dynamic_rule_review_verdict(
@@ -481,7 +500,7 @@ def build_review_extras(
     wechat_lines.append(f"{next_idx}. 当前盘面定调：{stage_verdict}")
     wechat_lines.append(f"{next_idx + 1}. 核心变量：{key_variables}")
     wechat_lines.append(
-        f"{next_idx + 2}. 次日关键观察与应对路标：\n"
+        f"{next_idx + 2}. 应对与执行姿态：\n"
         + "\n".join(f"   • {s}" for s in watch_signals)
     )
     if hard_defenses.get("signposts"):
@@ -517,6 +536,13 @@ def build_review_extras(
         "falsify_line": falsify_line,
         "card_hero": card_hero,
         "client_card": {
+            "headline": headline,
+            "header_summary_line": f"两市成交 {vol_desc} · 上涨 {up_cnt} 家 · 下跌 {down_cnt} 家",
+            "sector_vane": payload.get("sector_vane") or {},
+            "limit_down_stocks": payload.get("limit_down_stocks") or [],
+            "broken_stocks": payload.get("broken_stocks") or [],
+            "zt_sector_top": payload.get("zt_sector_top") or [],
+            "smash_sector_top": payload.get("smash_sector_top") or [],
             "subtitle": "大盘复盘 · 赚钱效应 · 阶段定调与次日关键观察",
             "card_hero": card_hero,
             "key_points": key_points,

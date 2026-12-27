@@ -430,10 +430,12 @@ def compute_whitebox_valuation(
 
     if is_price_position_only:
         w_code, w_label = "hk_px_only", "港股·看同业锚/反向预期"
-    elif paradigm_shift_triggered:
+    elif paradigm_shift_triggered and sample_days >= MIN_HISTORY_SAMPLE_DAYS:
         w_code, w_label = "paradigm_shift", "范式切换·看反向预期"
+    elif sample_days <= 0:
+        w_code, w_label = "data_gap", "历史数据暂缺·看同业锚"
     elif not history_valid:
-        w_code, w_label = "new_sample", "样本不足·看同业锚"
+        w_code, w_label = "new_sample", "次新样本不足·看同业锚"
     elif pct_val is None:
         w_code, w_label = "unknown", "分位数据待补充"
     elif pct_val <= 30.0:

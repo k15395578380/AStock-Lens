@@ -10,6 +10,7 @@ import concurrent.futures
 import logging
 import pickle
 import sqlite3
+from ..read_pool import ReadPool
 import threading
 import time
 import zlib
@@ -45,11 +46,6 @@ _writes_since_gc = 0
 
 _db_write_lock = threading.Lock()
 _db_con: sqlite3.Connection | None = None
-_local = threading.local()
-_read_conns: list[sqlite3.Connection] = []
-_read_conns_lock = threading.Lock()
-
-
 def _open_cache_conn() -> sqlite3.Connection:
     con = sqlite3.connect(str(CACHE_DB_PATH), timeout=15.0, check_same_thread=False)
     con.execute("PRAGMA journal_mode=WAL;")
@@ -79,15 +75,7 @@ def _ensure_db() -> sqlite3.Connection:
         return _db_con
 
 
-def _get_read_conn() -> sqlite3.Connection:
-    _ensure_db()
-    con = getattr(_local, "con", None)
-    if con is None:
-        con = _open_cache_conn()
-        _local.con = con
-        with _read_conns_lock:
-            _read_conns.append(con)
-    return con
+_read_pool = ReadPool(_open_cache_conn)
 
 
 def _close_all() -> None:
@@ -99,13 +87,7 @@ def _close_all() -> None:
             except Exception:
                 pass
             _db_con = None
-    with _read_conns_lock:
-        for c in _read_conns:
-            try:
-                c.close()
-            except Exception:
-                pass
-        _read_conns.clear()
+    _read_pool.close()
 
 
 atexit.register(_close_all)
@@ -126,8 +108,9 @@ def get(key: str, allow_stale: bool = False) -> Any:
                 _mem.pop(key, None)
 
     try:
-        con = _get_read_conn()
-        row = con.execute("SELECT exp, payload FROM cache_entries WHERE key = ?", (key,)).fetchone()
+        _ensure_db()
+        with _read_pool.connection() as con:
+            row = con.execute("SELECT exp, payload FROM cache_entries WHERE key = ?", (key,)).fetchone()
         if row is not None:
             exp, blob = float(row[0]), row[1]
             if exp > now or allow_stale:
@@ -371,11 +354,12 @@ def stats() -> dict[str, Any]:
     expired_rows = 0
     payload_kb = 0.0
     try:
-        con = _get_read_conn()
-        row = con.execute("SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM cache_entries").fetchone()
-        disk_rows = int(row[0] or 0)
-        payload_kb = round(float(row[1] or 0) / 1024.0, 1)
-        expired_rows = int(con.execute("SELECT COUNT(*) FROM cache_entries WHERE exp <= ?", (now,)).fetchone()[0] or 0)
+        _ensure_db()
+        with _read_pool.connection() as con:
+            row = con.execute("SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM cache_entries").fetchone()
+            disk_rows = int(row[0] or 0)
+            payload_kb = round(float(row[1] or 0) / 1024.0, 1)
+            expired_rows = int(con.execute("SELECT COUNT(*) FROM cache_entries WHERE exp <= ?", (now,)).fetchone()[0] or 0)
     except Exception:
         pass
     db_kb = round(CACHE_DB_PATH.stat().st_size / 1024.0, 1) if CACHE_DB_PATH.exists() else 0.0

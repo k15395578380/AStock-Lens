@@ -580,7 +580,7 @@ def _enrich_a_ipo(item: dict[str, Any], thermo: dict[str, Any], today: date) -> 
     main_biz = str(item.get("main_business") or "").strip()
     industry = str(item.get("industry") or "").strip() or _infer_ipo_industry(main_biz, str(item.get("name") or ""))
 
-    pe_ratio = safe_round(pe / ind_pe, 2) if (pe and ind_pe and ind_pe > 0) else None
+    pe_ratio = safe_round(pe / ind_pe, 2) if (pe and pe > 0 and ind_pe and ind_pe > 0) else None
     risk_score = 0
     risk_reasons: list[str] = []
 
@@ -617,6 +617,27 @@ def _enrich_a_ipo(item: dict[str, Any], thermo: dict[str, Any], today: date) -> 
     else:
         risk_level, risk_label = "low", "破发风险较低"
 
+    tags = []
+    if board == "北交所":
+        tags.append("北交所现金冻资")
+    if board in {"科创板", "创业板"}:
+        tags.append("双创高波动")
+    if px and px >= 60:
+        tags.append("高单签成本")
+    complete = pe_ratio is not None and px is not None and px > 0
+    if not complete:
+        risk_level, risk_label = "unknown", "估值或发行价暂缺"
+        tags.append("估值暂缺")
+        tier = "data_missing"
+    elif val_status == "red":
+        tags.append("溢价发行")
+        tier = "cautious_high_val"
+    elif val_status == "green":
+        tags.append("显著折价")
+        tier = "discount_low_risk" if risk_level == "low" else "discount"
+    else:
+        tier = "industry_range"
+
     if board == "北交所":
         cash_val = item.get("top_cash_wan") or item.get("top_mktcap_wan")
         cash_hint = f"顶格需备现金约 {cash_val} 万元" if cash_val else "需全额预缴现金"
@@ -649,6 +670,9 @@ def _enrich_a_ipo(item: dict[str, Any], thermo: dict[str, Any], today: date) -> 
         "pe_to_industry": pe_ratio,
         "val_status": val_status,
         "val_label": val_label,
+        "data_complete": complete,
+        "profile_tags": tags,
+        "tier_code": tier,
         "risk_level": risk_level,
         "risk_label": risk_label,
         "risk_reasons": risk_reasons,
@@ -661,12 +685,27 @@ def _enrich_a_ipo(item: dict[str, Any], thermo: dict[str, Any], today: date) -> 
 def _enrich_kzz(item: dict[str, Any], today: date) -> dict[str, Any]:
     tv = item.get("transfer_value")
     rating = item.get("rating") or "待披露"
-    if tv is not None and tv >= 100:
-        risk_level, risk_label = "low", "转股价值足 · 破发风险低"
-    elif tv is not None and tv < 88:
+    scale = item.get("issue_scale_yi")
+    tags = []
+    if scale and 0 < scale < 5:
+        tags.append("小盘高弹性(<5亿)")
+    elif scale and scale >= 30:
+        tags.append("大盘稳健(≥30亿)")
+    weak = rating in {"A+", "A", "A-", "BBB+", "BBB", "BBB-"}
+    if weak:
+        tags.append(f"{rating}弱评级警示")
+    elif rating == "AAA":
+        tags.append("AAA高评级")
+    complete = tv is not None and tv > 0 and rating != "待披露" and scale is not None and scale > 0
+    if not complete:
+        risk_level, risk_label = "unknown", "转股价值、规模或评级暂缺"
+    elif weak:
+        risk_level, risk_label = "high", "弱评级警示"
+    elif tv < 100:
         risk_level, risk_label = "medium", "转股价值偏低 · 关注溢价"
     else:
-        risk_level, risk_label = "low", "常规信用申购 · 破发风险低"
+        risk_level, risk_label = "low", "转股价值足 · 破发风险低"
+    tier = risk_level if complete else "data_missing"
 
     today_str = today.strftime("%Y-%m-%d")
     ad = item.get("apply_date") or ""
@@ -676,6 +715,9 @@ def _enrich_kzz(item: dict[str, Any], today: date) -> dict[str, Any]:
 
     return {
         **item,
+        "data_complete": complete,
+        "profile_tags": tags,
+        "tier_code": tier,
         "risk_level": risk_level,
         "risk_label": risk_label,
         "account_rule": f"零市值零资金信用申购（评级 {rating} · 顶格 100 万元，中签后缴款 ¥1000/签）",
@@ -792,6 +834,9 @@ def get_ipo_radar_workspace(
                 "apply_code": it["apply_code"],
                 "name": it["name"],
                 "price_text": f"¥{it['issue_price']}" if it.get("issue_price") else "待定价",
+                "data_complete": it["data_complete"],
+                "profile_tags": it["profile_tags"],
+                "tier_code": it["tier_code"],
                 "risk_level": it["risk_level"],
                 "risk_label": it["risk_label"],
                 "val_label": it["val_label"],
@@ -827,6 +872,9 @@ def get_ipo_radar_workspace(
                 "apply_code": it["apply_code"],
                 "name": it["name"],
                 "price_text": f"¥{it['issue_price']}" if it.get("issue_price") else "--",
+                "data_complete": it["data_complete"],
+                "profile_tags": it["profile_tags"],
+                "tier_code": it["tier_code"],
                 "risk_level": it["risk_level"],
                 "risk_label": "首日上市观察",
                 "val_label": it["val_label"],
@@ -847,6 +895,9 @@ def get_ipo_radar_workspace(
                 "apply_code": it["apply_code"],
                 "name": it["name"],
                 "price_text": f"规模{it['issue_scale_yi']}亿" if it.get("issue_scale_yi") else "信用申购",
+                "data_complete": it["data_complete"],
+                "profile_tags": it["profile_tags"],
+                "tier_code": it["tier_code"],
                 "risk_level": it["risk_level"],
                 "risk_label": it["risk_label"],
                 "val_label": f"转股价值 {it['transfer_value']}" if it.get("transfer_value") else "",

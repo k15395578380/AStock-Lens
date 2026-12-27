@@ -298,8 +298,9 @@ def api_client_watchlist_apply_alert(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         return apply_watchlist_alert(
             code=str(body.get("code") or ""),
-            high_line=float(body.get("high_line") or 0),
-            low_line=float(body.get("low_line") or 0),
+            name=str(body.get("name") or ""),
+            alert_high=body.get("alert_high", body.get("high_line")),
+            alert_low=body.get("alert_low", body.get("low_line")),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -436,6 +437,70 @@ def api_post_client_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
         watchlist_count=body.get("watchlist_count") if isinstance(body.get("watchlist_count"), int) else None,
         alert_count=int(body.get("alert_count") or 1),
     )
+
+
+@app.post("/api/dakang/director-rewrite")
+def director_rewrite(payload: dict[str, Any]):
+    from .services.cockpit_snapshot_service import get_cockpit_snapshot
+    from .services.dakang_card_engine import build_phase_dakang_pack
+
+    note = str(payload.get("director_note") or "").strip()
+    if not note:
+        raise HTTPException(400, "请填写批注")
+    snapshot = get_cockpit_snapshot()
+    pack = build_phase_dakang_pack(
+        payload.get("phase", "midday"), payload.get("date") or snapshot.get("date"),
+        snapshot, at_hhmm=payload.get("at", ""), director_note=note,
+    )
+    return {"ok": True, "pack": pack}
+
+
+@app.post("/api/dakang/share")
+def create_share(payload: dict[str, Any]):
+    from .services.dakang_card_engine import create_tracked_share_link
+
+    if not isinstance(payload.get("card"), dict) or not payload["card"]:
+        raise HTTPException(400, "缺少分享卡片")
+    link = create_tracked_share_link(
+        phase=payload.get("phase", ""), date_str=payload.get("date", ""),
+        card=payload["card"], style=payload.get("style", "classic"),
+        channel_tag=payload.get("channel_tag", "微信私聊"),
+    )
+    return {"ok": True, **link}
+
+
+@app.get("/s/{share_id}")
+def share_page(share_id: str):
+    from .services.dakang_card_engine import render_tracked_share_html
+
+    page = render_tracked_share_html(share_id)
+    if not page:
+        raise HTTPException(404, "分享已失效")
+    return Response(page, media_type="text/html")
+
+
+@app.post("/api/dakang/share/{share_id}/event")
+async def share_event(share_id: str, request: Request):
+    from .services.dakang_card_engine import record_share_event
+
+    try:
+        payload = await request.json()
+        event = payload["event"]
+        dwell = max(0, int(payload.get("dwell_sec", 0)))
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(400, "无效事件")
+    if event not in ("dwell", "helpful"):
+        raise HTTPException(400, "未知事件")
+    if not record_share_event(share_id, event, dwell):
+        raise HTTPException(404, "分享已失效")
+    return {"ok": True}
+
+
+@app.get("/api/dakang/shares")
+def share_stats(limit: int = Query(20, ge=1, le=200)):
+    from .services.dakang_card_engine import list_share_tracking_stats
+
+    return {"items": list_share_tracking_stats(limit)}
 
 
 @app.post("/api/compliance/check-headline")
