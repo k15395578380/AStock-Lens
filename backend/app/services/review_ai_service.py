@@ -21,7 +21,17 @@ from .utils import clean_json
 log = logging.getLogger(__name__)
 
 
+def _assert_review_gate_passed(data: dict[str, Any]) -> dict[str, Any]:
+    from .fact_gate import gate_market_review_facts
+
+    gate = data.get("fact_gate") or gate_market_review_facts(data)
+    if not gate.get("conclusion_allowed"):
+        raise ValueError("复盘质检未通过：" + "、".join(gate.get("blocked_reasons") or []))
+    return gate
+
+
 def _build_review_ai_messages(date_str: str, data: dict[str, Any]) -> list[dict[str, str]]:
+    gate = _assert_review_gate_passed(data)
     facts: dict[str, Any] = {
         "复盘日期": date_str,
         "核心指数": data["indices"],
@@ -32,9 +42,11 @@ def _build_review_ai_messages(date_str: str, data: dict[str, Any]) -> list[dict[
         "当日识别主线题材": data["main_themes"],
         "领涨行业TOP6": data["industry_top"][:6],
         "领跌行业TOP4": data["industry_bottom"][:4],
-        "宽基ETF资金动向": data.get("etf_flow_summary"),
         "核心消息催化": [c["title"] for c in (data.get("news_catalysts") or [])[:5]],
     }
+    etf = data.get("etf_flow_summary") or {}
+    if etf.get("available") and not etf.get("quarantined") and "etf_flow_summary" not in gate.get("quarantined_fields", []):
+        facts["宽基ETF份额动向"] = etf
     if data.get("prior_verification"):
         facts["前序三态路标客观验真"] = data["prior_verification"]
     try:

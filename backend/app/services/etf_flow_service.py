@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import math
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -42,6 +43,28 @@ SZSE_CORE_BROAD_ETFS: dict[str, str] = {
 ETF_SCALE_STORE_KEY = "macro_sse_broad_etf_shares_v1"
 
 
+ETF_MAX_DAILY_CHANGE_PCT = 10.0
+
+
+def sanitize_etf_shares_series(series: dict[str, float]):
+    cleaned = {}
+    quarantined = []
+    previous = None
+    for day, raw in sorted(series.items()):
+        try:
+            shares = float(raw)
+        except (TypeError, ValueError):
+            shares = math.nan
+        if not math.isfinite(shares) or shares <= 0:
+            quarantined.append({"date": day, "reason": "份额无效"})
+            continue
+        if previous and abs(shares - previous) * 100 > ETF_MAX_DAILY_CHANGE_PCT * previous:
+            quarantined.append({"date": day, "reason": "相对上次有效份额变动超过10%"})
+            continue
+        cleaned[day] = previous = shares
+    return cleaned, quarantined
+
+
 def _parse_sse_scale_total_yi(df: pd.DataFrame) -> float | None:
     """从上交所 ETF 规模表提取 8 只宽基 ETF 合计份额（统一转为亿份）。"""
     if df is None or df.empty:
@@ -52,15 +75,19 @@ def _parse_sse_scale_total_yi(df: pd.DataFrame) -> float | None:
         return None
 
     sub = df[df[code_col].astype(str).str.zfill(6).isin(SSE_BROAD_ETFS.keys())].copy()
-    if sub.empty:
+    if len(sub) != len(SSE_BROAD_ETFS) or sub[code_col].astype(str).str.zfill(6).nunique() != len(sub):
         return None
     vals = pd.to_numeric(sub[share_col], errors="coerce").dropna()
-    if vals.empty:
+    if len(vals) != len(sub) or not vals.map(math.isfinite).all() or (vals <= 0).any():
         return None
     raw_sum = float(vals.sum())
+    if "亿" in str(share_col):
+        return round(raw_sum, 2)
+    if "万" in str(share_col):
+        return round(raw_sum / 1e4, 2)
     if raw_sum > 1e9:
         return round(raw_sum / 1e8, 2)
-    if "万" in str(share_col) or raw_sum > 1e5:
+    if raw_sum > 1e5:
         return round(raw_sum / 1e4, 2)
     return round(raw_sum, 2)
 
@@ -185,6 +212,11 @@ def get_etf_flow_overview(
         else pd.DataFrame(columns=["date", "nav"])
     )
 
+    latest = max(shares_map or {}, default=None)
+    shares_map, quarantined = sanitize_etf_shares_series(shares_map or {})
+    if latest and latest not in shares_map:
+        return {"available": False, "quarantined": True, "quarantined_dates": quarantined,
+                "message": f"{latest} 宽基 ETF 份额异常，已隔离"}
     if not shares_map:
         return clean_json({
             "available": False,
@@ -278,6 +310,7 @@ def get_etf_flow_overview(
     return clean_json({
         "available": True,
         "window": window,
+        "quarantined_dates": quarantined,
         "nav_code": target_nav_code,
         "nav_name": target_nav_name,
         "start_date": series[0]["date"],
