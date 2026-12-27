@@ -264,3 +264,29 @@ def test_periodic_edit_uses_same_news_and_materials_as_generation():
         news.assert_called_once_with(start_date="2026-12-07", end_date="2026-12-11", limit=10)
         assert result["grounding"]["checked_count"] == 2
         db.return_value.__enter__.return_value.commit.assert_called_once()
+
+
+def test_partial_edit_cannot_overwrite_hidden_periodic_sections():
+    from app.services import periodic_report_service as periodic
+
+    bounds = {"review_start": "2026-12-07", "review_key_date": "2026-12-11", "review_end": "2026-12-11"}
+    snapshot = {"as_of_date": "2026-12-11", "facts": {}, "fact_hash": "test"}
+    previous = {"review": {"headline": "上涨9%"}, "advice": {"primary_playbook": "保持观察"}}
+    row = Mock(data=previous)
+    with (
+        patch.object(periodic, "resolve_natural_period_bounds", return_value=bounds),
+        patch.object(periodic, "get_periodic_config", return_value={}),
+        patch.object(periodic, "load_latest_fact_snapshot", return_value=snapshot),
+        patch.object(periodic, "_collect_period_key_news", return_value=[]),
+        patch.object(periodic, "get_period_materials", return_value={}),
+        patch.object(periodic, "SessionLocal") as db,
+    ):
+        session = db.return_value.__enter__.return_value
+        session.execute.return_value.scalar_one_or_none.return_value = row
+        with pytest.raises(NumericGroundingError, match="局部覆盖"):
+            periodic.save_periodic_five_lenses({
+                "period_key_date": "2026-12-11", "review": {}, "advice": {"primary_playbook": "等待"},
+                "wechat_copy": "等待", "wechat_outreach": {"broadcast": "等待"},
+            })
+        session.commit.assert_not_called()
+        assert row.data == previous

@@ -2280,6 +2280,13 @@ def save_periodic_five_lenses(payload: dict[str, Any]) -> dict[str, Any]:
             row = Report(kind="periodic_report", ref=g_key, date=key_date, data=persist_data, ai_text=wechat_copy, ai_model="custom")
             s.add(row)
         else:
+            # 核验失败的旧稿在编辑器中呈现空白，禁止局部编辑把隐藏章节覆盖掉。
+            previous = row.data or {}
+            sections = (*narrative, "wechat_copy", "wechat_outreach", "reasoning_brief")
+            old_content = {key: previous.get(key) for key in sections}
+            if not verify_numeric_grounding(old_content, sources)["passed"]:
+                if any(previous.get(key) and not payload.get(key) for key in sections):
+                    raise NumericGroundingError("旧稿存在无出处数字，已阻止局部覆盖。请先补齐证据或提交完整修订稿。")
             row.data = persist_data
             row.ai_text = wechat_copy
             row.updated_at = datetime.now()
