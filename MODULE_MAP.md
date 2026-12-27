@@ -8,6 +8,7 @@
 ## 1. 盘后复盘与写作（Review）
 | 功能块 | 前端文件 | 后端文件 |
 | --- | --- | --- |
+| 事实门与输出前数字出处核验 | — | `backend/app/services/fact_gate.py`、`fact_guard.py` |
 | 页面总容器（日期切换/刷新/布局） | `frontend/src/pages/ReviewPage.tsx` | `backend/app/services/review_service.py` |
 | 六大核心指数 + 点击展开分时图 + 两市量能 | `frontend/src/pages/review/ReviewIndexPanel.tsx` | `backend/app/services/intraday_mini_chart_service.py` |
 | 领涨主线 + 近5日持续性热力 + 展开成分股 | `frontend/src/pages/review/ReviewIndustryPanel.tsx` | `backend/app/services/ths_industry_service.py`、`review_service.py` |

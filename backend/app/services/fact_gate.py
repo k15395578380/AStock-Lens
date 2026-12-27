@@ -10,8 +10,47 @@
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime
-from typing import Any
+from typing import Any, Iterator
+
+from .fact_guard import verify_numeric_grounding
+
+
+class NumericGroundingError(ValueError):
+    """输出中存在无法追溯的事实数字。"""
+
+
+def require_numeric_grounding(output: Any, facts: Any = None) -> dict[str, Any]:
+    result = verify_numeric_grounding(output, facts)
+    if result["issues"]:
+        raise NumericGroundingError("无出处数字，已阻止输出：\n" + "\n".join(result["issues"]))
+    return result
+
+
+def grounded_stream(events: Iterator[str], facts: Any, on_complete=None) -> Iterator[str]:
+    """同一数字可能跨 delta。收到 done 后才允许持久化和发出正文。"""
+    chunks = []
+    for event in events:
+        payload = json.loads(event.removeprefix("data: "))
+        kind = payload.get("type")
+        if kind == "delta":
+            chunks.append(payload["text"])
+            continue
+        if kind == "done":
+            text = "".join(chunks)
+            try:
+                require_numeric_grounding(text, facts)
+                if on_complete:
+                    on_complete(text, payload.get("model", ""))
+            except NumericGroundingError as exc:
+                error = {"type": "error", "message": str(exc)}
+                yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
+                return
+            yield f"data: {json.dumps({'type': 'delta', 'text': text}, ensure_ascii=False)}\n\n"
+        yield event
+        if kind in ("done", "error"):
+            return
 
 
 def _build_gate_result(

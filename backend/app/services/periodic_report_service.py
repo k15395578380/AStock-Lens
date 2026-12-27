@@ -37,6 +37,7 @@ from ..market_store import market_store
 from . import cache, llm, jianwei, jianwei_narrative, research_metrics
 from .anti_ai_slop import HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop
 from .compliance_guard import check_advisor_compliance
+from .fact_gate import NumericGroundingError, require_numeric_grounding
 from .fact_guard import verify_numeric_grounding
 from .market_calendar import is_trade_date, latest_trade_date, local_only
 from .news_similarity import TitleIndex
@@ -58,6 +59,7 @@ from .periodic_materials_service import (
     compute_materials_fingerprint,
     get_period_materials,
     get_section_labels,
+    material_numeric_sources,
 )
 from .style_memory_service import build_few_shot_style_prompt
 from .thesis_service import list_theses
@@ -1179,7 +1181,6 @@ def _build_periodic_report_workspace_uncached(
             g_key, bounds, narrative, cfg
         )
         compliance = saved_payload.get("compliance") or {"passed": True, "hits": []}
-        grounding = saved_payload.get("grounding") or {"passed": True}
         style_audit = audit_anti_ai_slop(wechat_copy)
         fact_drift = bool(
             saved_payload.get("fact_hash")
@@ -1194,12 +1195,21 @@ def _build_periodic_report_workspace_uncached(
         source_mode = "rule_baseline"
         wechat_copy = _assemble_wechat_copy(g_key, bounds, narrative, cfg)
         compliance = check_advisor_compliance(wechat_copy)
-        bases = {k: facts.get(k) for k in ("indices", "cross_assets", "turnover", "weekly_rhythm",
-                 "annual_quarters", "attribution", "industries", "etf_note", "macro")}
-        grounding = verify_numeric_grounding(wechat_copy, [bases, issue["evidence"], prior_verif])
         style_audit = audit_anti_ai_slop(wechat_copy)
         fact_drift = False
 
+    grounding = verify_numeric_grounding(
+        [narrative, wechat_copy, wechat_outreach, reasoning_brief],
+        [facts, issue["evidence"], material_numeric_sources(period_materials), _periodic_news(bounds)],
+    )
+    # 历史文稿核验失败时保留事实工作台，供用户重新生成。
+    if not grounding["passed"]:
+        narrative = {"executive_summary": "", "review": {}, "macro_transmission": {}, "outlook": {}, "advice": {}}
+        wechat_copy = ""
+        wechat_outreach = {}
+        reasoning_brief = {}
+        style_audit = {}
+        compliance = {"passed": False}
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     return clean_json({
@@ -1264,6 +1274,13 @@ def _build_periodic_report_workspace_uncached(
 
 
 # ---------- Stage 4 & 5: 新闻语义去重 + 极简事实包 + 双通道低层摘要 + AI 生成与 SSE 流式 ----------
+
+def _periodic_news(bounds: dict[str, Any]) -> list[str]:
+    """生成、编辑、重读统一使用当期同一批次口径的快讯。"""
+    return _collect_period_key_news(
+        start_date=bounds["review_start"], end_date=bounds["review_end"], limit=10
+    )
+
 
 def _collect_period_key_news(
     start_date: str | None = None,
@@ -1684,12 +1701,7 @@ def _prepare_ai_inputs(
     cfg = ws["config"]
     fact_hash = str((ws.get("fact_snapshot") or {}).get("fact_hash") or "")
 
-    key_news = _collect_period_key_news(
-        start_date=bounds["review_start"],
-        end_date=bounds["review_end"],
-        lookback_days=int(meta["news_lookback_days"]),
-        limit=10,
-    )
+    key_news = _periodic_news(bounds)
     style_hint = build_few_shot_style_prompt(f"{meta['short_label']}展望", max_examples=1)
     prior_verif = _load_prior_period_verification(g_key, key_date, ws["indices"], bounds["review_end"])
     fact_packet = _build_compact_fact_packet(ws, prior_verif, g_key)
@@ -1733,10 +1745,16 @@ def _prepare_ai_inputs(
         "prior_verif": prior_verif,
         "sys_prompt": sys_prompt,
         "facts": {k: v for k, v in fact_packet.items() if k not in ("theses", "prior_verif", "auxiliary_lower_tier_context")},
-        "materials_block": materials_block,
+        "key_news": key_news,
         "user_sections": user_sections,
         "user_content": "\n\n".join(user_sections),
     }
+
+
+def _periodic_sources(ctx: dict[str, Any]) -> list[Any]:
+    workspace = ctx.get("ws") or {}
+    materials = workspace.get("materials") or {}
+    return [ctx["facts"], workspace.get("evidence"), material_numeric_sources(materials), ctx.get("key_news")]
 
 
 def _finalize_ai_report_payload(
@@ -1758,8 +1776,9 @@ def _finalize_ai_report_payload(
     wechat_copy = _assemble_wechat_copy(g_key, bounds, narrative, cfg)
     text = wechat_copy + "\n" + json.dumps(narrative, ensure_ascii=False) + "\n" + json.dumps(wechat_outreach, ensure_ascii=False)
     comp = check_advisor_compliance(text)
-    grounding_sources: Any = [ctx["facts"], ctx["materials_block"]] if ctx.get("materials_block") else ctx["facts"]
-    grounding = verify_numeric_grounding(text, grounding_sources)
+    grounding = require_numeric_grounding(
+        [parsed, narrative, wechat_copy, wechat_outreach, reasoning_brief], _periodic_sources(ctx)
+    )
     style_audit = audit_anti_ai_slop(wechat_copy + "\n" + wechat_outreach.get("broadcast", ""))
 
     _persist_ai_report(
@@ -1815,6 +1834,11 @@ def _check_cached_ai_report(ctx: dict[str, Any], force: bool) -> dict[str, Any] 
             "outlook": pdata.get("outlook") or {},
             "advice": pdata.get("advice") or {},
         }
+        outreach = pdata.get("wechat_outreach") or _build_default_wechat_outreach(g_key, bounds, narrative_stub)
+        grounding = require_numeric_grounding(
+            [narrative_stub, outreach, pdata.get("wechat_copy"), pdata.get("reasoning_brief")],
+            _periodic_sources(ctx),
+        )
         return clean_json({
             "ok": True,
             "cached": True,
@@ -1826,13 +1850,13 @@ def _check_cached_ai_report(ctx: dict[str, Any], force: bool) -> dict[str, Any] 
             "report": {
                 **narrative_stub,
                 "reasoning_brief": pdata.get("reasoning_brief") or {},
-                "wechat_outreach": pdata.get("wechat_outreach") or _build_default_wechat_outreach(g_key, bounds, narrative_stub),
+                "wechat_outreach": outreach,
                 "wechat_copy": pdata.get("wechat_copy") or "",
                 "source_mode": "ai",
                 "model": pdata.get("model") or (existing.ai_model if existing else "") or "",
                 "updated_at": existing.updated_at.strftime("%Y-%m-%d %H:%M:%S") if (existing and existing.updated_at) else "",
                 "compliance": pdata.get("compliance") or {"passed": True, "hits": []},
-                "grounding": pdata.get("grounding") or {"passed": True},
+                "grounding": grounding,
                 "style_audit": pdata.get("style_audit") or {"passed": True, "hits": []},
             },
             "history": _list_periodic_history(g_key),
@@ -2084,7 +2108,11 @@ def stream_periodic_ai_report(
         yield _sse_event("error", {"detail": f"事实包构建失败：{e}"})
         return
 
-    cached_res = _check_cached_ai_report(ctx, force=force)
+    try:
+        cached_res = _check_cached_ai_report(ctx, force=force)
+    except NumericGroundingError as exc:
+        yield _sse_event("error", {"detail": str(exc)})
+        return
     if cached_res is not None:
         cached_res["elapsed_sec"] = round(time.perf_counter() - t0, 2)
         yield _sse_event("stage", {"stage": "done", "label": "命中同事实指纹缓存，秒级恢复"})
@@ -2095,15 +2123,14 @@ def stream_periodic_ai_report(
 
     stage_after_key = {
         "reasoning": ("writing_mainline", "2/5 核心矛盾已出，正在写主线判断..."),
-        "review": ("writing_debate", "3/5 主线复盘已上屏，正在拆解多空分歧..."),
-        "macro_transmission": ("writing_outlook", "4/5 资金传导已上屏，正在推演下期情景..."),
-        "outlook": ("writing_advice", "5/5 情景底线已上屏，正在生成应对信号与微信话术..."),
+        "review": ("writing_debate", "3/5 主线复盘已生成，正在拆解多空分歧..."),
+        "macro_transmission": ("writing_outlook", "4/5 资金传导已生成，正在推演下期情景..."),
+        "outlook": ("writing_advice", "5/5 情景底线已生成，正在生成应对信号与微信话术..."),
     }
 
     raw_chunks: list[str] = []
     emitted_keys: set[str] = set()
     model_tag = ""
-    reasoning_brief: dict[str, Any] = {}
     stream_error = ""
     try:
         for item in llm.chat_stream(
@@ -2128,18 +2155,9 @@ def stream_periodic_ai_report(
             elif ev_type == "delta" and payload:
                 chunk = str(payload)
                 raw_chunks.append(chunk)
-                yield _sse_event("delta", {"text": chunk})
                 accumulated = "".join(raw_chunks)
                 newly_completed = _extract_completed_top_level_fields(accumulated, emitted_keys)
-                for k, v in newly_completed:
-                    elapsed = round(time.perf_counter() - t0, 1)
-                    if k == "reasoning" and isinstance(v, dict):
-                        reasoning_brief = _extract_reasoning_brief({"reasoning": v})
-                        if reasoning_brief:
-                            yield _sse_event("reasoning", reasoning_brief)
-                            yield _sse_event("partial", {"key": "reasoning", "value": reasoning_brief, "elapsed_sec": elapsed})
-                    else:
-                        yield _sse_event("partial", {"key": k, "value": v, "elapsed_sec": elapsed})
+                for k, _ in newly_completed:
                     if k in stage_after_key:
                         st_code, st_label = stage_after_key[k]
                         yield _sse_event("stage", {"stage": st_code, "label": st_label})
@@ -2156,11 +2174,23 @@ def stream_periodic_ai_report(
         yield _sse_event("error", {"detail": "模型输出未能解析为标准四幕结构，请重试"})
         return
 
-    if not reasoning_brief:
-        reasoning_brief = _extract_reasoning_brief(parsed)
+    reasoning_brief = _extract_reasoning_brief(parsed)
 
     yield _sse_event("stage", {"stage": "auditing", "label": "执行数字核验与合规审校..."})
-    final_res = _finalize_ai_report_payload(ctx, parsed, reasoning_brief, str(model_tag or ""), custom_focus)
+    try:
+        final_res = _finalize_ai_report_payload(ctx, parsed, reasoning_brief, str(model_tag or ""), custom_focus)
+    except NumericGroundingError as exc:
+        yield _sse_event("error", {"detail": str(exc)})
+        return
+    # 只发送实际核验过的 JSON，丢弃模型在 JSON 外拼接的文字或重复键。
+    yield _sse_event("delta", {"text": json.dumps(parsed, ensure_ascii=False)})
+    for key, value in parsed.items():
+        if key == "reasoning":
+            if not reasoning_brief:
+                continue
+            value = reasoning_brief
+            yield _sse_event("reasoning", value)
+        yield _sse_event("partial", {"key": key, "value": value, "elapsed_sec": round(time.perf_counter() - t0, 1)})
     final_res["elapsed_sec"] = round(time.perf_counter() - t0, 1)
     yield _sse_event("stage", {"stage": "done", "label": f"底稿已生成并归档（{final_res['elapsed_sec']}s）"})
     yield _sse_event("result", final_res)
@@ -2220,7 +2250,12 @@ def save_periodic_five_lenses(payload: dict[str, Any]) -> dict[str, Any]:
     style_audit = audit_anti_ai_slop(wechat_copy)
     snap = load_latest_fact_snapshot(g_key, key_date)
     evidence = snap["facts"] if snap and snap["as_of_date"] == bounds["review_end"] else _compute_period_facts_local(g_key, bounds)
-    grounding = verify_numeric_grounding(text, evidence)
+    materials = get_period_materials(g_key, key_date)
+    sources = [evidence, material_numeric_sources(materials), _periodic_news(bounds)]
+    grounding = require_numeric_grounding(
+        {**narrative, "wechat_copy": wechat_copy, "wechat_outreach": wechat_outreach,
+         "reasoning_brief": reasoning_brief}, sources
+    )
 
     persist_data = {
         "granularity": g_key,
@@ -2246,6 +2281,13 @@ def save_periodic_five_lenses(payload: dict[str, Any]) -> dict[str, Any]:
             row = Report(kind="periodic_report", ref=g_key, date=key_date, data=persist_data, ai_text=wechat_copy, ai_model="custom")
             s.add(row)
         else:
+            # 核验失败的旧稿在编辑器中呈现空白，禁止局部编辑把隐藏章节覆盖掉。
+            previous = row.data or {}
+            sections = (*narrative, "wechat_copy", "wechat_outreach", "reasoning_brief")
+            old_content = {key: previous.get(key) for key in sections}
+            if not verify_numeric_grounding(old_content, sources)["passed"]:
+                if any(previous.get(key) and not payload.get(key) for key in sections):
+                    raise NumericGroundingError("旧稿存在无出处数字，已阻止局部覆盖。请先补齐证据或提交完整修订稿。")
             row.data = persist_data
             row.ai_text = wechat_copy
             row.updated_at = datetime.now()

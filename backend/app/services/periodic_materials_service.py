@@ -21,6 +21,7 @@ from typing import Any
 
 from ..db import get_setting, set_setting
 from . import llm
+from .fact_guard import verify_numeric_grounding
 
 log = logging.getLogger(__name__)
 
@@ -215,8 +216,9 @@ def _distill_material_digest(title: str, clean_text: str, granularity: str) -> t
                 read_timeout=45.0,
                 cache_ttl=3600.0,
             )
-            if digest and len(digest.strip()) >= 60:
-                return digest.strip()[:MAX_DIGEST_CHARS], True
+            candidate = (digest or "").strip()[:MAX_DIGEST_CHARS]
+            if len(candidate) >= 60 and verify_numeric_grounding(candidate, excerpt)["passed"]:
+                return candidate, True
         except Exception as e:
             log.warning("素材 AI 脱水失败，回退首尾关键段截取: %s", e)
 
@@ -292,6 +294,7 @@ def add_period_material(
         "char_count": len(clean_text),
         "digest": digest,
         "ai_distilled": ai_distilled,
+        "numeric_verified": ai_distilled,
         "added_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
     }
     items.append(item)
@@ -318,6 +321,15 @@ def compute_materials_fingerprint(granularity: str, period_key: str) -> str:
     if not raw.strip("|"):
         return ""
     return hashlib.blake2b(raw.encode("utf-8"), digest_size=8).hexdigest()
+
+
+def material_numeric_sources(materials: dict[str, Any]) -> list[str]:
+    """直接摘录和与原文核验过的摘要可作为数字出处。"""
+    return [
+        str(item.get("digest") or "")
+        for item in materials.get("items") or []
+        if not item.get("ai_distilled") or item.get("numeric_verified") is True
+    ]
 
 
 def build_materials_prompt_block(granularity: str, period_key: str, override_thesis: str = "") -> str:

@@ -61,6 +61,7 @@ from .services.news_service import (
     poll_telegraph_news,
     query_news_feed,
 )
+from .services.fact_gate import NumericGroundingError, require_numeric_grounding
 from .services.client_writer_service import generate_client_write_draft, stream_client_write_draft
 from .services.review_catalyst_service import (
     purge_poisoned_catalyst_records,
@@ -716,6 +717,11 @@ def api_get_review(
 ) -> Response:
     try:
         data = build_market_review_data(target_date=date, force=force)
+        if data.get("ai_report"):
+            try:
+                require_numeric_grounding(data["ai_report"]["content"], data)
+            except NumericGroundingError as exc:
+                data = {**data, "ai_report": None, "ai_report_error": str(exc)}
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         etag = '"' + hashlib.blake2b(raw, digest_size=12).hexdigest() + '"'
         if not force and request.headers.get("if-none-match") == etag:
@@ -826,6 +832,8 @@ def api_generate_periodic_ai_report(payload: dict[str, Any] | None = None) -> di
             advisor_thesis=str(p.get("advisor_thesis") or ""),
             force=bool(p.get("force", False)),
         )
+    except NumericGroundingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except llm.LLMError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # noqa: BLE001
@@ -926,6 +934,8 @@ def api_save_periodic_five_lenses(payload: dict[str, Any]) -> dict[str, Any]:
 
     try:
         return save_periodic_five_lenses(payload or {})
+    except NumericGroundingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"保存五维研报修订失败：{e}") from e
 
@@ -1094,6 +1104,8 @@ def api_generate_review_ai(payload: AIRequestPayload) -> dict[str, Any]:
         )
         invalidate_review_cache(payload.date)
         return res
+    except NumericGroundingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except llm.LLMError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # noqa: BLE001
@@ -1172,6 +1184,8 @@ def api_client_write(payload: dict[str, Any]) -> dict[str, Any]:
             custom_focus=str(payload.get("custom_focus") or ""),
             provider=payload.get("provider"),
         )
+    except NumericGroundingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except llm.LLMError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # noqa: BLE001
@@ -1455,6 +1469,8 @@ def api_sector_lens_search_stocks(q: str = Query(default=""), limit: int = Query
 def api_sector_lens_ai_summary(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         return generate_sector_lens_ai_insight(payload)
+    except NumericGroundingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except llm.LLMError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # noqa: BLE001
