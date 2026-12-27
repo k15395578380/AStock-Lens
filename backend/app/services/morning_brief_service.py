@@ -360,6 +360,46 @@ def _fetch_tx_overseas_minute(item: dict[str, str]) -> dict[str, Any] | None:
     return res_obj
 
 
+def _fetch_tx_overseas_quotes_batch() -> dict[str, dict[str, Any]]:
+    codes = [item["code"] for item in OVERSEAS_TENCENT_TARGETS]
+    response = get_http_client().get("https://qt.gtimg.cn/q=" + ",".join(codes), timeout=8.0)
+    response.raise_for_status()
+    quotes = {}
+    for line in response.content.decode("gbk", errors="replace").split(";"):
+        key, _, value = line.strip().partition("=")
+        code = key.removeprefix("v_")
+        fields = value.strip('"').split("~")
+        if code in codes and len(fields) >= 35:
+            quotes[code] = {
+                "last": parse_cn_num(fields[3]), "prev_close": parse_cn_num(fields[4]),
+                "pct": parse_cn_num(fields[32]), "high": parse_cn_num(fields[33]),
+                "low": parse_cn_num(fields[34]), "quote_time": fields[30],
+            }
+    return quotes
+
+
+def _load_saved_overseas_curve(code: str):
+    saved = get_setting(f"hk_last_valid_curve:{code}") if code.startswith("hk") else None
+    if isinstance(saved, dict) and len(saved.get("points") or []) >= 5:
+        return dict(saved, source="saved", stale=True)
+    return None
+
+
+def _synthesize_curve_from_quote(item, quote):
+    """Display the two quoted prices without inventing intraday timestamps."""
+    prev, last = quote.get("prev_close"), quote.get("last")
+    if not prev or prev <= 0 or not last or last <= 0:
+        return None
+    pct = quote.get("pct")
+    if pct is None:
+        pct = round((last - prev) * 100 / prev, 2)
+    return {
+        **quote, "code": item["code"], "name": item["name"], "pct": pct,
+        "source": "tencent_quote", "session_date": str(quote.get("quote_time") or "")[:10],
+        "points": [{"t": "前收", "v": prev, "pct": 0}, {"t": "最新", "v": last, "pct": pct}],
+    }
+
+
 def _fetch_overseas_intraday() -> list[dict[str, Any]]:
     def _run() -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -372,6 +412,20 @@ def _fetch_overseas_intraday() -> list[dict[str, Any]]:
                         out.append(r)
                 except Exception as e:
                     log.debug("外盘分时子项异常: %s", e)
+        present = {row["code"] for row in out}
+        missing = [item for item in OVERSEAS_TENCENT_TARGETS if item["code"] not in present]
+        if missing:
+            try:
+                quotes = cache.cached("morning:overseas_quotes:tx_v1", ttl=300, fn=_fetch_tx_overseas_quotes_batch)
+            except Exception as exc:
+                log.warning("腾讯外盘批量报价失败: %s", exc)
+                quotes = {}
+            for item in missing:
+                code = item["code"]
+                curve = _synthesize_curve_from_quote(item, (quotes or {}).get(code, {}))
+                curve = curve or _load_saved_overseas_curve(code)
+                if curve:
+                    out.append(curve)
         order = {it["code"]: idx for idx, it in enumerate(OVERSEAS_TENCENT_TARGETS)}
         out.sort(key=lambda x: order.get(x["code"], 99))
         return out
