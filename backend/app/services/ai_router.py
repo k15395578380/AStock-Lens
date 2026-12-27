@@ -35,7 +35,7 @@ def defaults():
         priority=name in CORE
         model=MID
         channel="subscription"
-        if name in ("general","morning_news_editor","intraday_catalyst_editor","ipo_radar_digest","dakang_0","dakang_5"):
+        if name in ("general","review_catalyst","morning_news_editor","intraday_catalyst_editor","ipo_radar_digest","dakang_0","dakang_5"):
             channel="api"
         if name.startswith("periodic") or name in ("market_review","policy_digest","stock_research_digest","stock_deep_digest","dakang_2"):
             model=HEAVY
