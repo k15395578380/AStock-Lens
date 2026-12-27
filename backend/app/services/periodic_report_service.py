@@ -1995,6 +1995,35 @@ def _extract_completed_top_level_fields(raw_text: str, emitted: set[str]) -> lis
 
 
 @research_metrics.timed
+def propose_periodic_research_brief(granularity: str, end_date: str | None = None, custom_focus: str = ""):
+    from .periodic_fact_graph import compile_fact_graph, verify_claim_evidence_grounding
+    from .periodic_research_schema import build_brief_proposal_prompt, get_period_profile, normalize_research_brief
+
+    ctx = _prepare_ai_inputs(granularity, end_date, custom_focus)
+    key = ctx["g_key"]
+    graph = ctx.get("fact_graph") or compile_fact_graph(key, ctx["ws"], ctx["bounds"])
+    evidence = json.dumps(graph["nodes"], ensure_ascii=False)
+    raw, model = llm.chat_json(
+        messages=[
+            {"role": "system", "content": build_brief_proposal_prompt(key, ctx["bounds"])},
+            {"role": "user", "content": ctx["user_content"] + "\n证据账本：" + evidence},
+        ],
+        scene=f"periodic_{key}_report",
+    )
+    brief = normalize_research_brief(raw)
+    if not brief:
+        raise ValueError("研究提纲为空")
+    brief["confirmed"] = False
+    claims = [brief["core_contradiction"], brief["non_consensus_insight"], brief["client_interaction_angle"]]
+    for hypothesis in brief["hypotheses"]:
+        claims.extend(hypothesis[k] for k in ("title", "thesis", "verify_signal", "falsify_line"))
+    grounding = verify_claim_evidence_grounding("\n".join(claims), graph)
+    return {
+        "ok": grounding["passed"], "brief": brief, "grounding": grounding,
+        "schema_id": get_period_profile(key)["schema_id"], "model": model,
+    }
+
+
 def generate_periodic_ai_report(
     granularity: str = "weekly",
     end_date: str | None = None,
@@ -2099,6 +2128,7 @@ def stream_periodic_ai_report(
             elif ev_type == "delta" and payload:
                 chunk = str(payload)
                 raw_chunks.append(chunk)
+                yield _sse_event("delta", {"text": chunk})
                 accumulated = "".join(raw_chunks)
                 newly_completed = _extract_completed_top_level_fields(accumulated, emitted_keys)
                 for k, v in newly_completed:
