@@ -34,6 +34,7 @@ from .stock_data_guard import (
     sanitize_and_audit_stock_item,
 )
 from .stock_deep_fundamentals import get_stock_deep_fundamentals, recent_industry_rollup
+from .master_frameworks_service import evaluate_master_frameworks
 from .stock_research_analytics import (
     build_advisor_qa_ammo,
     build_sector_pk_summary,
@@ -735,6 +736,7 @@ def analyze_client_stock_list(
             "advisor_qa": advisor_qa,
             "external_evidence": external_evidence,
             "deep_fundamentals": deep_fundamentals,
+            "master_frameworks": evaluate_master_frameworks(item, val_anchors, trends, red_flags),
         }
 
     indexed_items: list[tuple[int, dict[str, Any]]] = []
@@ -782,6 +784,7 @@ def analyze_client_stock_list(
                     "valuation_anchors": val_anchors,
                     "red_flags": [],
                     "advisor_qa": build_advisor_qa_ammo(fallback_item, val_anchors, empty_trends),
+                    "master_frameworks": evaluate_master_frameworks(fallback_item, val_anchors, empty_trends, []),
                 }))
 
     indexed_items.sort(key=lambda x: x[0])
@@ -837,10 +840,10 @@ def analyze_client_stock_list(
     low_cnt = sum(1 for x in items if (x.get("valuation_anchors") or {}).get("watermark_code") == "low")
     mid_cnt = sum(1 for x in items if (x.get("valuation_anchors") or {}).get("watermark_code") == "mid")
     high_cnt = sum(1 for x in items if (x.get("valuation_anchors") or {}).get("watermark_code") == "high")
-    new_cnt = sum(
-        1 for x in items
-        if (x.get("valuation_anchors") or {}).get("watermark_code") in ("new_sample", "hk_px_only", "paradigm_shift")
-    )
+    new_cnt = sum(1 for x in items if (x.get("valuation_anchors") or {}).get("watermark_code") == "new_sample")
+    paradigm_shift_cnt = sum(1 for x in items if (x.get("valuation_anchors") or {}).get("watermark_code") == "paradigm_shift")
+    hk_px_only_cnt = sum(1 for x in items if (x.get("valuation_anchors") or {}).get("watermark_code") == "hk_px_only")
+    data_gap_cnt = sum(1 for x in items if (x.get("valuation_anchors") or {}).get("watermark_code") == "data_gap")
 
     return clean_json({
         "ok": True,
@@ -848,12 +851,20 @@ def analyze_client_stock_list(
         "count": len(items),
         "a_count": sum(1 for x in items if x["market"] == "A"),
         "hk_count": sum(1 for x in items if x["market"] == "HK"),
-        "summary_counts": {"low": low_cnt, "mid": mid_cnt, "high": high_cnt, "new_sample": new_cnt},
+        "summary_counts": {
+            "low": low_cnt,
+            "mid": mid_cnt,
+            "high": high_cnt,
+            "new_sample": new_cnt,
+            "paradigm_shift": paradigm_shift_cnt,
+            "hk_px_only": hk_px_only_cnt,
+            "data_gap": data_gap_cnt,
+        },
         "items": items,
         "groups": groups_out,
         "quadrants": quadrants_out,
         "unresolved": unresolved,
-        "ai_available": llm.available(),
+        "ai_available": llm.available("stock_research_digest"),
         "compliance_footer": DEFAULT_RESEARCH_COMPLIANCE_FOOTER,
     })
 
@@ -862,7 +873,7 @@ def generate_stock_deep_ai_digest(items: list[dict[str, Any]], custom_focus: str
     """L3 买方红蓝对抗 AI 深度提炼：融合反向隐含预期 + 健康度排雷 + 外部资讯线索，打破 AI 自我闭环。"""
     if not items:
         raise ValueError("缺少待分析标的列表")
-    if not llm.available():
+    if not llm.available("stock_research_digest"):
         raise llm.LLMError("尚未配置 AI 模型 Key，请先在系统设置中完成配置")
 
     compact_rows = []

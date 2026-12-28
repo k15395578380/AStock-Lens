@@ -208,6 +208,7 @@ def _parse_three_statements(
         "contract_liab": None,
         "net_cash": None,
         "rd_intensity": None,
+        "roic_est": None,
     }
 
     # 1) 真实自由现金流 FCF = OCF - CapEx（优先取最新完整年报 -12-31，避免单季/中报口径扭曲）
@@ -297,6 +298,37 @@ def _parse_three_statements(
                 "rd_yi": rd_yi,
                 "rd_ratio_pct": round(rd_yi / rev_yi * 100.0, 2),
             }
+        # 4.5) 估算投入资本回报率 ROIC = NOPAT / (股东权益 + 有息负债 - 货币资金)
+        ebit_yi = _pick_row_val_yi(target_inc, ["营业利润", "利润总额"])
+        if ebit_yi is not None and not bs.empty:
+            bs_match = bs[bs["_dt"] == inc_period] if "_dt" in bs.columns else pd.DataFrame()
+            bs_row = bs_match.iloc[0] if not bs_match.empty else bs.iloc[0]
+            eq_yi = _pick_row_val_yi(bs_row, ["所有者权益合计", "股东权益合计", "归属于母公司所有者权益合计", "归属于母公司股东权益合计"])
+            if eq_yi is not None and eq_yi > 0.1:
+                cash_r = _pick_row_val_yi(bs_row, ["货币资金"]) or 0.0
+                debt_r = sum(
+                    max(0.0, _pick_row_val_yi(bs_row, [f]) or 0.0)
+                    for f in ("短期借款", "一年内到期的非流动负债", "长期借款", "应付债券")
+                )
+                inv_cap = eq_yi + debt_r - cash_r
+                if inv_cap <= 0.1:
+                    inv_cap = eq_yi
+                ann_factor = 1.0
+                if inc_period.endswith("-03-31"):
+                    ann_factor = 4.0
+                elif inc_period.endswith("-06-30"):
+                    ann_factor = 2.0
+                elif inc_period.endswith("-09-30"):
+                    ann_factor = 4.0 / 3.0
+                nopat_yi = ebit_yi * 0.85 * ann_factor
+                roic_pct = round(nopat_yi / inv_cap * 100.0, 2)
+                out["roic_est"] = {
+                    "period": inc_period,
+                    "roic_pct": roic_pct,
+                    "nopat_yi": round(nopat_yi, 2),
+                    "invested_cap_yi": round(inv_cap, 2),
+                    "is_annual": inc_period.endswith("-12-31"),
+                }
 
     # 5) 五项三表财务排雷评分卡（0 额外网络请求，直接复用已拉取的同花顺三表）
     if not is_financial:
@@ -953,6 +985,42 @@ def get_stock_deep_fundamentals(
         unlocks=unlocks,
     )
 
+    dual_axis_score, suggested_alerts = _compute_dual_axis_and_alerts(
+        name=name,
+        val_anchors=val_anchors or {},
+        trends=trends or {},
+        three_stmt=three_stmt,
+        unlocks=unlocks,
+        consensus_forecast=consensus_forecast,
+        div_yield_pct=div_yield_pct,
+        mkt_cap_yi=mkt_cap_yi,
+    )
+    should_persist_dual = (not from_cache) and (not raw_bundle.get("failed_sources")) and bool(
+        (business_canvas or {}).get("products")
+        or (three_stmt or {}).get("fcf")
+        or (three_stmt or {}).get("net_cash")
+        or (three_stmt or {}).get("red_flags")
+        or (consensus_forecast or {}).get("available")
+        or (holders or {}).get("top10_total_pct") is not None
+    )
+    if should_persist_dual:
+        try:
+            market_store.upsert_fundamental_ledger(
+                canonical=canonical,
+                dataset="dual_axis_v1",
+                report_period=str(raw_bundle.get("report_period") or ""),
+                payload={
+                    "dual_axis_score": dual_axis_score,
+                    "suggested_alerts": suggested_alerts,
+                    "red_flag_score": (three_stmt.get("red_flags") or {}).get("health_score"),
+                    "has_upcoming_6m_unlock": bool(unlocks.get("has_upcoming_6m")),
+                    "next_unlock_date": str(unlocks.get("next_date") or ""),
+                    "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                },
+            )
+        except Exception as e:  # noqa: BLE001
+            log.debug("写入 dual_axis_v1 台账跳过(%s): %s", canonical, e)
+
     return clean_json({
         "from_duckdb_cache": from_cache,
         "report_period": raw_bundle.get("report_period") or "",
@@ -967,4 +1035,175 @@ def get_stock_deep_fundamentals(
             "unlocks": unlocks,
         },
         "client_plain_verdict": client_verdict,
+        "dual_axis_score": dual_axis_score,
+        "suggested_alerts": suggested_alerts,
     })
+
+
+def _compute_dual_axis_and_alerts(
+    name: str,
+    val_anchors: dict[str, Any],
+    trends: dict[str, Any],
+    three_stmt: dict[str, Any],
+    unlocks: dict[str, Any],
+    consensus_forecast: dict[str, Any],
+    div_yield_pct: float | None,
+    mkt_cap_yi: float | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """好坏轴（ROIC/FCF/排雷/合同负债）× 价值轴（分位/股息/PEG/净现金）双轴评分与客观安全垫预警带。"""
+    va = val_anchors or {}
+    tr = trends or {}
+    roic = (three_stmt.get("roic_est") or {}).get("roic_pct")
+    fcf = three_stmt.get("fcf") or {}
+    fcf_yi = fcf.get("fcf_yi")
+    fcf_yield = fcf.get("fcf_yield_pct")
+    rf = three_stmt.get("red_flags") or {}
+    rf_score = rf.get("health_score")
+    cl = three_stmt.get("contract_liab") or {}
+    cl_yoy = cl.get("yoy_pct")
+    nc = three_stmt.get("net_cash") or {}
+    nc_pct = nc.get("to_mkt_cap_pct")
+    q_grade = str(tr.get("quality_grade") or "").upper()
+
+    # 1) 好坏轴（公司质地 0-100）
+    q_score = 50.0
+    q_drivers: list[str] = []
+    if roic is not None:
+        if roic >= 15.0:
+            q_score += 18
+            q_drivers.append(f"ROIC {roic:.1f}%（优秀）")
+        elif roic >= 10.0:
+            q_score += 10
+            q_drivers.append(f"ROIC {roic:.1f}%（稳健）")
+        elif roic < 5.0:
+            q_score -= 12
+            q_drivers.append(f"ROIC {roic:.1f}%（偏低）")
+    if fcf_yield is not None and fcf.get("is_annual"):
+        if fcf_yield >= 5.0:
+            q_score += 14
+            q_drivers.append(f"年报FCF收益率 {fcf_yield:.1f}%")
+        elif fcf_yi is not None and fcf_yi > 0:
+            q_score += 6
+        elif fcf_yi is not None and fcf_yi < 0:
+            q_score -= 12
+            q_drivers.append("年报自由现金流为负")
+    elif fcf_yi is not None:
+        q_score += 5 if fcf_yi > 0 else -10
+    if rf_score is not None:
+        if rf_score >= 90:
+            q_score += 12
+        elif rf_score >= 80:
+            q_score += 5
+        elif rf_score < 65:
+            q_score -= 18
+            q_drivers.append(f"排雷健康分偏低({rf_score})")
+    if cl_yoy is not None:
+        if cl_yoy >= 15.0:
+            q_score += 6
+            q_drivers.append(f"合同负债同比 {cl_yoy:+.1f}%")
+        elif cl_yoy <= -15.0:
+            q_score -= 8
+    if q_grade in ("A+", "A"):
+        q_score += 6
+    elif q_grade == "B+":
+        q_score += 3
+    elif q_grade in ("C", "D"):
+        q_score -= 8
+    quality_score = int(max(5, min(98, round(q_score))))
+
+    # 2) 价值轴（赔率与安全边际 0-100）
+    v_score = 50.0
+    v_drivers: list[str] = []
+    pct_val = va.get("percentile")
+    if va.get("history_valid") and pct_val is not None:
+        if pct_val <= 25.0:
+            v_score += 24
+            v_drivers.append(f"5年估值分位 {pct_val:.0f}%（低估区）")
+        elif pct_val <= 40.0:
+            v_score += 14
+            v_drivers.append(f"5年估值分位 {pct_val:.0f}%（偏低）")
+        elif pct_val >= 75.0:
+            v_score -= 20
+            v_drivers.append(f"5年估值分位 {pct_val:.0f}%（偏高）")
+        elif pct_val >= 60.0:
+            v_score -= 8
+    if div_yield_pct is not None:
+        if div_yield_pct >= 4.0:
+            v_score += 14
+            v_drivers.append(f"股息率 {div_yield_pct:.2f}%")
+        elif div_yield_pct >= 2.5:
+            v_score += 6
+    if fcf_yield is not None and fcf_yield >= 5.0:
+        v_score += 10
+    peg = consensus_forecast.get("peg") if isinstance(consensus_forecast, dict) else None
+    if peg is not None:
+        if peg <= 1.0:
+            v_score += 10
+            v_drivers.append(f"PEG {peg:.2f}")
+        elif peg >= 2.2:
+            v_score -= 10
+    if nc_pct is not None and nc_pct >= 20.0:
+        v_score += 8
+        v_drivers.append(f"净现金占市值 {nc_pct:.0f}%")
+    value_score = int(max(5, min(98, round(v_score))))
+
+    if quality_score >= 65 and value_score >= 60:
+        quadrant = "好公司 · 好价格"
+    elif quality_score >= 65:
+        quadrant = "好公司 · 偏贵等回踩"
+    elif value_score >= 60:
+        quadrant = "低估博弈 · 看质地拐点"
+    else:
+        quadrant = "高估弱质 · 保持观察"
+
+    # 3) 唯一核心跟踪指标
+    if cl_yoy is not None:
+        tracking_metric = f"合同负债同比（当前 {cl_yoy:+.1f}%，验证下游订单兑现）"
+    elif roic is not None:
+        tracking_metric = f"投入资本回报率 ROIC（当前 {roic:.1f}%，跟踪盈利护城河）"
+    elif fcf_yield is not None:
+        tracking_metric = f"自由现金流收益率（当前 {fcf_yield:.1f}%，跟踪利润含金量）"
+    else:
+        tracking_metric = "下季营收增速与毛利率边际变化"
+
+    dual_axis = {
+        "quality_score": quality_score,
+        "value_score": value_score,
+        "quadrant_tag": quadrant,
+        "roic_pct": roic,
+        "tracking_metric": tracking_metric,
+        "quality_drivers": q_drivers[:3],
+        "value_drivers": v_drivers[:3],
+    }
+
+    # 4) 客观安全垫观察带（仅作行情触达提醒，不含买卖建议）
+    px = va.get("price") or va.get("close")
+    alert_low: float | None = None
+    alert_high: float | None = None
+    if px is not None:
+        try:
+            p_f = float(px)
+            if p_f > 0:
+                pe_now = va.get("pe_ttm") or va.get("current_val")
+                pe_p25 = va.get("p25") or va.get("pe_p25")
+                pe_p75 = va.get("p75") or va.get("pe_p75")
+                if pe_now and pe_p25 and float(pe_now) > 0 and float(pe_p25) > 0:
+                    raw_low = p_f * (float(pe_p25) / float(pe_now))
+                    alert_low = round(max(p_f * 0.78, min(p_f * 0.96, raw_low)), 2)
+                else:
+                    alert_low = round(p_f * 0.90, 2)
+                if pe_now and pe_p75 and float(pe_now) > 0 and float(pe_p75) > 0:
+                    raw_high = p_f * (float(pe_p75) / float(pe_now))
+                    alert_high = round(max(p_f * 1.06, min(p_f * 1.35, raw_high)), 2)
+                else:
+                    alert_high = round(p_f * 1.15, 2)
+        except Exception:
+            pass
+
+    suggested_alerts = {
+        "available": alert_low is not None and alert_high is not None,
+        "alert_low": alert_low,
+        "alert_high": alert_high,
+        "rationale": "基于近5年估值分位与波动区间测算的客观观察带，仅作价格触达提醒，不构成投资建议。",
+    }
+    return dual_axis, suggested_alerts

@@ -57,6 +57,36 @@ def _patch_mini_racer_thread_safety() -> None:
 
 _patch_mini_racer_thread_safety()
 
+
+def _patch_domestic_direct_proxy_bypass() -> None:
+    """防止 macOS 系统代理（Clash/Surge 127.0.0.1:1082 等）劫持 AKShare 底层 requests 对国内财经源的直连，
+    根治 push2ex / proxy.finance.qq.com 出现 SSLEOFError 与 ReadTimeout 的顽疾（不影响 llm.py 显式配置的海外代理）。
+    """
+    import os
+    import resource
+
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = min(65536, hard) if hard > 0 else 65536
+        if soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except Exception:
+        pass
+
+    domestic_suffixes = (
+        "localhost,127.0.0.1,.eastmoney.com,.1234567.com.cn,.qq.com,.gtimg.cn,"
+        ".sina.com.cn,.sinajs.cn,.10jqka.com.cn,.cninfo.com.cn,.cls.cn,.csindex.com.cn,"
+        ".sse.com.cn,.szse.cn,.bse.cn,.chinamoney.com.cn,.stats.gov.cn,.pbc.gov.cn,.xueqiu.com,.baidu.com"
+    )
+    existing = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    if existing.strip() != "*":
+        merged = ",".join(dict.fromkeys(x.strip() for x in f"{existing},{domestic_suffixes}".split(",") if x.strip()))
+        os.environ["NO_PROXY"] = merged
+        os.environ["no_proxy"] = merged
+
+
+_patch_domestic_direct_proxy_bypass()
+
 PUSH2_COOLDOWN = 15 * 60
 
 
@@ -298,7 +328,7 @@ class AkShareSource(DataSource):
         )
 
     # ---------- 全市场行情 ----------
-    def spot_all(self) -> pd.DataFrame:
+    def spot_all(self, *, closing_tx=False) -> pd.DataFrame:
         cols = [
             "code", "name", "price", "pct", "chg", "open", "high", "low",
             "pre_close", "volume", "amount", "turnover", "vol_ratio", "pe", "pb", "mkt_cap", "float_cap",
@@ -314,6 +344,39 @@ class AkShareSource(DataSource):
                 if s_df is not None and not s_df.empty:
                     market_store.upsert_stocks(s_df)
                     all_codes = [str(c).zfill(6) for c in s_df["code"].tolist() if not is_etf_code(str(c).zfill(6))]
+
+            client = get_http_client()
+            # 每日通过同一腾讯源自动补齐最新北交所 920xxx 上市代码（含当日 N 新股，避免跨平台混源）
+            try:
+                from datetime import date as _dt_date
+                from ..services import cache as _mem_cache
+
+                bse_sync_key = f"tx:bse920_synced:{_dt_date.today().isoformat()}"
+                if not _mem_cache.get(bse_sync_key):
+                    existing_set = set(all_codes)
+                    missing_920 = [f"920{i:03d}" for i in range(1000) if f"920{i:03d}" not in existing_set]
+                    new_bse: list[dict[str, str]] = []
+                    for bi in range(0, len(missing_920), 500):
+                        chunk = missing_920[bi: bi + 500]
+                        q_sym = ",".join(f"bj{c}" for c in chunk)
+                        r_bj = client.get(f"https://qt.gtimg.cn/q={q_sym}", headers={"User-Agent": "Mozilla/5.0"}, timeout=6.0)
+                        if r_bj.status_code == 200:
+                            for ln in r_bj.content.decode("gbk", errors="ignore").strip().split(";"):
+                                if "~" not in ln:
+                                    continue
+                                pts = ln.split("~")
+                                if len(pts) >= 46 and (parse_cn_num(pts[3]) or 0) > 0:
+                                    cd = str(pts[2]).zfill(6)
+                                    nm = pts[1].replace(" ", "")
+                                    if nm and "退" not in nm:
+                                        new_bse.append({"code": cd, "name": nm})
+                    if new_bse:
+                        market_store.upsert_stocks(pd.DataFrame(new_bse))
+                        for item in new_bse:
+                            all_codes.append(item["code"])
+                    _mem_cache.set(bse_sync_key, True, ttl=43200)
+            except Exception as _bse_err:
+                log.debug("腾讯北交所920新代码同步跳过: %s", _bse_err)
 
             batches = [all_codes[i: i + 550] for i in range(0, len(all_codes), 550)]
             rows: list[dict[str, Any]] = []
@@ -339,6 +402,7 @@ class AkShareSource(DataSource):
                     float_yi = parse_cn_num(parts[44])
                     mkt_yi = parse_cn_num(parts[45])
                     part_rows.append({
+                        "quote_time": parts[30],
                         "code": code,
                         "name": parts[1].replace(" ", ""),
                         "price": px,
@@ -359,7 +423,6 @@ class AkShareSource(DataSource):
                     })
                 return part_rows
 
-            client = get_http_client()
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 for b_rows in pool.map(lambda b: _pull_batch(client, b), batches):
                     rows.extend(b_rows)
@@ -375,6 +438,8 @@ class AkShareSource(DataSource):
                         r["pct"] = None
             return pd.DataFrame(rows)
 
+        if closing_tx:
+            return _fetch_tx_all()
         try:
             df = _call("全市场行情(腾讯)", _fetch_tx_all, retries=1)
         except SourceUnavailable:
@@ -417,6 +482,7 @@ class AkShareSource(DataSource):
             ("sh000300", "000300", "沪深300"),
             ("sh000688", "000688", "科创50"),
             ("sz399001", "399001", "深证成指"),
+            ("bj899050", "899050", "北证50"),
         ]
 
         def _fetch_tx_idx() -> pd.DataFrame:
@@ -484,22 +550,45 @@ class AkShareSource(DataSource):
             if "volume" in df.columns:
                 df["volume"] = pd.to_numeric(df["volume"], errors="coerce") * 100
         except SourceUnavailable:
-            df = _call(
-                "个股日线(腾讯)",
-                lambda: ak.stock_zh_a_hist_tx(symbol=market_prefix(c) + c, start_date=s, end_date=e, adjust=adjust),
-                retries=1,
-            )
-            for col in ("open", "close", "high", "low", "amount"):
-                if col in df.columns:
-                    df[col] = pd.to_numeric(df[col], errors="coerce")
-            if "amount" in df.columns:
-                # 腾讯 hist_tx 的 amount 单位为手，估算成交额 = 手 * 100 * 均价
-                avg_px = (df["close"] + df["open"] + df["high"] + df["low"]) / 4.0
-                df["volume"] = df["amount"] * 100
-                df["amount"] = df["volume"] * avg_px
-            df["pct"] = df["close"].pct_change() * 100
-            if "turnover" in df.columns:
-                df["turnover"] = pd.to_numeric(df["turnover"], errors="coerce") * 100
+            try:
+                df = _call(
+                    "个股日线(腾讯)",
+                    lambda: ak.stock_zh_a_hist_tx(symbol=market_prefix(c) + c, start_date=s, end_date=e, adjust=adjust),
+                    retries=1,
+                )
+                for col in ("open", "close", "high", "low", "amount"):
+                    if col in df.columns:
+                        df[col] = pd.to_numeric(df[col], errors="coerce")
+                if "amount" in df.columns:
+                    # 腾讯 hist_tx 的 amount 单位为手，估算成交额 = 手 * 100 * 均价
+                    avg_px = (df["close"] + df["open"] + df["high"] + df["low"]) / 4.0
+                    df["volume"] = df["amount"] * 100
+                    df["amount"] = df["volume"] * avg_px
+                df["pct"] = df["close"].pct_change() * 100
+                if "turnover" in df.columns:
+                    df["turnover"] = pd.to_numeric(df["turnover"], errors="coerce") * 100
+            except SourceUnavailable:
+                from .tencent_fallback import fetch_tencent_klines
+
+                df = _call(
+                    "个股日线(腾讯直连)",
+                    lambda: fetch_tencent_klines(c, period="day", adjust=adjust, count=640),
+                    retries=0,
+                )
+                if df is not None and not df.empty:
+                    df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+                    start_iso = f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 else start
+                    end_iso = f"{e[:4]}-{e[4:6]}-{e[6:8]}" if len(e) == 8 else end
+                    df = df[(df["date"] >= start_iso) & (df["date"] <= end_iso)].copy()
+                    for col in ("open", "close", "high", "low", "volume"):
+                        if col in df.columns:
+                            df[col] = pd.to_numeric(df[col], errors="coerce")
+                    avg_px = (df["close"] + df["open"] + df["high"] + df["low"]) / 4.0
+                    df["volume"] = df["volume"] * 100
+                    df["amount"] = df["volume"] * avg_px
+                    df["pct"] = df["close"].pct_change() * 100
+                    df["turnover"] = None
+                    df.attrs["fallback"] = "tencent_direct"
         if df is None or df.empty:
             return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume", "amount", "pct", "turnover"])
         df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
@@ -897,7 +986,7 @@ class AkShareSource(DataSource):
 
     def market_changes(self, symbol: str = "大笔买入") -> pd.DataFrame:
         """东方财富盘口异动雷达（可选：火箭发射 / 快速反弹 / 大笔买入 / 封涨停板 / 高台跳水 / 打开涨停板）。"""
-        df = _call(f"盘口异动({symbol})", lambda: ak.stock_changes_em(symbol=symbol), push2=True, retries=0)
+        df = _call(f"盘口异动({symbol})", lambda: ak.stock_changes_em(symbol=symbol), push2=False, retries=0)
         if df is None or df.empty:
             return pd.DataFrame(columns=["time", "code", "name", "change_type", "info"])
         df = df.rename(columns={
@@ -948,48 +1037,85 @@ class AkShareSource(DataSource):
         return _call(f"指数分时({symbol})", _fetch, retries=1)
 
     def macro_bond_yields(self, start_date: str = "20240101") -> pd.DataFrame:
-        df = _call("中美国债收益率", lambda: ak.bond_zh_us_rate(start_date=start_date))
-        df = df.rename(columns={
-            "日期": "date",
-            "中国国债收益率2年": "cn_2y",
-            "中国国债收益率10年": "cn_10y",
-            "中国国债收益率30年": "cn_30y",
-            "美国国债收益率10年": "us_10y",
-        })
-        df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-        cols = ["date", "cn_2y", "cn_10y", "cn_30y", "us_10y"]
-        return df[[c for c in cols if c in df.columns]].sort_values("date").reset_index(drop=True)
+        try:
+            df = _call("中美国债收益率", lambda: ak.bond_zh_us_rate(start_date=start_date))
+            df = df.rename(columns={
+                "日期": "date",
+                "中国国债收益率2年": "cn_2y",
+                "中国国债收益率10年": "cn_10y",
+                "中国国债收益率30年": "cn_30y",
+                "美国国债收益率10年": "us_10y",
+            })
+            df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+            cols = ["date", "cn_2y", "cn_10y", "cn_30y", "us_10y"]
+            return df[[c for c in cols if c in df.columns]].sort_values("date").reset_index(drop=True)
+        except SourceUnavailable:
+            from .macro_rates_fallback import fetch_bond_yields
+
+            df = _call("中美国债收益率(直连备用)", lambda: fetch_bond_yields(page_size=500), retries=0)
+            if df is not None and not df.empty:
+                start_iso = f"{start_date[:4]}-{start_date[4:6]}-{start_date[6:8]}" if len(start_date) == 8 else start_date
+                df = df[df["date"] >= start_iso].sort_values("date").reset_index(drop=True)
+                df.attrs["fallback"] = "macro_rates_fallback"
+            return df
 
     def macro_lpr(self) -> pd.DataFrame:
-        df = _call("LPR贷款市场报价利率", ak.macro_china_lpr)
-        df = df.rename(columns={"TRADE_DATE": "date", "LPR1Y": "lpr_1y", "LPR5Y": "lpr_5y"})
-        df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-        return df[["date", "lpr_1y", "lpr_5y"]].dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+        try:
+            df = _call("LPR贷款市场报价利率", ak.macro_china_lpr)
+            df = df.rename(columns={"TRADE_DATE": "date", "LPR1Y": "lpr_1y", "LPR5Y": "lpr_5y"})
+            df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+            return df[["date", "lpr_1y", "lpr_5y"]].dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+        except SourceUnavailable:
+            from .macro_rates_fallback import fetch_lpr_history
+
+            df = _call("LPR贷款市场报价利率(直连备用)", fetch_lpr_history, retries=0)
+            if df is not None and not df.empty:
+                df = df[["date", "lpr_1y", "lpr_5y"]].dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+                df.attrs["fallback"] = "macro_rates_fallback"
+            return df
 
     def macro_money_supply(self) -> pd.DataFrame:
-        df = _call("货币供应量M1/M2", ak.macro_china_money_supply)
-        df = df.rename(columns={
-            "月份": "month",
-            "货币和准货币(M2)-同比增长": "m2_yoy",
-            "货币(M1)-同比增长": "m1_yoy",
-        })
-        for c in ("m2_yoy", "m1_yoy"):
-            if c in df.columns:
-                df[c] = pd.to_numeric(df[c], errors="coerce")
-        df["scissors"] = df["m1_yoy"] - df["m2_yoy"]
-        return df[["month", "m1_yoy", "m2_yoy", "scissors"]].iloc[::-1].reset_index(drop=True)
+        try:
+            df = _call("货币供应量M1/M2", ak.macro_china_money_supply)
+            df = df.rename(columns={
+                "月份": "month",
+                "货币和准货币(M2)-同比增长": "m2_yoy",
+                "货币(M1)-同比增长": "m1_yoy",
+            })
+            for c in ("m2_yoy", "m1_yoy"):
+                if c in df.columns:
+                    df[c] = pd.to_numeric(df[c], errors="coerce")
+            df["scissors"] = df["m1_yoy"] - df["m2_yoy"]
+            return df[["month", "m1_yoy", "m2_yoy", "scissors"]].iloc[::-1].reset_index(drop=True)
+        except SourceUnavailable:
+            from .macro_rates_fallback import fetch_money_supply
+
+            df = _call("货币供应量M1/M2(直连备用)", fetch_money_supply, retries=0)
+            if df is not None and not df.empty:
+                df = df[["month", "m1_yoy", "m2_yoy", "scissors"]].reset_index(drop=True)
+                df.attrs["fallback"] = "macro_rates_fallback"
+            return df
 
     def macro_pmi(self) -> pd.DataFrame:
-        df = _call("中国PMI景气指数", ak.macro_china_pmi)
-        df = df.rename(columns={
-            "月份": "month",
-            "制造业-指数": "mfg_pmi",
-            "非制造业-指数": "non_mfg_pmi",
-        })
-        for c in ("mfg_pmi", "non_mfg_pmi"):
-            if c in df.columns:
-                df[c] = pd.to_numeric(df[c], errors="coerce")
-        return df[["month", "mfg_pmi", "non_mfg_pmi"]].iloc[::-1].reset_index(drop=True)
+        try:
+            df = _call("中国PMI景气指数", ak.macro_china_pmi)
+            df = df.rename(columns={
+                "月份": "month",
+                "制造业-指数": "mfg_pmi",
+                "非制造业-指数": "non_mfg_pmi",
+            })
+            for c in ("mfg_pmi", "non_mfg_pmi"):
+                if c in df.columns:
+                    df[c] = pd.to_numeric(df[c], errors="coerce")
+            return df[["month", "mfg_pmi", "non_mfg_pmi"]].iloc[::-1].reset_index(drop=True)
+        except SourceUnavailable:
+            from .macro_rates_fallback import fetch_pmi
+
+            df = _call("中国PMI景气指数(直连备用)", fetch_pmi, retries=0)
+            if df is not None and not df.empty:
+                df = df[["month", "mfg_pmi", "non_mfg_pmi"]].reset_index(drop=True)
+                df.attrs["fallback"] = "macro_rates_fallback"
+            return df
 
     def economic_calendar_baidu(self, date_str: str) -> pd.DataFrame:
         d_clean = date_str.replace("-", "")

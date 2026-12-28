@@ -159,6 +159,8 @@ export const PeriodicReportPage: React.FC = () => {
         nextReport.advice = { ...(prevReport.advice || {}), ...value };
       } else if (key === 'wechat_outreach' && value && typeof value === 'object') {
         nextReport.wechat_outreach = { ...(prevReport.wechat_outreach || {}), ...value };
+      } else if (key === 'deep_sections' && Array.isArray(value)) {
+        nextReport.deep_sections = value;
       } else {
         return prev;
       }
@@ -166,9 +168,9 @@ export const PeriodicReportPage: React.FC = () => {
     });
   }, []);
 
-  const handleGenerateAi = async (force = false) => {
+  const handleGenerateAi = async (force = false, confirmedBrief?: any) => {
     setAiLoading(true);
-    setAiStageLabel('正在连接 AI 投研引擎...');
+    setAiStageLabel(confirmedBrief ? '已锁定假说骨架，正在展开分周期深度全文...' : '正在连接 AI 投研引擎...');
     setStreamingKeys([]);
     setAiElapsedSec(0);
     const startedAt = performance.now();
@@ -177,13 +179,16 @@ export const PeriodicReportPage: React.FC = () => {
       setAiElapsedSec(Math.round((performance.now() - startedAt) / 100) / 10);
     }, 200);
 
-    const payload = {
+    const payload: Record<string, any> = {
       granularity,
       end_date: data?.period_key_date || data?.period_end || endDate,
       custom_focus: '',
       advisor_thesis: advisorThesis,
       force,
     };
+    if (confirmedBrief) {
+      payload.confirmed_brief = confirmedBrief;
+    }
     try {
       const resp = await fetch('/api/periodic-reports/ai/stream', {
         method: 'POST',
@@ -429,6 +434,7 @@ export const PeriodicReportPage: React.FC = () => {
                 onMaterialsUpdated={(nextMaterials) =>
                   setData((prev: any) => (prev ? { ...prev, materials: nextMaterials } : prev))
                 }
+                onGenerateWithBrief={(brief) => handleGenerateAi(true, brief)}
                 aiLoading={aiLoading}
                 aiStageLabel={aiStageLabel}
                 aiElapsedSec={aiElapsedSec}

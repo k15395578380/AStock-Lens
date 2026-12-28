@@ -4,6 +4,7 @@ import {
   Card,
   Col,
   Divider,
+  Drawer,
   Input,
   Result,
   Row,
@@ -14,15 +15,24 @@ import {
   Typography,
   message,
 } from 'antd';
-import { MailOutlined, ReloadOutlined, SaveOutlined, SendOutlined, SoundOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import {
+  MailOutlined,
+  ReloadOutlined,
+  SaveOutlined,
+  SendOutlined,
+  SettingOutlined,
+  SoundOutlined,
+  ThunderboltOutlined,
+} from '@ant-design/icons';
 import { apiFetch, getCachedApi } from '../api';
 import { MultiChannelCopyDrawer } from '../components/MultiChannelCopyDrawer';
 import { WatchdogBanner, WatchdogTag } from '../components/WatchdogBanner';
+import { ActionStripNode, MorningActionStrip } from './morning/MorningActionStrip';
 import { MorningClientCard } from './morning/MorningClientCard';
 import { MorningNewsPool } from './morning/MorningNewsPool';
 import { MorningOverseasPanel } from './morning/MorningOverseasPanel';
 
-const { Title } = Typography;
+const { Title, Text } = Typography;
 
 export const MorningBriefPage: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
@@ -30,10 +40,12 @@ export const MorningBriefPage: React.FC = () => {
   const [ws, setWs] = useState<any>(null);
 
   const [columnTitle, setColumnTitle] = useState<string>('盘前速递');
-  const [authorTag, setAuthorTag] = useState<string>('投研服务专席');
+  const [authorTag, setAuthorTag] = useState<string>('dakang');
   const [autoEmail, setAutoEmail] = useState<boolean>(false);
   const [complianceFooter, setComplianceFooter] = useState<string>('');
   const [savingCfg, setSavingCfg] = useState<boolean>(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [includeActionStrip, setIncludeActionStrip] = useState<boolean>(true);
 
   const [selectedNewsIds, setSelectedNewsIds] = useState<number[]>([]);
   const [customFocus, setCustomFocus] = useState<string>('');
@@ -63,16 +75,16 @@ export const MorningBriefPage: React.FC = () => {
     setWechatCopy((prev) => {
       if (!prev) return prev;
       let next = prev;
-      if (verdict && /🎯 【当前盘面定调】\n[\s\S]*?(?=\n\n⚡)/.test(next)) {
-        next = next.replace(/(🎯 【当前盘面定调】\n)[\s\S]*?(?=\n\n⚡)/, `$1${verdict}`);
+      if (verdict && /🎯 【当前盘面定调】\n[\s\S]*?(?=\n\n(?:⚡|👀))/.test(next)) {
+        next = next.replace(/(🎯 【当前盘面定调】\n)[\s\S]*?(?=\n\n(?:⚡|👀))/, `$1${verdict}`);
       }
       if (vars && /⚡ 【今日核心变量】\n[\s\S]*?(?=\n\n👀)/.test(next)) {
         next = next.replace(/(⚡ 【今日核心变量】\n)[\s\S]*?(?=\n\n👀)/, `$1${vars}`);
       }
       const sigs = parseSignals(signalsTxt);
-      if (sigs.length > 0 && /👀 【关键观察与应对路标】\n[\s\S]*?(?=\n\n📰)/.test(next)) {
+      if (sigs.length > 0 && /👀 【(?:今日|关键)观察与应对路标】\n[\s\S]*?(?=\n\n(?:📊|📰|📌|📅|━))/.test(next)) {
         const formatted = sigs.map((s, idx) => `${idx + 1}. ${s}`).join('\n');
-        next = next.replace(/(👀 【关键观察与应对路标】\n)[\s\S]*?(?=\n\n📰)/, `$1${formatted}`);
+        next = next.replace(/(👀 【(?:今日|关键)观察与应对路标】\n)[\s\S]*?(?=\n\n(?:📊|📰|📌|📅|━))/, `$1${formatted}`);
       }
       return next;
     });
@@ -82,7 +94,7 @@ export const MorningBriefPage: React.FC = () => {
     setWs(res);
     const cfg = res.config || {};
     setColumnTitle(cfg.column_title || '盘前速递');
-    setAuthorTag(cfg.author_tag || '投研服务专席');
+    setAuthorTag(cfg.author_tag || 'dakang');
     setAutoEmail(Boolean(cfg.auto_email_enabled));
     setComplianceFooter(cfg.compliance_footer || '');
 
@@ -163,7 +175,7 @@ export const MorningBriefPage: React.FC = () => {
         method: 'PUT',
         body: JSON.stringify({
           column_title: columnTitle.trim() || '盘前速递',
-          author_tag: authorTag.trim() || '投研服务专席',
+          author_tag: authorTag.trim() || 'dakang',
           auto_email_enabled: targetAuto,
           compliance_footer: complianceFooter,
         }),
@@ -177,8 +189,9 @@ export const MorningBriefPage: React.FC = () => {
           ? targetAuto
             ? '已开启：每个交易日 08:25 将自动生成盘前对客草稿发至你的邮箱'
             : '已关闭交易日 08:25 自动盘前邮件'
-          : `栏目名称已保存为「${savedTitle}」`
+          : `栏目配置已保存（${savedTitle}）`
       );
+      if (nextAutoEmail === undefined) setSettingsOpen(false);
     } catch (e: any) {
       message.error(e.message || '保存配置失败');
     } finally {
@@ -197,6 +210,7 @@ export const MorningBriefPage: React.FC = () => {
           custom_focus: customFocus,
         }),
       });
+      setWs((old: any) => ({ ...old, ai_headline: res.headline || '' }));
       setWechatCopy(res.wechat_short || '');
       setDividendScript(res.dividend_client_script || '');
       setGrowthScript(res.drafts?.growth_client_script || res.growth_client_script || '');
@@ -208,7 +222,7 @@ export const MorningBriefPage: React.FC = () => {
       if (Array.isArray(res.watch_signals) && res.watch_signals.length > 0) {
         setWatchSignalsText(res.watch_signals.join('\n'));
       }
-      message.success(`已由 ${res.model || 'AI'} 同步生成对客晨报与长卡定调观察`);
+      message.success(`已由 ${res.model || 'AI'} 同步生成高净值对客晨报与长卡定调观察`);
     } catch (e: any) {
       message.warning(e.message || 'AI 润色生成失败');
     } finally {
@@ -236,6 +250,107 @@ export const MorningBriefPage: React.FC = () => {
         }),
       }).catch(() => {});
     }, 900);
+  };
+
+  const handleAdoptYesterdaySignals = () => {
+    const handoff = ws?.yesterday_handoff;
+    if (!handoff) return;
+    const prevSigs: string[] = Array.isArray(handoff.watch_signals) ? handoff.watch_signals : [];
+    const curSigs = parseSignals(watchSignalsText);
+    const merged = Array.from(new Set([...prevSigs, ...curSigs])).slice(0, 3);
+    if (merged.length > 0) {
+      handleChangeViewpoint('watch_signals', merged.join('\n'));
+      message.success(`已将 ${handoff.date} 盘后路标带入今日观察，并同步更新长卡与微信正文`);
+    } else if (handoff.verdict) {
+      setCustomFocus(handoff.verdict);
+      message.success(`已将 ${handoff.date} 盘后定调填入左侧「今日一句话定调」参考`);
+    }
+  };
+
+  const handleSyncLocalWechat = (overrideHeadline?: string) => {
+    const newsList: any[] = ws?.overnight_news || [];
+    const picked = newsList.filter((n: any) => selectedNewsIds.includes(n.id)).slice(0, 3);
+    const anchors: any[] = ws?.global_anchors || [];
+    const ancLine =
+      anchors
+        .slice(0, 4)
+        .map((a: any) =>
+          a.pct != null
+            ? `${a.name} ${a.pct > 0 ? '+' : ''}${a.pct}%`
+            : a.value != null
+              ? `${a.name} ${a.value}`
+              : ''
+        )
+        .filter(Boolean)
+        .join(' ｜ ') || '隔夜数据待核';
+
+    const snap = ws?.yesterday_snapshot || {};
+    const idxLine =
+      (snap.indices || [])
+        .slice(0, 3)
+        .map((x: any) => `${x.name} ${x.pct > 0 ? '+' : ''}${x.pct}%`)
+        .join('、') || '宽基指数待核';
+    const themesText = (snap.main_themes || []).slice(0, 3).join('、') || '昨日活跃方向';
+    const sigs = parseSignals(watchSignalsText).slice(0, 2);
+    const sigBlock = sigs.map((s, idx) => `${idx + 1}. ${s}`).join('\n') || '1. 开盘先看量能与领涨方向承接。';
+
+    const newsBlock =
+      picked.length > 0
+        ? picked
+            .map((n: any, i: number) => {
+              const sTag =
+                n.sentiment === '利好'
+                  ? '📈'
+                  : n.sentiment === '利空'
+                    ? '⚠️'
+                    : '📌';
+              const secShort = String(n.sector || '').split('；')[0].split('/')[0].trim();
+              const secBadge = secShort && secShort !== '宏观与市场综合' ? `[${secShort}] ` : '';
+              let line = `${i + 1}. ${sTag} ${secBadge}${n.headline}`;
+              const hint =
+                String(n.watchpoint || '').trim() ||
+                (n.detail
+                  ? String(n.detail).trim().slice(0, 54) + (String(n.detail).trim().length > 54 ? '…' : '')
+                  : '');
+              if (hint) line += `\n   ↳ ${hint}`;
+              return line;
+            })
+            .join('\n')
+        : '1. 📌 隔夜政策与消息面整体平静，定价重心回归国内量能与基本面节奏。';
+
+    const actionNodes: ActionStripNode[] = ws?.today_action_strip || [];
+    const actionBlock =
+      includeActionStrip && actionNodes.length > 0
+        ? '\n\n📌 【今日必做与时间节点】\n' +
+          actionNodes
+            .slice(0, 4)
+            .map((nd) => `▸ ${nd.time_window} [${nd.tag}] ${nd.title}`)
+            .join('\n')
+        : '';
+
+    const headline =
+      (overrideHeadline && overrideHeadline.trim()) ||
+      ws?.card_hero?.headline ||
+      `${columnTitle}｜${ws?.today_date || ''}`;
+    const footer = complianceFooter || ws?.drafts?.card_spec?.compliance_footer || '';
+    const rebuilt =
+      `【${headline}】\n` +
+      `${columnTitle}｜${ws?.today_date || ''}\n\n` +
+      `🎯 【当前盘面定调】\n${stageVerdict || ws?.drafts?.card_spec?.stage_verdict || ''}\n\n` +
+      `👀 【今日观察与应对路标】\n${sigBlock}\n\n` +
+      `📊 【隔夜与量价速览】\n` +
+      `▸ 外盘：${ancLine}\n` +
+      `▸ A股：${idxLine}` +
+      (snap.total_turnover_yi
+        ? `（两市成交约 ${snap.total_turnover_yi} 亿 · 主线：${themesText}）`
+        : `（主线：${themesText}）`) +
+      `${actionBlock}\n\n` +
+      `📰 【昨夜精选 3 条要闻】\n${newsBlock}\n` +
+      `━━━━━━━━━━━━━━\n` +
+      `💡 ${footer}`;
+
+    setWechatCopy(rebuilt);
+    message.success('已按黄金 4 块结构本地重装微信正文（含自定义标题 · 零 Token）');
   };
 
   const handlePolishViewpoint = async () => {
@@ -309,41 +424,33 @@ export const MorningBriefPage: React.FC = () => {
   const rateAnchors = anchors.filter((a) => a.category === 'fx' || a.category === 'rate');
   const newsList: any[] = ws?.overnight_news || [];
   const pickedNewsItems = newsList.filter((n: any) => selectedNewsIds.includes(n.id));
+  const todayActionStrip: ActionStripNode[] = ws?.today_action_strip || [];
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Card bodyStyle={{ padding: '16px 20px' }}>
-        <Row justify="space-between" align="middle" gutter={[12, 12]}>
+    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+      {/* 极简高频顶栏：低频配置已收进设置抽屉，释放首屏空间 */}
+      <Card bodyStyle={{ padding: '12px 18px' }}>
+        <Row justify="space-between" align="middle" gutter={[12, 8]}>
           <Col>
-            <Space align="center" wrap>
+            <Space align="center" wrap size={8}>
               <Title level={4} style={{ margin: 0 }}>
                 <SoundOutlined style={{ color: '#0958d9', marginRight: 8 }} />
-                📋 对客盘前图文工作台（外盘分时直览 · 核心重点高亮 · 一键导出长图）
+                {columnTitle}
               </Title>
-              <Tag color="blue">零私人持仓泄露</Tag>
-              <Tag color="gold">图文并茂对客交付</Tag>
+              <Text type="secondary" style={{ fontSize: 12.5, fontVariantNumeric: 'tabular-nums' }}>
+                {ws?.today_date || ''}
+              </Text>
+              <Tag color="gold" style={{ margin: 0 }}>高净值专享(≥50万)</Tag>
+              <Tag color={autoEmail ? 'success' : 'default'} icon={<MailOutlined />} style={{ margin: 0 }}>
+                08:25自动邮件：{autoEmail ? '已开' : '已关'}
+              </Tag>
               <WatchdogTag watchdog={ws?.watchdog} />
             </Space>
-            <div style={{ marginTop: 8 }}>
-              <Space wrap size={10}>
-                <Input size="small" addonBefore="对客栏目名" value={columnTitle} onChange={(e) => setColumnTitle(e.target.value)} style={{ width: 215 }} />
-                <Input size="small" addonBefore="署名抬头" value={authorTag} onChange={(e) => setAuthorTag(e.target.value)} style={{ width: 205 }} />
-                <Button size="small" icon={<SaveOutlined />} loading={savingCfg} onClick={() => handleSaveConfig()}>
-                  保存栏目名
-                </Button>
-                <Divider type="vertical" />
-                <span style={{ fontSize: 12.5, fontWeight: 600, color: '#0f172a' }}>
-                  <MailOutlined style={{ marginRight: 4, color: '#1677ff' }} />
-                  交易日 08:25 自动发邮箱：
-                </span>
-                <Switch checked={autoEmail} loading={savingCfg} checkedChildren="已开启" unCheckedChildren="已关闭" onChange={(chk) => handleSaveConfig(chk)} />
-              </Space>
-            </div>
           </Col>
           <Col>
-            <Space wrap>
+            <Space wrap size={8}>
               <Button icon={<ReloadOutlined />} loading={loading} onClick={() => loadWorkspace(true)}>
-                刷新外盘分时与要闻
+                刷新外盘与要闻
               </Button>
               <Button
                 type="primary"
@@ -354,19 +461,31 @@ export const MorningBriefPage: React.FC = () => {
                 三渠道去同质化改写
               </Button>
               <Button type="primary" ghost icon={<SendOutlined />} loading={emailSending} onClick={handleSendEmailNow}>
-                立即发一份到我邮箱
+                发我邮箱
+              </Button>
+              <Button icon={<SettingOutlined />} onClick={() => setSettingsOpen(true)}>
+                栏目设置
               </Button>
             </Space>
           </Col>
         </Row>
       </Card>
 
+      {/* 首屏：今日必做时间轴节点 + 昨日盘后路标承接 */}
+      <MorningActionStrip
+        nodes={todayActionStrip}
+        includeInCard={includeActionStrip}
+        onToggleIncludeInCard={setIncludeActionStrip}
+        yesterdayHandoff={ws?.yesterday_handoff || null}
+        onAdoptYesterdaySignals={handleAdoptYesterdaySignals}
+      />
+
       <WatchdogBanner watchdog={ws?.watchdog} />
 
       <Row gutter={[16, 16]}>
         <Col xs={24} lg={10}>
           <Space direction="vertical" size={14} style={{ width: '100%' }}>
-            <MorningOverseasPanel intradayList={intradayList} rateAnchors={rateAnchors} />
+            <MorningOverseasPanel intradayList={intradayList} rateAnchors={rateAnchors} fallbackAnchors={anchors.filter((a) => a.category !== 'fx' && a.category !== 'rate')} />
             <MorningNewsPool
               newsList={newsList}
               selectedNewsIds={selectedNewsIds}
@@ -388,8 +507,11 @@ export const MorningBriefPage: React.FC = () => {
             complianceFooter={complianceFooter}
             pickedNewsItems={pickedNewsItems}
             aiCardNews={aiCardNews}
+            todayActionStrip={todayActionStrip}
+            includeActionStrip={includeActionStrip}
             wechatCopy={wechatCopy}
             onChangeWechatCopy={setWechatCopy}
+            onSyncLocalWechat={handleSyncLocalWechat}
             dividendScript={dividendScript}
             onChangeDividendScript={setDividendScript}
             growthScript={growthScript}
@@ -403,6 +525,58 @@ export const MorningBriefPage: React.FC = () => {
           />
         </Col>
       </Row>
+
+      <Drawer
+        title="盘前栏目与定时推送设置"
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        width={400}
+      >
+        <Space direction="vertical" size={14} style={{ width: '100%' }}>
+          <div>
+            <Text strong style={{ display: 'block', marginBottom: 6 }}>对客栏目名称</Text>
+            <Input
+              value={columnTitle}
+              onChange={(e) => setColumnTitle(e.target.value)}
+              placeholder="如：盘前速递 / 东八区晨报"
+            />
+          </div>
+          <div>
+            <Text strong style={{ display: 'block', marginBottom: 6 }}>署名抬头</Text>
+            <Input
+              value={authorTag}
+              onChange={(e) => setAuthorTag(e.target.value)}
+              placeholder="如：dakang"
+            />
+          </div>
+          <div>
+            <Text strong style={{ display: 'block', marginBottom: 6 }}>合规风险提示底栏</Text>
+            <Input.TextArea
+              rows={3}
+              value={complianceFooter}
+              onChange={(e) => setComplianceFooter(e.target.value)}
+            />
+          </div>
+          <Divider style={{ margin: '6px 0' }} />
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div>
+              <Text strong>交易日 08:25 自动发邮箱</Text>
+              <div style={{ fontSize: 12, color: '#64748b' }}>自动生成盘前草稿直达邮箱，手机端一键转发</div>
+            </div>
+            <Switch
+              checked={autoEmail}
+              loading={savingCfg}
+              checkedChildren="已开启"
+              unCheckedChildren="已关闭"
+              onChange={(chk) => handleSaveConfig(chk)}
+            />
+          </div>
+          <Button type="primary" block icon={<SaveOutlined />} loading={savingCfg} onClick={() => handleSaveConfig()}>
+            保存栏目设置
+          </Button>
+        </Space>
+      </Drawer>
+
       <MultiChannelCopyDrawer
         open={multiChannelOpen}
         onClose={() => setMultiChannelOpen(false)}

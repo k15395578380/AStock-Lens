@@ -279,10 +279,25 @@ def _format_3s_scannable_p1_email(item: NewsItem, p1_reason: str) -> tuple[str, 
 
 PENDING_P2_DIGEST_KEY = "pending_p2_alert_digest_v1"
 RECENT_P1_TITLES_KEY = "recent_p1_pushed_titles_v1"
+DAILY_P1_DIRECT_COUNTER_KEY = "daily_p1_direct_counter_v1"
+# 每日非自选股 P1 直推邮件硬顶（从日均 18~22 封压降至 <=3 封最高优宏观/主线转折；超出自动转入定时汇总不丢消息；自选股重磅公告/异动不受限）
+MAX_DAILY_NON_WATCH_P1_EMAILS = 3
 
 
-def _is_semantic_dup_p1(title: str, now_ts: float, window_sec: float = 6 * 3600) -> bool:
-    """6 小时内语义相似度去重（bigram Jaccard >= 0.50），防止同一重磅事件被多家机构转述后连发多封邮件。"""
+def _consume_non_watch_p1_direct_quota(today_str: str) -> bool:
+    st = get_setting(DAILY_P1_DIRECT_COUNTER_KEY, {}) or {}
+    if not isinstance(st, dict) or st.get("date") != today_str:
+        st = {"date": today_str, "count": 0}
+    cnt = int(st.get("count") or 0)
+    if cnt >= MAX_DAILY_NON_WATCH_P1_EMAILS:
+        return False
+    st["count"] = cnt + 1
+    set_setting(DAILY_P1_DIRECT_COUNTER_KEY, st)
+    return True
+
+
+def _is_semantic_dup_p1(title: str, now_ts: float, window_sec: float = 12 * 3600) -> bool:
+    """12 小时内语义相似度去重（bigram Jaccard >= 0.42），防止同一重磅事件被多家机构转述后连发多封邮件。"""
     stored = get_setting(RECENT_P1_TITLES_KEY, []) or []
     if not isinstance(stored, list):
         stored = []
@@ -295,7 +310,7 @@ def _is_semantic_dup_p1(title: str, now_ts: float, window_sec: float = 6 * 3600)
                 continue
             inter = len(cur_bg & prev_bg)
             union = len(cur_bg | prev_bg)
-            if union > 0 and (inter / union) >= 0.50:
+            if union > 0 and (inter / union) >= 0.42:
                 return True
     fresh.append({"ts": now_ts, "title": str(title or "")[:120]})
     set_setting(RECENT_P1_TITLES_KEY, fresh[-60:])
@@ -385,6 +400,12 @@ def _dispatch_new_items(new_items: list[tuple[NewsItem, str]]) -> int:
 
             if item.level == "P1":
                 if _is_semantic_dup_p1(item.title or "", now_ts):
+                    _mark_pushed_uid(item.uid)
+                    continue
+                is_watch_direct = bool(item.code) or ("自选" in (p1_reason or ""))
+                today_s = now.strftime("%Y-%m-%d")
+                if not is_watch_direct and not _consume_non_watch_p1_direct_quota(today_s):
+                    _enqueue_p2_digest(item, p1_reason or "P1重磅溢出归并", "P1", "auto")
                     _mark_pushed_uid(item.uid)
                     continue
                 subj, body = _format_3s_scannable_p1_email(item, p1_reason)
@@ -529,7 +550,8 @@ def poll_telegraph_news() -> dict[str, Any]:
 
     watch_map = _get_watch_map()
     frames: list[Any] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    try:
         f_cls = pool.submit(source.cls_telegraph)
         f_em = pool.submit(source.global_fast_news_em)
         for key, label, fut in (("cls", "财联社电报", f_cls), ("em", "东方财富快讯", f_em)):
@@ -544,6 +566,8 @@ def poll_telegraph_news() -> dict[str, Any]:
             except Exception as e:
                 log.debug("电报子源 [%s] 拉取异常: %s", label, e)
                 _record_channel_status(key, label, False, err=str(e))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     if not frames:
         return {"fetched": 0, "inserted": 0, "pushed": 0}

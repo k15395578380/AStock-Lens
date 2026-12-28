@@ -4,16 +4,19 @@ import { AimOutlined, CameraOutlined, ReloadOutlined, RobotOutlined, Thunderbolt
 import { A_UP_COLOR, apiFetch, getCachedApi } from '../api';
 import { MultiChannelCopyDrawer } from '../components/MultiChannelCopyDrawer';
 import { WatchdogBanner, WatchdogTag } from '../components/WatchdogBanner';
+import { useAccessMode } from '../utils/accessMode';
 import { IntradayAuctionAndEtfRadar } from './intraday/IntradayAuctionAndEtfRadar';
 import { IntradayChartsPanel } from './intraday/IntradayChartsPanel';
 import { IntradayFlashCard } from './intraday/IntradayFlashCard';
 import { IntradayFourPanels } from './intraday/IntradayFourPanels';
+import { TapeSentimentRadarCard } from '../components/TapeSentimentRadarCard';
 import { IntradayHotAndQuadrants } from './intraday/IntradayHotAndQuadrants';
 import { IntradayIndexDrivers } from './intraday/IntradayIndexDrivers';
 
 const { Title, Text } = Typography;
 
 export const IntradayCockpitPage: React.FC = () => {
+  const { isClientView } = useAccessMode();
   const [loading, setLoading] = useState<boolean>(true);
   const [data, setData] = useState<any>(null);
   const [savingSnap, setSavingSnap] = useState<boolean>(false);
@@ -289,7 +292,7 @@ export const IntradayCockpitPage: React.FC = () => {
             <Space align="center" wrap>
               <Title level={4} style={{ margin: 0 }}>
                 <AimOutlined style={{ color: A_UP_COLOR, marginRight: 8 }} />
-                盘中看盘驾驶舱
+                {isClientView ? '深度盘口与五维情绪' : '盘中看盘驾驶舱'}
               </Title>
               <Tag color={data?.market_status?.is_market_open ? 'processing' : 'default'}>
                 {data?.market_status?.status_label}
@@ -300,7 +303,7 @@ export const IntradayCockpitPage: React.FC = () => {
                 </Tag>
               )}
               {data?.stale && <Tag color="warning">降级快照</Tag>}
-              <WatchdogTag watchdog={data?.watchdog} />
+              {!isClientView && <WatchdogTag watchdog={data?.watchdog} />}
               <Text type="secondary" className="financial-num" style={{ fontSize: 12.5 }}>
                 快照时间：{data?.as_of || data?.updated_at || '--'}
               </Text>
@@ -308,20 +311,24 @@ export const IntradayCockpitPage: React.FC = () => {
           </Col>
           <Col>
             <Space wrap>
-              <Button size="small" icon={<CameraOutlined />} loading={savingSnap} onClick={handleSaveSnapshot}>
-                定格当前快照
-              </Button>
-              <Button
-                size="small"
-                icon={<ThunderboltOutlined />}
-                disabled={!data?.instant_brief?.wechat_flash_text}
-                onClick={() => setMultiChannelOpen(true)}
-              >
-                三渠道去同质化改写
-              </Button>
-              <Button size="small" type="primary" ghost icon={<RobotOutlined />} loading={aiLoading} onClick={handleGenerateAiBrief}>
-                生成 AI 盘中简评
-              </Button>
+              {!isClientView && (
+                <>
+                  <Button size="small" icon={<CameraOutlined />} loading={savingSnap} onClick={handleSaveSnapshot}>
+                    定格当前快照
+                  </Button>
+                  <Button
+                    size="small"
+                    icon={<ThunderboltOutlined />}
+                    disabled={!data?.instant_brief?.wechat_flash_text}
+                    onClick={() => setMultiChannelOpen(true)}
+                  >
+                    三渠道去同质化改写
+                  </Button>
+                  <Button size="small" type="primary" ghost icon={<RobotOutlined />} loading={aiLoading} onClick={handleGenerateAiBrief}>
+                    生成 AI 盘中简评
+                  </Button>
+                </>
+              )}
               <Button size="small" type="primary" icon={<ReloadOutlined />} loading={loading} onClick={() => loadData(true)}>
                 刷新实时数据
               </Button>
@@ -379,25 +386,31 @@ export const IntradayCockpitPage: React.FC = () => {
         quadrants={data?.quadrants || []}
       />
 
-      <IntradayFlashCard
-        instantBrief={data?.instant_brief || {}}
-        savedSnapshots={data?.saved_snapshots || []}
-        compareSnapTime={compareSnapTime}
-        onChangeCompareSnapTime={setCompareSnapTime}
-        aiBrief={aiBrief}
-        aiLoading={aiLoading}
-        customFocus={customFocus}
-        onChangeCustomFocus={setCustomFocus}
-        onGenerateAiBrief={handleGenerateAiBrief}
-        onChangeVerdict={handleChangeIntradayVerdict}
-      />
-      <MultiChannelCopyDrawer
-        open={multiChannelOpen}
-        onClose={() => setMultiChannelOpen(false)}
-        scene="intraday"
-        sourceText={data?.instant_brief?.wechat_flash_text || ''}
-        dateStr={data?.curve_date}
-      />
+      <TapeSentimentRadarCard compact />
+
+      {!isClientView && (
+        <>
+          <IntradayFlashCard
+            instantBrief={data?.instant_brief || {}}
+            savedSnapshots={data?.saved_snapshots || []}
+            compareSnapTime={compareSnapTime}
+            onChangeCompareSnapTime={setCompareSnapTime}
+            aiBrief={aiBrief}
+            aiLoading={aiLoading}
+            customFocus={customFocus}
+            onChangeCustomFocus={setCustomFocus}
+            onGenerateAiBrief={handleGenerateAiBrief}
+            onChangeVerdict={handleChangeIntradayVerdict}
+          />
+          <MultiChannelCopyDrawer
+            open={multiChannelOpen}
+            onClose={() => setMultiChannelOpen(false)}
+            scene="intraday"
+            sourceText={data?.instant_brief?.wechat_flash_text || ''}
+            dateStr={data?.curve_date}
+          />
+        </>
+      )}
     </Space>
   );
 };

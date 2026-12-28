@@ -115,14 +115,16 @@ def audit_morning_brief(ws: dict[str, Any]) -> dict[str, Any]:
 
     # 4. 微信话术黄金三段式（阶段定调 / 核心变量 / 观察信号）结构检查
     wechat_txt = (ws.get("drafts") or {}).get("wechat_short") or ""
-    has_new_structure = ("盘面阶段定调" in wechat_txt or "当前盘面定调" in wechat_txt) and ("关键观察" in wechat_txt)
+    has_verdict = "盘面阶段定调" in wechat_txt or "当前盘面定调" in wechat_txt
+    has_watch = "关键观察" in wechat_txt or "观察与应对路标" in wechat_txt
+    has_new_structure = has_verdict and has_watch
     has_legacy_structure = "今日三态观察锚点" in wechat_txt
     if not (has_new_structure or has_legacy_structure):
         warnings.append({
             "code": "wechat_anchor_missing",
             "level": "warn",
             "title": "微信直接复制话术缺少盘面定调与观察路标段落",
-            "detail": "当前文本中未检测到完整的「🎯 当前盘面定调」与「👀 关键观察路标」段落。",
+            "detail": "当前文本中未检测到完整的「🎯 当前盘面定调」与「👀 观察与应对路标」段落。",
             "auto_action": "建议刷新工作台或重新点击 AI 定制生成。",
         })
 

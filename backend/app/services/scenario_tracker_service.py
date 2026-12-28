@@ -195,8 +195,8 @@ def grade_propositions(
     top_inds = [str(x.get("name") or "") for x in (review_data.get("industry_top") or [])[:6]]
     bot_inds = [str(x.get("name") or "") for x in (review_data.get("industry_bottom") or [])[:5]]
     idx_map = {str(x.get("symbol") or ""): x for x in (review_data.get("indices") or []) if isinstance(x, dict)}
-    sh_close = idx_map.get("sh000001", {}).get("close")
-    cy_close = idx_map.get("sz399006", {}).get("close")
+    sh_close = idx_map.get("sh000001", {}).get("close") or idx_map.get("sh000001", {}).get("price")
+    cy_close = idx_map.get("sz399006", {}).get("close") or idx_map.get("sz399006", {}).get("price")
 
     graded: list[dict[str, Any]] = []
     hit_n = 0
@@ -352,6 +352,7 @@ def record_review_scenarios(
     total_turnover_yi: float | None = None,
     sh_pct: float | None = None,
     interpretation: str = "",
+    headline: str = "",
     stage_verdict: str = "",
     key_variables: str = "",
     watch_signals: list[str] | str | None = None,
@@ -366,7 +367,7 @@ def record_review_scenarios(
     sigs = _normalize_signals(watch_signals)
     if not sigs and scenarios:
         sigs = [str(x.get("desc") or "").strip() for x in scenarios if str(x.get("desc") or "").strip()]
-    if not trade_date or not (verdict or sigs):
+    if not trade_date or not (verdict or sigs or headline):
         return
 
     arch = _load_archive()
@@ -389,9 +390,11 @@ def record_review_scenarios(
         hard_defenses=eff_defenses,
     )
 
+    eff_headline = str(headline or existing.get("headline") or "").strip()[:60]
     day_node["review"] = {
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "source_mode": source_mode,
+        "headline": eff_headline,
         "stage_verdict": verdict[:280],
         "key_variables": variables[:260],
         "watch_signals": sigs[:3],
@@ -690,6 +693,25 @@ def build_verification_ledger(days: int = 30) -> dict[str, Any]:
         ],
     }
 
+    from .ledger_scorecard_service import compute_ledger_scorecard
+
+    scorecard = compute_ledger_scorecard(
+        days=days,
+        archive_override=arch,
+        review_map_override=review_map,
+    )
+    sc_ov = scorecard.get("overall") or {}
+    hit_rate_txt = (
+        f"{sc_ov['hit_rate_pct']:.1f}%（{sc_ov['hit']}中/{sc_ov['miss']}错）"
+        if sc_ov.get("hit_rate_pct") is not None
+        else "样本不足"
+    )
+    transparency_card["blocks"][0]["items"].append({
+        "label": "命题真实命中率",
+        "value": hit_rate_txt,
+        "tone": "up" if (sc_ov.get("hit_rate_pct") or 0) >= 60 else "neutral",
+    })
+
     return clean_json({
         "ok": True,
         "days": days,
@@ -701,7 +723,12 @@ def build_verification_ledger(days: int = 30) -> dict[str, Any]:
             "manual_or_ai_ratio": manual_or_ai_ratio,
             "regime_counts": regime_counts,
             "source_mode_counts": source_mode_counts,
+            "proposition_hit_rate_pct": sc_ov.get("hit_rate_pct"),
+            "proposition_hit": sc_ov.get("hit", 0),
+            "proposition_miss": sc_ov.get("miss", 0),
+            "proposition_neutral": sc_ov.get("neutral", 0),
         },
+        "scorecard": scorecard,
         "timeline": timeline,
         "transparency_card": transparency_card,
     })

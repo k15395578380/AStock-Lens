@@ -37,9 +37,12 @@ import {
   SwapOutlined,
 } from '@ant-design/icons';
 import { A_DOWN_COLOR, A_UP_COLOR, apiFetch, fmtPct } from '../api';
+import { useAccessMode } from '../utils/accessMode';
 import { copyTextWithComplianceCheck } from '../utils/cardExport';
+import { recordOpsAction } from '../utils/dailyOpsStore';
 import { StockMatrixClientCard } from './stock/StockMatrixClientCard';
 import { SingleStockTearSheetCard } from './stock/SingleStockTearSheetCard';
+import { MasterScorecardPanel } from './stock/MasterScorecardPanel';
 import { PeerComparisonClientCard } from './stock/PeerComparisonClientCard';
 
 const { Text, Paragraph } = Typography;
@@ -48,6 +51,7 @@ const SAMPLE_CLIENT_TEXT =
   '老铺黄金，交通银行，浪潮信息，携程集团，腾讯控股，立讯精密，招商银行，贵州茅台，小米集团，中国平安，农夫山泉，美团，理想汽车，山西汾酒，安踏体育，华泰证券，宁波银行';
 
 export const StockResearchPage: React.FC = () => {
+  const { isClientView } = useAccessMode();
   const [rawText, setRawText] = useState<string>(SAMPLE_CLIENT_TEXT);
   const [loading, setLoading] = useState<boolean>(false);
   const [data, setData] = useState<any>(null);
@@ -77,12 +81,14 @@ export const StockResearchPage: React.FC = () => {
 
   const loadMeta = async () => {
     try {
-      const [pRes, wRes] = await Promise.all([
-        apiFetch<any>('/api/stock-research/paradigms'),
-        apiFetch<any>('/api/stock-research/watchlists'),
-      ]);
+      const pRes = await apiFetch<any>('/api/stock-research/paradigms');
       setParadigms(pRes?.paradigms || []);
-      setWatchlists(wRes?.items || []);
+      if (!isClientView) {
+        const wRes = await apiFetch<any>('/api/stock-research/watchlists');
+        setWatchlists(wRes?.items || []);
+      } else {
+        setWatchlists([]);
+      }
     } catch {
       // ignore
     }
@@ -90,6 +96,15 @@ export const StockResearchPage: React.FC = () => {
 
   useEffect(() => {
     loadMeta();
+  }, [isClientView]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const q = new URLSearchParams(window.location.search).get('q')?.trim();
+    if (q) {
+      setRawText(q);
+      runAnalyze(false, q);
+    }
   }, []);
 
   const items: any[] = data?.items || [];
@@ -129,6 +144,9 @@ export const StockResearchPage: React.FC = () => {
         body: JSON.stringify({ raw_text: targetText, force }),
       });
       setData(res);
+      if (res?.items?.length) {
+        recordOpsAction({ milestone: 'stock', label: `体检 ${res.items.length} 只个股` });
+      }
       if (res?.items?.length && (!selectedCanonical || !res.items.some((x: any) => x.canonical === selectedCanonical))) {
         setSelectedCanonical(res.items[0].canonical);
       }
@@ -302,35 +320,37 @@ export const StockResearchPage: React.FC = () => {
         title="🔎 跨市场（A股 + 港股）白盒基本面研究驾驶舱 & 分层对客交付"
         extra={
           <Space wrap size={6}>
-            <Popover
-              trigger="click"
-              placement="bottomRight"
-              title="保存当前清单为客户研究档案"
-              content={
-                <Space direction="vertical" size={8} style={{ width: 260 }}>
-                  <Input
-                    size="small"
-                    value={wlName}
-                    onChange={(e) => setWlName(e.target.value)}
-                    placeholder="档案名（如：张总-17只核心持仓）"
-                  />
-                  <Button
-                    size="small"
-                    type="primary"
-                    block
-                    icon={<SaveOutlined />}
-                    loading={savingWl}
-                    onClick={handleSaveWatchlist}
-                  >
-                    保存到本地档案库
-                  </Button>
-                </Space>
-              }
-            >
-              <Button size="small" icon={<FolderOpenOutlined />}>
-                存为客户档案
-              </Button>
-            </Popover>
+            {!isClientView && (
+              <Popover
+                trigger="click"
+                placement="bottomRight"
+                title="保存当前清单为客户研究档案"
+                content={
+                  <Space direction="vertical" size={8} style={{ width: 260 }}>
+                    <Input
+                      size="small"
+                      value={wlName}
+                      onChange={(e) => setWlName(e.target.value)}
+                      placeholder="档案名（如：张总-17只核心持仓）"
+                    />
+                    <Button
+                      size="small"
+                      type="primary"
+                      block
+                      icon={<SaveOutlined />}
+                      loading={savingWl}
+                      onClick={handleSaveWatchlist}
+                    >
+                      保存到本地档案库
+                    </Button>
+                  </Space>
+                }
+              >
+                <Button size="small" icon={<FolderOpenOutlined />}>
+                  存为客户档案
+                </Button>
+              </Popover>
+            )}
             <Button size="small" onClick={() => setRawText(SAMPLE_CLIENT_TEXT)}>
               填入示例（17家）
             </Button>
@@ -401,26 +421,28 @@ export const StockResearchPage: React.FC = () => {
             onChange={(e) => setRawText(e.target.value)}
             placeholder="直接粘贴客户发来的微信文本或代码列表（支持 A股 6位 / 港股 5位 / 纯中文简称混合，如：老铺黄金，交通银行，腾讯控股，贵州茅台...）"
           />
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-            <Input
-              size="small"
-              style={{ flex: 1, minWidth: 260 }}
-              value={aiFocus}
-              onChange={(e) => setAiFocus(e.target.value)}
-              placeholder="可选：补充客户画像或关注重点（如：客户偏稳健收息，重点看银行/消费现金流与下行安全垫）"
-            />
-            <Button
-              size="small"
-              type="primary"
-              ghost
-              icon={<RobotOutlined />}
-              loading={aiLoading}
-              disabled={!items.length}
-              onClick={runAiDigest}
-            >
-              AI 提炼护城河 + 生成 L3 私行微信底稿
-            </Button>
-          </div>
+          {!isClientView && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <Input
+                size="small"
+                style={{ flex: 1, minWidth: 260 }}
+                value={aiFocus}
+                onChange={(e) => setAiFocus(e.target.value)}
+                placeholder="可选：补充客户画像或关注重点（如：客户偏稳健收息，重点看银行/消费现金流与下行安全垫）"
+              />
+              <Button
+                size="small"
+                type="primary"
+                ghost
+                icon={<RobotOutlined />}
+                loading={aiLoading}
+                disabled={!items.length}
+                onClick={runAiDigest}
+              >
+                AI 提炼护城河 + 生成 L3 私行微信底稿
+              </Button>
+            </div>
+          )}
           {data && (
             <Space wrap size={6}>
               <Tag color="blue">已解析 {data.count} 家（A股 {data.a_count} / 港股 {data.hk_count}）</Tag>
@@ -428,7 +450,16 @@ export const StockResearchPage: React.FC = () => {
               <Tag color="gold">历史中枢 {data.summary_counts?.mid ?? 0} 家</Tag>
               <Tag color="red">历史偏高 {data.summary_counts?.high ?? 0} 家</Tag>
               {(data.summary_counts?.new_sample ?? 0) > 0 && (
-                <Tag color="purple">次新熔断保护 {data.summary_counts.new_sample} 家</Tag>
+                <Tag color="purple">次新样本不足 {data.summary_counts.new_sample} 家</Tag>
+              )}
+              {(data.summary_counts?.paradigm_shift ?? 0) > 0 && (
+                <Tag color="geekblue">范式切换 {data.summary_counts.paradigm_shift} 家</Tag>
+              )}
+              {(data.summary_counts?.hk_px_only ?? 0) > 0 && (
+                <Tag color="cyan">港股同业锚 {data.summary_counts.hk_px_only} 家</Tag>
+              )}
+              {(data.summary_counts?.data_gap ?? 0) > 0 && (
+                <Tag color="orange">历史样本暂缺 {data.summary_counts.data_gap} 家</Tag>
               )}
               {(data.unresolved || []).length > 0 && (
                 <Tag color="default">未识别：{data.unresolved.join('、')}</Tag>
@@ -705,43 +736,45 @@ export const StockResearchPage: React.FC = () => {
                             </Card>
                           )}
 
-                          <Card
-                            size="small"
-                            title={
-                              <Space size={6}>
-                                <QuestionCircleOutlined style={{ color: '#d97706' }} />
-                                <span>仅自用可见：客户尖锐追问弹药库</span>
+                          {!isClientView && (
+                            <Card
+                              size="small"
+                              title={
+                                <Space size={6}>
+                                  <QuestionCircleOutlined style={{ color: '#d97706' }} />
+                                  <span>仅自用可见：客户尖锐追问弹药库</span>
+                                </Space>
+                              }
+                              style={{ background: '#fffbeb', borderColor: '#fde68a' }}
+                            >
+                              <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                                {(selectedItem.advisor_qa || []).map((qa: any, idx: number) => (
+                                  <div
+                                    key={idx}
+                                    style={{
+                                      background: '#ffffff',
+                                      border: '1px solid #fde68a',
+                                      borderRadius: 8,
+                                      padding: '8px 10px',
+                                      fontSize: 12.2,
+                                      lineHeight: 1.6,
+                                    }}
+                                  >
+                                    <div style={{ fontWeight: 700, color: '#92400e', marginBottom: 3 }}>
+                                      Q{idx + 1}：{qa.q}
+                                    </div>
+                                    <div style={{ color: '#334155' }}>
+                                      <b>客观应答：</b>
+                                      {qa.a}
+                                    </div>
+                                  </div>
+                                ))}
+                                <Text type="secondary" style={{ fontSize: 11 }}>
+                                  注：此模块仅在自用工作台展示，协助你应对客户追问，不会导出到右侧对客长图中。
+                                </Text>
                               </Space>
-                            }
-                            style={{ background: '#fffbeb', borderColor: '#fde68a' }}
-                          >
-                            <Space direction="vertical" size={10} style={{ width: '100%' }}>
-                              {(selectedItem.advisor_qa || []).map((qa: any, idx: number) => (
-                                <div
-                                  key={idx}
-                                  style={{
-                                    background: '#ffffff',
-                                    border: '1px solid #fde68a',
-                                    borderRadius: 8,
-                                    padding: '8px 10px',
-                                    fontSize: 12.2,
-                                    lineHeight: 1.6,
-                                  }}
-                                >
-                                  <div style={{ fontWeight: 700, color: '#92400e', marginBottom: 3 }}>
-                                    Q{idx + 1}：{qa.q}
-                                  </div>
-                                  <div style={{ color: '#334155' }}>
-                                    <b>客观应答：</b>
-                                    {qa.a}
-                                  </div>
-                                </div>
-                              ))}
-                              <Text type="secondary" style={{ fontSize: 11 }}>
-                                注：此模块仅在自用工作台展示，协助你应对客户追问，不会导出到右侧对客长图中。
-                              </Text>
-                            </Space>
-                          </Card>
+                            </Card>
+                          )}
                         </Space>
                       </Col>
 
@@ -751,6 +784,10 @@ export const StockResearchPage: React.FC = () => {
                           aiStock={aiStocks[selectedItem.canonical]}
                           updatedAt={data.updated_at}
                           complianceFooter={data.compliance_footer}
+                        />
+                        <MasterScorecardPanel
+                          data={selectedItem.master_frameworks}
+                          stockName={selectedItem.name}
                         />
                       </Col>
                     </Row>
@@ -793,7 +830,10 @@ export const StockResearchPage: React.FC = () => {
                             type="primary"
                             icon={<CopyOutlined />}
                             disabled={!replyDraft}
-                            onClick={() => copyTextWithComplianceCheck(replyDraft, 'L3私行顾问微信回复')}
+                            onClick={() => {
+                              recordOpsAction({ milestone: 'stock', incrementOutreach: true, label: '复制个股L3微信底稿' });
+                              copyTextWithComplianceCheck(replyDraft, 'L3私行顾问微信回复');
+                            }}
                           >
                             复制发微信
                           </Button>
@@ -996,7 +1036,10 @@ export const StockResearchPage: React.FC = () => {
                   type="primary"
                   icon={<CopyOutlined />}
                   disabled={!followupCopyDraft}
-                  onClick={() => copyTextWithComplianceCheck(followupCopyDraft, '老客持仓回访话术')}
+                  onClick={() => {
+                    recordOpsAction({ milestone: 'stock', incrementOutreach: true, label: '复制老客回访话术' });
+                    copyTextWithComplianceCheck(followupCopyDraft, '老客持仓回访话术');
+                  }}
                 >
                   一键复制发微信
                 </Button>

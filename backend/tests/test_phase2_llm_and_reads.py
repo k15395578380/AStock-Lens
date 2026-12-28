@@ -54,6 +54,10 @@ class Phase2LlmAndReadsTest(unittest.TestCase):
         init_db()
 
     def setUp(self) -> None:
+        # This suite exercises the API adapter, independent of the personal subscription.
+        route=mock.patch("app.services.ai_router.policy",return_value={"channel":"api"})
+        route.start()
+        self.addCleanup(route.stop)
         llm.invalidate_llm_runtime_caches()
         llm.invalidate_llm_prompt_cache()
         periodic_report_service.invalidate_periodic_cache()

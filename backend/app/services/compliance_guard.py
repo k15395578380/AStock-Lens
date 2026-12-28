@@ -39,18 +39,43 @@ COMPLIANCE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+_NEGATION_EXEMPT_WORDS = frozenset({
+    "买入", "卖出", "抄底", "逃顶", "满仓", "空仓", "加仓", "减仓", "建仓", "清仓", "梭哈", "追涨", "杀跌",
+})
+_OBJECTIVE_FLOW_WORDS = frozenset({"买入", "卖出"})
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:不急着|别急着|切忌|切勿|不要|不宜|不必|不用|无需|避免|警惕|谨防|防止|拒绝|暂不|先不|并非|不是|没有|严禁|忌|勿|别|不|莫|慎|少|未)[\u4e00-\u9fa5]{0,3}$"
+)
+_OBJECTIVE_FLOW_PREFIX_RE = re.compile(
+    r"(?:净|北向|南向|外资|机构|主力|游资|融资|融券|大宗|回购|增持|席位|资金|陆股通|沪股通|深股通)$"
+)
+
+
+def _is_exempt_match(text: str, start: int, word: str) -> bool:
+    before = text[max(0, start - 6):start]
+    if word in _OBJECTIVE_FLOW_WORDS and _OBJECTIVE_FLOW_PREFIX_RE.search(before):
+        return True
+    if word in _NEGATION_EXEMPT_WORDS and _NEGATION_PREFIX_RE.search(before):
+        return True
+    return False
+
+
 def check_advisor_compliance(text: str) -> dict[str, Any]:
-    """对输入文本执行持牌投顾四大类禁用词强校验。"""
+    """对输入文本执行持牌投顾四大类禁用词强校验（放行否定式风控提醒与客观资金流统计）。"""
     s = str(text or "").strip()
     hits: list[str] = []
     categories: list[str] = []
     for cat, pat in COMPLIANCE_PATTERNS:
-        found = pat.findall(s)
-        if found:
+        cat_hit = False
+        for m in pat.finditer(s):
+            w = m.group(0)
+            if _is_exempt_match(s, m.start(), w):
+                continue
+            cat_hit = True
+            if w not in hits:
+                hits.append(w)
+        if cat_hit:
             categories.append(cat)
-            for w in found:
-                if w not in hits:
-                    hits.append(w)
     passed = len(hits) == 0
     reason = "" if passed else f"命中投顾合规禁用词（{'/'.join(categories)}）：{'、'.join(hits)}"
     return {

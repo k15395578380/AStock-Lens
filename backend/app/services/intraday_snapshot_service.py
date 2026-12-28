@@ -377,58 +377,22 @@ def _build_dynamic_rule_intraday_verdict(
     down_sectors: list[dict[str, Any]],
 ) -> tuple[str, str, list[str]]:
     """按当前真实市况生成黄金三段式（盘中定调 + 核心变量 + 关键观察信号），不凑绿黄红三态。"""
-    phase_word = "午后" if snap_t < "13:00" else ("尾盘及明日开盘" if snap_t >= "14:15" else "后半程")
-    top_sec = up_sectors[0]["name"] if up_sectors else "抗跌前排"
-    dn_sec = down_sectors[0]["name"] if down_sectors else "高位调整板块"
-    est_str = f"{est_yi:.0f}亿" if est_yi else "当前预估量"
-    med_num = float(med_v) if med_v is not None else 0.0
-    vd_num = float(vol_diff_pct) if vol_diff_pct is not None else 0.0
-
-    # 分档 1：普跌承压盘
-    if up_ratio <= 36.0 or med_num <= -1.0:
-        vol_state = "放量宣泄抛压" if vd_num >= 6 else "尚未出现恐慌盘换手出清与极致缩量"
-        stage_verdict = (
-            f"截至 {snap_t} 全市场中位数 {med_num:+.2f}%、上涨占比仅 {up_ratio:.0f}%，当前{vol_state}，"
-            "盘面处于防守控回撤窗口，弱势无行情方向先放一边，不急着左侧伸手接飞刀。"
-        )
-        key_variables = f"预计全天成交 {est_str}（{vol_label or '量能变化'}），{dn_sec} 领跌拖累情绪，重点看护盘资金承接力度。"
-        watch_signals = [
-            f"{phase_word}承接锚点：只盯宽基 ETF 或 {top_sec} 能否带量把上涨家数拉起来、跌停家数收敛；单边走弱没行情的板块直接跳过。",
-            "仓位纪律：连续下杀的低位方向不追跌割肉，仓位调整留到修复反抽阳线时顺势处理；反抽阳线也不急着追高加回，先看能否放量扭转趋势。",
-        ]
-        return stage_verdict, key_variables, watch_signals
-
-    # 分档 2：普涨强势盘
-    if up_ratio >= 64.0 or med_num >= 0.8:
-        stage_verdict = (
-            f"截至 {snap_t} 盘面做多情绪饱满（上涨占比 {up_ratio:.0f}%、中位数 {med_num:+.2f}%），"
-            f"处于良性进攻窗口，前排核心筹码顺势拿稳，日内情绪高点别追后排。"
-        )
-        key_variables = f"预计全天成交 {est_str}（{vol_label or '放量配合'}），资金向 {top_sec} 集中聚拢。"
-        watch_signals = [
-            f"{phase_word}续航确认：盯紧两市量能能否稳在 {est_str} 上方，以及 {top_sec} 前排封单稳固、炸板率可控。",
-            "操作应对节奏：去弱留强守住逻辑硬核方向，后半程遇到放量滞涨冲高回落时管住手不追高加仓。",
-        ]
-        return stage_verdict, key_variables, watch_signals
-
-    # 分档 3：存量分化与剪刀差博弈盘
-    style_conflict = (
-        f"双创成长领先蓝筹 {scissors_v:+.2f}%"
-        if scissors_v >= 0.5
-        else f"大盘蓝筹护盘领先双创 {abs(scissors_v):.2f}%"
-        if scissors_v <= -0.5
-        else "大小盘窄幅拉锯"
-    )
-    stage_verdict = (
-        f"截至 {snap_t} 市场呈典型存量结构分化（中位数 {med_num:+.2f}%），指数波幅受控而板块冷热不均，"
-        "操作上重结构催化、严守『买分歧不追一致』节奏。"
-    )
-    key_variables = f"风格剪刀差呈「{style_conflict}」，预计全天量能 {est_str}，{top_sec} 与 {dn_sec} 高低切换明显。"
-    watch_signals = [
-        f"{phase_word}破局信号：留意量能较 {est_str} 能否温和放大，以及大小盘剪刀差能否收敛形成同向合力。",
-        f"盘中应对节奏：聚焦有催化支撑的 {top_sec} 核心承接，回避 {dn_sec} 及无量跟风脉冲品种。",
-    ]
-    return stage_verdict, key_variables, watch_signals
+    if up_ratio is None:
+        return f"截至{snap_t}，涨跌分布待核。","暂不判断赚钱效应。",[]
+    stage = f"截至{snap_t}，上涨占比{up_ratio:.0f}%。"
+    if med_v is not None:
+        stage += f"个股涨跌幅中位数{med_v:+.2f}%。"
+    stage += ("多数个股仍在回落，指数反弹需要更多个股跟上。" if up_ratio<40 else
+              "上涨面比较广，后面重点看涨幅能留下多少。" if up_ratio>60 else
+              "涨跌分布接近，追随盘中热点更要看回落后的承接。")
+    key = f"按当前进度预计全天成交{est_yi:.0f}亿，实际成交仍会变化。" if est_yi else "全天成交暂缺可靠预估。"
+    watch = []
+    if up_sectors:
+        sec=up_sectors[0]
+        watch.append(f"跟踪{sec['name']}第一轮回落后的表现，重点看板块内的上涨面有没有扩大。")
+    if down_sectors:
+        watch.append(f"看{down_sectors[0]['name']}的弱势有没有向其他方向扩散。")
+    return stage,key,watch
 
 
 def build_intraday_instant_brief(
@@ -527,7 +491,7 @@ def build_intraday_instant_brief(
     phase_title = "午后关键观察路标" if snap_t < "13:00" else ("尾盘与明日关键观察路标" if snap_t >= "14:15" else "后半程关键观察路标")
     rule_verdict, rule_vars, rule_sigs = _build_dynamic_rule_intraday_verdict(
         snap_t=snap_t,
-        up_ratio=float(me.get("up_ratio_pct") or 50.0),
+        up_ratio=me.get("up_ratio_pct"),
         med_v=med_v,
         est_yi=vp.get("est_full_day_yi"),
         vol_diff_pct=vp.get("vol_diff_pct"),
@@ -563,6 +527,11 @@ def build_intraday_instant_brief(
         ai_candidate=str(curated.get("polished_headline") or "").strip() or None,
     )
 
+    from .tiger_memory import previous
+    from .dakang import approved
+    prior = approved(curve_date,"intraday",snap_t) or previous(curve_date,"intraday")
+    from .tiger_checks import checks
+    verified = checks(prior,dict(indices=indices_bar,breadth={k:me.get(k+"_count") for k in ("up","down","limit_up","limit_down")}),True)
     wechat_flash_text = (
         f"【{card_hero['headline']}】\n"
         f"⚡ 盘中快报｜{curve_date[5:]} {snap_t} · {badge['text']}\n"
@@ -580,6 +549,9 @@ def build_intraday_instant_brief(
     )
 
     return {
+        "previous_views": prior,
+        "verified_signals": verified,
+        "polished_headline": curated.get("polished_headline"),
         "snapshot_time": snap_t,
         "curve_date": curve_date,
         "verdict_badge": badge,
@@ -588,16 +560,16 @@ def build_intraday_instant_brief(
             for x in indices_bar[:4]
         ],
         "breadth_summary": {
-            "up_count": me.get("up_count", 0),
-            "down_count": me.get("down_count", 0),
+            "up_count": me.get("up_count"),
+            "down_count": me.get("down_count"),
             "up_ratio_pct": me.get("up_ratio_pct", 0),
-            "limit_up_count": me.get("limit_up_count", 0),
-            "limit_down_count": me.get("limit_down_count", 0),
+            "limit_up_count": me.get("limit_up_count"),
+            "limit_down_count": me.get("limit_down_count"),
             "median_pct": med_v,
             "label": me.get("label", ""),
         },
         "volume_summary": {
-            "market_scope": vp.get("market_scope") or "沪深两市",
+            "market_scope": vp.get("market_scope") or "沪深京全市场",
             "current_turnover_yi": vp.get("current_turnover_yi"),
             "est_full_day_yi": vp.get("est_full_day_yi"),
             "prev_day_yi": vp.get("prev_day_yi"),
@@ -688,7 +660,8 @@ def generate_intraday_ai_brief(cockpit_data: dict[str, Any], custom_focus: str =
     brief = cockpit_data.get("instant_brief") or {}
     curve_date = str(brief.get("curve_date") or datetime.now().strftime("%Y-%m-%d"))
     focus_str = str(custom_focus or "").strip()
-    sys_prompt = (
+    from .tiger_memory import phase_prompt
+    sys_prompt = phase_prompt(curve_date, "intraday", at=brief.get("snapshot_time")) + "\n" + (
         "你是实战派买方盘中观察员与私人银行投顾主编。请根据当前时刻盘面客观数据与投顾一句话定调，"
         "同时输出【盘中即时战报简评】与同步至对客长卡的【黄金三段式：当前盘面定调 + 盘中核心变量 + 关键观察信号】。\n"
         "【硬性要求】：\n"
@@ -744,6 +717,8 @@ def generate_intraday_ai_brief(cockpit_data: dict[str, Any], custom_focus: str =
     ][:3] or (brief.get("watch_signals") or [])
 
     if out_verdict or out_sigs:
+        from .advisor_playbook_service import save_ai_draft_snapshot
+        save_ai_draft_snapshot(curve_date, "", out_verdict, out_vars, out_sigs, phase="intraday")
         save_intraday_scenarios_override(
             curve_date,
             {

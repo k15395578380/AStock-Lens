@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Button, Card, Col, Radio, Row, Segmented, Select, Space, Spin, Tag, Typography, message } from 'antd';
 import { ReloadOutlined, SettingOutlined } from '@ant-design/icons';
 import { apiFetch, fmtPct, getCachedApi } from '../api';
+import { useAccessMode } from '../utils/accessMode';
 import { copyTextWithComplianceCheck, exportCardElementToPng } from '../utils/cardExport';
 import { SectorBasketEditorModal } from './sector/SectorBasketEditorModal';
 import { SectorChartsAndFundamentals } from './sector/SectorChartsAndFundamentals';
@@ -12,6 +13,7 @@ const { Title, Text } = Typography;
 const QUICK_INDUSTRIES = ['食品饮料', '白酒', '饮料制造', '半导体', '银行', '通信设备', '消费电子', '电力'];
 
 export const SectorLensPage: React.FC = () => {
+  const { isClientView } = useAccessMode();
   const [mode, setMode] = useState<'pk' | 'industry'>('pk');
   const [groupId, setGroupId] = useState<string>('tech_chains');
   const [industryName, setIndustryName] = useState<string>('食品饮料');
@@ -148,7 +150,7 @@ export const SectorLensPage: React.FC = () => {
       cc.wechat_text ||
         buildWechatCopyText(res, resolvedTitle, cc.stage_verdict || '', cc.key_variables || '', cc.watch_signals || []),
     );
-    if (res.ai_available && srcMode === 'rule_draft') {
+    if (!isClientView && res.ai_available && srcMode === 'rule_draft') {
       runAiInsight(res, cc.custom_focus || '', true, seq);
     }
   };
@@ -366,9 +368,11 @@ export const SectorLensPage: React.FC = () => {
                   {g.name}
                 </Tag.CheckableTag>
               ))}
-              <Button size="small" type="dashed" icon={<SettingOutlined />} onClick={() => setEditorOpen(true)}>
-                自定义/管理篮子
-              </Button>
+              {!isClientView && (
+                <Button size="small" type="dashed" icon={<SettingOutlined />} onClick={() => setEditorOpen(true)}>
+                  自定义/管理篮子
+                </Button>
+              )}
             </Space>
           ) : (
             <Space wrap>
@@ -406,7 +410,7 @@ export const SectorLensPage: React.FC = () => {
       <Spin spinning={loading} tip="正在聚合走势剪刀差与同花顺基本面数据...">
         {data && (
           <Row gutter={[14, 14]} align="top">
-            <Col xs={24} xl={14}>
+            <Col xs={24} xl={isClientView ? 24 : 14}>
               <Space direction="vertical" size={14} style={{ width: '100%' }}>
                 <SectorChartsAndFundamentals
                   data={data}
@@ -418,46 +422,50 @@ export const SectorLensPage: React.FC = () => {
                 />
               </Space>
             </Col>
-            <Col xs={24} xl={10}>
-              <SectorClientCard
-                data={data}
-                template={template}
-                onChangeTemplate={setTemplate}
-                cardTitle={cardTitle}
-                onChangeCardTitle={setCardTitle}
-                authorTag={authorTag}
-                onChangeAuthorTag={setAuthorTag}
-                savingCfg={savingCfg}
-                onSaveConfig={handleSaveConfig}
-                stageVerdict={stageVerdict}
-                keyVariables={keyVariables}
-                watchSignals={watchSignals}
-                onChangeVerdictField={handleChangeVerdictField}
-                customFocus={customFocus}
-                onChangeCustomFocus={setCustomFocus}
-                insightSource={insightSource}
-                aiLoading={aiLoading}
-                onGenerateAi={handleGenerateAi}
-                exportingImg={exportingImg}
-                onExportPng={handleExportPng}
-                onCopyWechatText={() => copyTextWithComplianceCheck(wechatText, '行业透视微信文字版')}
-              />
-            </Col>
+            {!isClientView && (
+              <Col xs={24} xl={10}>
+                <SectorClientCard
+                  data={data}
+                  template={template}
+                  onChangeTemplate={setTemplate}
+                  cardTitle={cardTitle}
+                  onChangeCardTitle={setCardTitle}
+                  authorTag={authorTag}
+                  onChangeAuthorTag={setAuthorTag}
+                  savingCfg={savingCfg}
+                  onSaveConfig={handleSaveConfig}
+                  stageVerdict={stageVerdict}
+                  keyVariables={keyVariables}
+                  watchSignals={watchSignals}
+                  onChangeVerdictField={handleChangeVerdictField}
+                  customFocus={customFocus}
+                  onChangeCustomFocus={setCustomFocus}
+                  insightSource={insightSource}
+                  aiLoading={aiLoading}
+                  onGenerateAi={handleGenerateAi}
+                  exportingImg={exportingImg}
+                  onExportPng={handleExportPng}
+                  onCopyWechatText={() => copyTextWithComplianceCheck(wechatText, '行业透视微信文字版')}
+                />
+              </Col>
+            )}
           </Row>
         )}
       </Spin>
 
-      <SectorBasketEditorModal
-        open={editorOpen}
-        onClose={() => setEditorOpen(false)}
-        presetGroups={presetGroups}
-        activeGroupId={groupId}
-        onSaved={(groups, nextGid) => {
-          setPresetGroups(groups);
-          setGroupId(nextGid);
-          loadData('pk', nextGid, industryName, period, true);
-        }}
-      />
+      {!isClientView && (
+        <SectorBasketEditorModal
+          open={editorOpen}
+          onClose={() => setEditorOpen(false)}
+          presetGroups={presetGroups}
+          activeGroupId={groupId}
+          onSaved={(groups, nextGid) => {
+            setPresetGroups(groups);
+            setGroupId(nextGid);
+            loadData('pk', nextGid, industryName, period, true);
+          }}
+        />
+      )}
     </Space>
   );
 };

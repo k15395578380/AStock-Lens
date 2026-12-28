@@ -175,7 +175,7 @@ def search_and_polish_morning_news(keyword: str, add_to_card: bool = True) -> di
     }
     model_used = "规则摘要"
 
-    if llm.available():
+    if llm.available("morning_news_search_polish"):
         sys_prompt = (
             "你是资深私人银行投顾内容编辑，请根据下方检索到的实时新闻线索，提炼出一条适合放入《盘前速递》对客长卡的客观资讯。\n"
             "要求：\n"

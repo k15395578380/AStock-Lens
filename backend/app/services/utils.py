@@ -65,15 +65,98 @@ def safe_round(val: Any, digits: int = 2) -> float | None:
         return None
 
 
+def _repair_truncated_json(raw: str) -> Any:
+    """对因 finish_reason=length 截断的残缺 JSON 尝试零成本闭合修复，仅在标准解析失败后兜底调用。"""
+    s = raw.strip()
+    if not s:
+        return None
+    m = re.search(r"[\{\[]", s)
+    if not m:
+        return None
+    s = s[m.start():].rstrip()
+
+    # 追踪字符串状态与括号栈
+    stack: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in s:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]":
+                if stack and stack[-1] == ch:
+                    stack.pop()
+
+    if not stack and not in_str:
+        return None
+
+    candidate = s
+    if in_str:
+        if escaped:
+            candidate = candidate[:-1]
+        candidate += '"'
+
+    # 剥离尾部悬挂的逗号、冒号或未赋值的孤立键名（如 `,"key":` 或 `,"key"`）
+    for _ in range(4):
+        trimmed = re.sub(r",\s*$", "", candidate)
+        trimmed = re.sub(r",\s*\"[^\"]*\"\s*:\s*$", "", trimmed)
+        trimmed = re.sub(r",\s*\"[^\"]*\"\s*$", "", trimmed)
+        trimmed = re.sub(r":\s*$", ": null", trimmed)
+        if trimmed == candidate:
+            break
+        candidate = trimmed
+
+    # 重新计算闭合栈并补齐右括号
+    close_stack: list[str] = []
+    in_s = False
+    esc = False
+    for ch in candidate:
+        if in_s:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_s = False
+        else:
+            if ch == '"':
+                in_s = True
+            elif ch in "{[":
+                close_stack.append("}" if ch == "{" else "]")
+            elif ch in "}]":
+                if close_stack and close_stack[-1] == ch:
+                    close_stack.pop()
+
+    repaired = candidate + "".join(reversed(close_stack))
+    try:
+        obj = json.loads(repaired)
+        return obj if isinstance(obj, (dict, list)) else None
+    except Exception:
+        return None
+
+
 def extract_json_safely(text: Any) -> Any:
-    """从大模型文本回复中安全提取首个合法 JSON 对象或数组，容忍 Markdown 代码块与尾随解释文本。"""
+    """从大模型文本回复中安全提取首个合法 JSON 对象或数组，容忍 Markdown 代码块、尾随文本与尾部截断。"""
     raw = str(text or "").strip()
     if not raw:
         return None
 
-    # 优先提取 Markdown 代码块中的内容
+    # 优先提取 Markdown 代码块中的内容（含未闭合的代码块）
     fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw, flags=re.IGNORECASE)
-    candidates = [fenced.group(1).strip(), raw] if fenced else [raw]
+    if fenced:
+        candidates = [fenced.group(1).strip(), raw]
+    else:
+        open_fence = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE).strip()
+        candidates = [open_fence, raw] if open_fence != raw else [raw]
 
     decoder = json.JSONDecoder()
     for cand in candidates:
@@ -83,9 +166,22 @@ def extract_json_safely(text: Any) -> Any:
             return json.loads(cand)
         except Exception:
             pass
-        # 逐个尝试从 '{' 或 '[' 位置 raw_decode，自动忽略尾部多余解释文本 (Extra data)
+        # 优先尝试首个外层 '{' 或 '['：若外层完整则直接返回；若外层被截断，先做外层闭合修复，避免误提取内部子数组/子对象导致「期望 dict 却返 list」
+        first_m = re.search(r"[\{\[]", cand)
+        if first_m:
+            try:
+                obj, _ = decoder.raw_decode(cand[first_m.start():])
+                if isinstance(obj, (dict, list)):
+                    return obj
+            except Exception:
+                repaired = _repair_truncated_json(cand[first_m.start():])
+                if repaired is not None:
+                    return repaired
+        # 若外层首括号并非 JSON 起点（例如前面有自然语言带花括号），再逐个扫描后续起点
         for m in re.finditer(r"[\{\[]", cand):
             start = m.start()
+            if first_m and start == first_m.start():
+                continue
             try:
                 obj, _ = decoder.raw_decode(cand[start:])
                 if isinstance(obj, (dict, list)):

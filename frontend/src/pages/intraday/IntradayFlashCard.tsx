@@ -1,3 +1,5 @@
+import { Dakang } from '../../components/Dakang';
+import { MarketThread, priorRows, ResearchRows, intradayLines } from '../../components/MarketThread';
 import React, { useState } from 'react';
 import { Alert, Button, Card, Col, Input, Row, Segmented, Select, Space, Typography } from 'antd';
 import { CopyOutlined, DownloadOutlined, RobotOutlined, ThunderboltOutlined } from '@ant-design/icons';
@@ -76,7 +78,7 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
   const [exportingImg, setExportingImg] = useState(false);
   const [template, setTemplate] = useClientCardTemplate('intraday', 'classic');
   const [viewMode, setViewMode] = useState<CardViewMode>('full');
-  const [densityMode, setDensityMode] = useState<IntradayDensityMode>('thesis');
+  const [densityMode, setDensityMode] = useState<IntradayDensityMode>('detail');
   const [customHeadline, setCustomHeadline] = useState<string>('');
 
   const brief = instantBrief || {};
@@ -116,7 +118,7 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
     },
     {
       label: '涨跌',
-      value: `${brSum.up_count ?? 0} / ${brSum.down_count ?? 0}`,
+      value: `${brSum.up_count ?? 0} / ${brSum.down_count ?? "--"}`,
       tone: (brSum.up_count ?? 0) >= (brSum.down_count ?? 0) ? 'up' : 'down',
     },
   ];
@@ -124,7 +126,13 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
     backendHero?.template_headline ||
     backendHero?.headline ||
     `沪指${fmtPct(curSh)}，预计全天成交${volSum.est_full_day_yi ?? '--'}亿（${volSum.label || '平量'}）`;
-  const templateHeadline = deriveIntradayThesis(brief.stage_verdict, fallbackHeadline);
+  React.useEffect(()=>setCustomHeadline(''),[brief.curve_date]);
+  const aiTitle = String(brief.polished_headline || '').trim();
+  const templateHeadline = aiTitle.includes('，') && !/我|咱/.test(aiTitle) && checkHeadlineCompliance(aiTitle).passed ? aiTitle : brSum.down_count > brSum.up_count && curSh >= 0
+    ? `沪指${fmtPct(curSh)}，${brSum.down_count}家下跌拖累赚钱效应`
+    : leaders.up_sectors?.[0]?.pct > 0
+      ? `${leaders.up_sectors[0].name}涨${leaders.up_sectors[0].pct}%，${volSum.sync_diff_yi < 0 ? '缩量下先看持续性' : '看强势能否向外扩散'}`
+      : deriveIntradayThesis(brief.stage_verdict, fallbackHeadline);
   const effectiveHeadline = (customHeadline.trim() || templateHeadline).trim();
   const heroStats: CardHeroStat[] =
     backendHero?.hero_stats && backendHero.hero_stats.length > 0
@@ -186,7 +194,7 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
         >
           <span>
             涨 <b style={{ color: pal.upText }}>{brSum.up_count ?? 0}</b> / 跌{' '}
-            <b style={{ color: pal.downText }}>{brSum.down_count ?? 0}</b> 家
+            <b style={{ color: pal.downText }}>{brSum.down_count ?? "--"}</b> 家
           </span>
           <span>
             涨停 <b style={{ color: pal.upText }}>{brSum.limit_up_count ?? 0}</b> · 跌停{' '}
@@ -371,6 +379,27 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
 
   const renderDetailModeBody = (pal: ReturnType<typeof getClientCardPalette>) => (
     <>
+      {(brief.stage_verdict || watchSignals.length > 0) && (
+        <div>
+          <CardSectionHeader
+            template={template}
+
+            title={`盘中判断与${brief.scenario_title || '关键观察路标'}`}
+          />
+          <CardVerdictPanel
+            template={template}
+            verdictLabel="当前盘面定调"
+            stageVerdict={brief.stage_verdict}
+            varsLabel="盘中核心变量"
+            keyVariables={brief.key_variables}
+            watchLabel={brief.scenario_title || '关键观察与应对路标'}
+            watchSignals={watchSignals}
+          />
+        </div>
+      )}
+      <MarketThread pal={pal} title="此前判断" rows={[...priorRows(brief.previous_views), ...(brief.verified_signals || [])]} />
+      <MarketThread pal={pal} title="30 秒读盘 · 截至当前快照" rows={intradayLines(brief)} />
+
       <div>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 7 }}>
           {(brief.indices_summary || []).map((idx: any) => {
@@ -556,24 +585,6 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
         </div>
       </div>
 
-      {(brief.stage_verdict || watchSignals.length > 0) && (
-        <div>
-          <CardSectionHeader
-            template={template}
-            index="04"
-            title={`盘面阶段定调与${brief.scenario_title || '关键观察路标'}`}
-          />
-          <CardVerdictPanel
-            template={template}
-            verdictLabel="当前盘面定调"
-            stageVerdict={brief.stage_verdict}
-            varsLabel="盘中核心变量"
-            keyVariables={brief.key_variables}
-            watchLabel={brief.scenario_title || '关键观察与应对路标'}
-            watchSignals={watchSignals}
-          />
-        </div>
-      )}
     </>
   );
 
@@ -591,7 +602,7 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
         wechatEyebrow="盘中快报 · 极速一屏"
         metaRight={metaRight}
         headline={effectiveHeadline}
-        subtitle={`已成交 ${volSum.current_turnover_yi ?? '--'} 亿 · 预计全天 ${volSum.est_full_day_yi ?? '--'} 亿（${volSum.label || '平量'}）· 涨停 ${brSum.limit_up_count ?? 0} 家`}
+        subtitle={`已成交 ${volSum.current_turnover_yi ?? '--'} 亿 · 预计全天 ${volSum.est_full_day_yi ?? '--'} 亿 · 涨停 ${brSum.limit_up_count ?? '--'} 家 / 跌停 ${brSum.limit_down_count ?? '--'} 家`}
         leadVerdict={
           template === 'blackgold' && densityMode === 'thesis' ? brief.stage_verdict : undefined
         }
@@ -610,6 +621,7 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
   };
 
   return (
+    <Dakang phase="intraday" title={effectiveHeadline} day={brief.curve_date} at={brief.snapshot_time} data={brief} id="intraday-flash-card" view={brief.stage_verdict} reason={brief.key_variables} watch={watchSignals} footer={brief.compliance_footer}>
     <Card size="small" bodyStyle={{ padding: '14px 18px' }}>
       <Row justify="space-between" align="middle" gutter={[10, 10]} style={{ marginBottom: 12 }}>
         <Col>
@@ -645,7 +657,7 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
               ]}
             />
             <CardViewModeSegmented value={viewMode} onChange={setViewMode} />
-            <Button size="small" icon={<CopyOutlined />} onClick={() => copyFlashText(brief.wechat_flash_text)}>
+            <Button size="small" icon={<CopyOutlined />} onClick={() => copyFlashText(brief.wechat_flash_text?.replace(/^【.*?】/, `【${effectiveHeadline}】`))}>
               复制文字版快报
             </Button>
             <Button
@@ -801,5 +813,6 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
         </Col>
       </Row>
     </Card>
+    </Dakang>
   );
 };

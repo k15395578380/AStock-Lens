@@ -1,7 +1,18 @@
 // 统一后端 API 请求封装、内存 SWR 缓存与请求去重、A 股红涨绿跌格式化工具
 
+const MAX_GET_CACHE = 120;
 const _getCache = new Map<string, { data: any; ts: number }>();
 const _inflight = new Map<string, Promise<any>>();
+
+function _setGetCache(url: string, data: any, ts: number): void {
+  if (_getCache.has(url)) _getCache.delete(url);
+  _getCache.set(url, { data, ts });
+  while (_getCache.size > MAX_GET_CACHE) {
+    const oldest = _getCache.keys().next().value;
+    if (oldest !== undefined) _getCache.delete(oldest);
+    else break;
+  }
+}
 
 export function getCachedApi<T = any>(url: string, maxAgeMs = 10 * 60_000): { data: T; ageMs: number } | null {
   const hit = _getCache.get(url);
@@ -22,6 +33,61 @@ export function invalidateApiCache(prefix?: string): void {
   for (const k of Array.from(_getCache.keys())) {
     if (k.startsWith(prefix)) _getCache.delete(k);
   }
+}
+
+export function readSessionSnap<T = any>(key: string, maxAgeMs = 15 * 60_000): T | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj.ts !== 'number' || Date.now() - obj.ts > maxAgeMs) return null;
+    return obj.data as T;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSessionSnap(key: string, data: any): void {
+  if (typeof window === 'undefined' || data == null) return;
+  try {
+    window.sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), data }));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export interface SwrOptions<T> {
+  ttlMs?: number;
+  staleMs?: number;
+  force?: boolean;
+  onRevalidate?: (fresh: T) => void;
+}
+
+/**
+ * 零资源前端 SWR（Stale-While-Revalidate）：
+ * - 新鲜命中（age <= ttlMs）：0ms 直出，零网络请求；
+ * - 软过期命中（ttlMs < age <= staleMs）：0ms 秒返旧值渲染，后台单飞静默刷新后通过 onRevalidate 无缝更新；
+ * - 强制刷新或硬未命中：直接走去重 apiFetch。
+ */
+export async function apiFetchSWR<T = any>(url: string, opts: SwrOptions<T> = {}): Promise<T> {
+  const { ttlMs = 15_000, staleMs = 180_000, force = false, onRevalidate } = opts;
+  if (!force && !url.includes('force=true')) {
+    const hit = getCachedApi<T>(url, staleMs);
+    if (hit) {
+      if (hit.ageMs <= ttlMs) {
+        return hit.data;
+      }
+      // 软过期：秒返旧值，后台静默更新
+      void apiFetch<T>(url)
+        .then((fresh) => {
+          onRevalidate?.(fresh);
+        })
+        .catch(() => {});
+      return hit.data;
+    }
+  }
+  return apiFetch<T>(url);
 }
 
 export async function apiFetch<T = any>(url: string, options?: RequestInit): Promise<T> {
@@ -59,7 +125,7 @@ export async function apiFetch<T = any>(url: string, options?: RequestInit): Pro
         break;
       } catch (err: any) {
         lastNetErr = err;
-        if (isGet && attempt < retryDelays.length) {
+        if (!options?.signal?.aborted && isGet && attempt < retryDelays.length) {
           await new Promise((r) => window.setTimeout(r, retryDelays[attempt]));
           continue;
         }
@@ -86,10 +152,11 @@ export async function apiFetch<T = any>(url: string, options?: RequestInit): Pro
     if (isGet) {
       const now = Date.now();
       if (!url.includes('force=true')) {
-        _getCache.set(url, { data, ts: now });
+        _setGetCache(url, data, now);
       } else {
         // 强制刷新成功后，同步回填对应的非强制缓存键，切页回来 0ms 展示最新数据
-        _getCache.set(url.replace('force=true', 'force=false'), { data, ts: now });
+        if (url.endsWith('?force=true')) _setGetCache(url.split('?')[0], data, now);
+        _setGetCache(url.replace('force=true', 'force=false'), data, now);
       }
     } else {
       // 写操作自动清理同前缀缓存，防止页面展示过期状态
@@ -105,67 +172,12 @@ export async function apiFetch<T = any>(url: string, options?: RequestInit): Pro
 
   if (isGet) {
     _inflight.set(url, run);
-    run.finally(() => {
+    const clearPending = () => {
       if (_inflight.get(url) === run) _inflight.delete(url);
-    });
+    };
+    void run.then(clearPending, clearPending);
   }
   return run;
-}
-
-export interface SwrOptions {
-  ttlMs?: number;
-  staleMs?: number;
-  force?: boolean;
-  onRevalidate?: (fresh: any) => void;
-}
-
-export function readSessionSnap<T = any>(key: string, maxAgeMs = 15 * 60_000): T | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.sessionStorage.getItem(key);
-    if (!raw) return null;
-    const obj = JSON.parse(raw);
-    if (!obj || typeof obj.ts !== 'number' || Date.now() - obj.ts > maxAgeMs) return null;
-    return obj.data;
-  } catch {
-    return null;
-  }
-}
-
-export function writeSessionSnap(key: string, data: any): void {
-  if (typeof window === 'undefined' || data == null) return;
-  try {
-    window.sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), data }));
-  } catch {
-    // ignore quota errors
-  }
-}
-
-/**
- * 零资源前端 SWR（Stale-While-Revalidate）：
- * 新鲜命中（age <= ttlMs）：0ms 直出；软过期命中：秒返旧值渲染 + 后台单飞静默刷新；
- * 强制或硬未命中：走去重 apiFetch。
- */
-export async function apiFetchSWR<T = any>(url: string, opts: SwrOptions = {}): Promise<T> {
-  const { ttlMs = 15_000, staleMs = 180_000, force = false, onRevalidate } = opts;
-  if (!force && !url.includes('force=true')) {
-    const hit = getCachedApi<T>(url, staleMs);
-    if (hit) {
-      if (hit.ageMs <= ttlMs) return hit.data;
-      const pending = _inflight.get(url);
-      if (!pending) {
-        _inflight.set(
-          url,
-          apiFetch<T>(url).then((fresh) => {
-            onRevalidate?.(fresh);
-            return fresh;
-          }),
-        );
-      }
-      return hit.data;
-    }
-  }
-  return apiFetch<T>(url);
 }
 
 export interface StreamCallbacks {

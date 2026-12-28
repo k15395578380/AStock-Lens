@@ -7,7 +7,6 @@ from typing import Any
 
 from sqlalchemy import (JSON, Column, DateTime, Float, Integer, String, Text,
                         UniqueConstraint, create_engine, event, inspect, select)
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from .config import DATABASE_URL
@@ -349,6 +348,317 @@ class IntradayTimeseries(Base):
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
 
 
+# ==================== 主权暗房 2.0：市场光学实验室三核心表 ====================
+class TimelineSlotFrame(Base):
+    """每日四幕结构化特征向量表（支撑「冷血历史法官」相似日检索与四维撕裂指数追溯）。"""
+    __tablename__ = "timeline_slot_frames"
+    __table_args__ = (UniqueConstraint("trade_date", "slot"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    trade_date = Column(String(12), nullable=False, index=True)
+    slot = Column(String(20), nullable=False, index=True)  # morning | midday | preclose | review
+    sh_pct = Column(Float, nullable=True)
+    sz_pct = Column(Float, nullable=True)
+    cyb_pct = Column(Float, nullable=True)
+    kc50_pct = Column(Float, nullable=True)
+    bj_pct = Column(Float, nullable=True)                  # 北证50（沪深京全市场覆盖）
+    median_pct = Column(Float, nullable=True)              # 沪深京全市场个股涨跌幅中位数
+    up_count = Column(Integer, nullable=True)
+    down_count = Column(Integer, nullable=True)
+    est_turnover_yi = Column(Float, nullable=True)         # 预估/实际全天全市场成交额（亿元）
+    turnover_delta_pct = Column(Float, nullable=True)      # 较昨日同期量能变化率%
+    limit_up_count = Column(Integer, nullable=True)
+    limit_down_count = Column(Integer, nullable=True)
+    blast_rate = Column(Float, nullable=True)              # 炸板率（0~1）
+    max_board_height = Column(Integer, nullable=True)      # 最高连板高度
+    divergence_score = Column(Float, nullable=True)        # 四维撕裂指数（0~100）
+    next_day_median_pct = Column(Float, nullable=True)     # 次日收盘后自动回填
+    snapshot_hash = Column(String(80), default="")
+    created_at = Column(String(32), default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+
+class TimelineBetVerdict(Base):
+    """盘前赌注与跨幕自动验真表（支撑「盘中因果胶片」自动盖章与罪魁锚定）。"""
+    __tablename__ = "timeline_bets_and_verdicts"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    trade_date = Column(String(12), nullable=False, index=True)
+    branch_code = Column(String(16), nullable=False)       # A | B | WATCH
+    hypothesis_text = Column(Text, nullable=False)
+    rule_expr = Column(String(240), default="")            # 可机审表达式
+    verdict_slot = Column(String(20), nullable=True)
+    verdict_status = Column(String(20), default="PENDING") # PENDING | HIT | FALSIFIED
+    culprit_minute = Column(String(16), nullable=True)     # 证伪/杀跌同步分钟，如 "10:17"
+    culprit_industries = Column(Text, nullable=True)       # JSON：同花顺一级行业 Δpct 前三
+    created_at = Column(String(32), default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+
+class HumanDeltaLedger(Base):
+    """人类修正增量账本（支撑「穿越时间的自己」，绝不记录未修改的 AI 流水账）。"""
+    __tablename__ = "human_delta_ledger"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    trade_date = Column(String(12), nullable=False, index=True)
+    slot = Column(String(20), nullable=False, index=True)
+    market_regime = Column(String(40), default="")         # 缩量阴跌 | 权重掩护 | 放量普涨 | 冰点博弈
+    ai_stance = Column(String(24), default="neutral")      # optimistic | neutral | cautious
+    human_stance = Column(String(24), default="neutral")
+    stance_shifted = Column(Integer, default=0)
+    redpen_note = Column(Text, default="")
+    headline_diff_summary = Column(Text, default="")
+    mood_capsule = Column(String(24), default="")          # calm | fomo | itchy | panic
+    next_3d_return_pct = Column(Float, nullable=True)
+    created_at = Column(String(32), default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+
+# ==================== 统一研究底座 Phase 1 ====================
+class ResearchSource(Base):
+    """研究数据源登记表。数据源故障时保留状态，不允许静默换源。"""
+    __tablename__ = "research_sources"
+    __table_args__ = (UniqueConstraint("tenant_id", "source_key"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(String(64), default="default", index=True)
+    user_id = Column(Integer, default=1, index=True)
+    source_key = Column(String(80), nullable=False, index=True)
+    name = Column(String(160), nullable=False)
+    domain = Column(String(40), nullable=False, index=True)  # a_share / china_macro / us_macro / cross_asset / event
+    source_kind = Column(String(30), default="official")  # official / database / media / social / internal
+    priority = Column(Integer, default=1)
+    base_url = Column(String(500), default="")
+    credential_type = Column(String(40), default="none")  # none / api_key / cookie / login / local_file
+    terms_status = Column(String(30), default="unknown")  # unknown / checked / restricted
+    status = Column(String(20), default="active", index=True)  # active / paused / failed / retired
+    config_json = Column(JSON, default=dict)
+    last_success_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ResearchDocument(Base):
+    """原始资料登记。原始内容和文件哈希保留，后续事实只能引用这里的资料。"""
+    __tablename__ = "research_documents"
+    __table_args__ = (UniqueConstraint("tenant_id", "document_key"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(String(64), default="default", index=True)
+    user_id = Column(Integer, default=1, index=True)
+    document_key = Column(String(160), nullable=False, index=True)
+    source_id = Column(Integer, nullable=True, index=True)
+    source_name = Column(String(160), default="")
+    title = Column(String(500), default="")
+    source_url = Column(String(1000), default="")
+    request_params = Column(JSON, default=dict)
+    published_at = Column(String(40), default="", index=True)
+    effective_at = Column(String(40), default="", index=True)
+    collected_at = Column(DateTime, default=datetime.now, index=True)
+    raw_file_path = Column(String(1000), default="")
+    raw_content = Column(Text, default="")
+    file_hash = Column(String(128), default="", index=True)
+    source_version = Column(String(80), default="")
+    meta_json = Column(JSON, default=dict)
+    status = Column(String(20), default="raw", index=True)  # raw / parsed / archived / invalid
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ResearchFact(Base):
+    """统一事实表。修订数据产生新 revision，旧事实保留。"""
+    __tablename__ = "research_facts"
+    __table_args__ = (UniqueConstraint("tenant_id", "fact_key", "revision"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(String(64), default="default", index=True)
+    user_id = Column(Integer, default=1, index=True)
+    fact_key = Column(String(180), nullable=False, index=True)
+    domain = Column(String(40), nullable=False, index=True)
+    indicator = Column(String(160), nullable=False, index=True)
+    entity = Column(String(160), default="", index=True)
+    value_float = Column(Float, nullable=True)
+    value_text = Column(Text, default="")
+    unit = Column(String(60), default="")
+    period = Column(String(40), default="", index=True)
+    published_at = Column(String(40), default="", index=True)
+    effective_at = Column(String(40), default="", index=True)
+    collected_at = Column(DateTime, default=datetime.now, index=True)
+    source_document_id = Column(Integer, nullable=True, index=True)
+    revision = Column(Integer, default=1, index=True)
+    status = Column(String(20), default="verified", index=True)  # raw / verified / derived / revised / invalid
+    confidence = Column(Float, nullable=True)
+    provenance_json = Column(JSON, default=dict)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ResearchMetric(Base):
+    """确定性计算结果。保存公式和输入事实，便于报告内解释数字来源。"""
+    __tablename__ = "research_metrics"
+    __table_args__ = (UniqueConstraint("tenant_id", "metric_key", "calculation_version"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(String(64), default="default", index=True)
+    user_id = Column(Integer, default=1, index=True)
+    metric_key = Column(String(180), nullable=False, index=True)
+    domain = Column(String(40), nullable=False, index=True)
+    name = Column(String(160), nullable=False)
+    value_float = Column(Float, nullable=True)
+    value_text = Column(Text, default="")
+    unit = Column(String(60), default="")
+    period = Column(String(40), default="", index=True)
+    formula = Column(Text, default="")
+    input_fact_ids = Column(JSON, default=list)
+    calculation_version = Column(String(40), default="v1")
+    status = Column(String(20), default="derived", index=True)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ResearchEvent(Base):
+    """政策、宏观数据发布、公告和风险事件。"""
+    __tablename__ = "research_events"
+    __table_args__ = (UniqueConstraint("tenant_id", "event_key"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(String(64), default="default", index=True)
+    user_id = Column(Integer, default=1, index=True)
+    event_key = Column(String(180), nullable=False, index=True)
+    event_type = Column(String(50), default="other", index=True)
+    name = Column(String(300), nullable=False)
+    published_at = Column(String(40), default="", index=True)
+    effective_at = Column(String(40), default="", index=True)
+    affected_assets = Column(JSON, default=list)
+    source_document_ids = Column(JSON, default=list)
+    raw_content = Column(Text, default="")
+    market_reaction = Column(JSON, default=dict)
+    follow_up_status = Column(String(30), default="pending", index=True)
+    status = Column(String(20), default="verified", index=True)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ResearchSnapshot(Base):
+    """报告使用的事实快照。封账后禁止修改事实集合。"""
+    __tablename__ = "research_snapshots"
+    __table_args__ = (UniqueConstraint("tenant_id", "snapshot_key"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(String(64), default="default", index=True)
+    user_id = Column(Integer, default=1, index=True)
+    snapshot_key = Column(String(180), nullable=False, index=True)
+    name = Column(String(200), default="")
+    domain = Column(String(40), default="all", index=True)
+    as_of_time = Column(String(40), nullable=False, index=True)
+    fact_ids = Column(JSON, default=list)
+    metric_ids = Column(JSON, default=list)
+    event_ids = Column(JSON, default=list)
+    source_hash = Column(String(128), default="", index=True)
+    schema_version = Column(String(40), default="v1")
+    is_sealed = Column(Integer, default=0, index=True)
+    status = Column(String(20), default="draft", index=True)  # draft / sealed / superseded / invalid
+    supersedes_id = Column(Integer, nullable=True, index=True)
+    sealed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ResearchTask(Base):
+    """研究任务单。报告生成必须先有任务单和截止时间。"""
+    __tablename__ = "research_tasks"
+    __table_args__ = (UniqueConstraint("tenant_id", "task_key"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(String(64), default="default", index=True)
+    user_id = Column(Integer, default=1, index=True)
+    task_key = Column(String(180), nullable=False, index=True)
+    report_type = Column(String(40), nullable=False, index=True)
+    period_start = Column(String(40), default="", index=True)
+    period_end = Column(String(40), default="", index=True)
+    as_of_time = Column(String(40), nullable=False, index=True)
+    scope = Column(JSON, default=list)
+    core_question = Column(Text, default="")
+    allowed_source_keys = Column(JSON, default=list)
+    snapshot_id = Column(Integer, nullable=True, index=True)
+    status = Column(String(20), default="draft", index=True)  # draft / collecting / analyzing / reviewing / approved / published / blocked
+    review_status = Column(String(20), default="pending", index=True)  # pending / passed / rejected
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ResearchClaim(Base):
+    """研究判断和假设。事实、解释和可证伪条件分开保存。"""
+    __tablename__ = "research_claims"
+    tenant_id = Column(String(64), default="default", index=True)
+    user_id = Column(Integer, default=1, index=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(Integer, nullable=False, index=True)
+    claim_text = Column(Text, nullable=False)
+    claim_type = Column(String(30), default="hypothesis", index=True)
+    support_conditions = Column(JSON, default=list)
+    falsification_conditions = Column(JSON, default=list)
+    fact_ids = Column(JSON, default=list)
+    event_ids = Column(JSON, default=list)
+    status = Column(String(20), default="draft", index=True)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ResearchReportVersion(Base):
+    """新研究底座的报告版本。旧 reports 表继续兼容现有页面。"""
+    __tablename__ = "research_report_versions"
+    __table_args__ = (UniqueConstraint("tenant_id", "task_id", "version"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(String(64), default="default", index=True)
+    user_id = Column(Integer, default=1, index=True)
+    task_id = Column(Integer, nullable=False, index=True)
+    version = Column(Integer, default=1)
+    snapshot_id = Column(Integer, nullable=True, index=True)
+    output_format = Column(String(30), default="internal", index=True)  # internal / client / wechat / markdown / word / pdf
+    content_json = Column(JSON, default=dict)
+    content_text = Column(Text, default="")
+    ai_model = Column(String(120), default="")
+    reviewer = Column(String(120), default="")
+    review_notes = Column(Text, default="")
+    status = Column(String(20), default="draft", index=True)  # draft / reviewing / approved / published / archived
+    approved_at = Column(DateTime, nullable=True)
+    published_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ResearchEvidenceLink(Base):
+    """报告、观点和事实之间的证据关系。"""
+    __tablename__ = "research_evidence_links"
+    __table_args__ = (UniqueConstraint("tenant_id", "report_version_id", "claim_id", "evidence_type", "evidence_id"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(String(64), default="default", index=True)
+    user_id = Column(Integer, default=1, index=True)
+    task_id = Column(Integer, nullable=True, index=True)
+    report_version_id = Column(Integer, nullable=True, index=True)
+    claim_id = Column(Integer, nullable=True, index=True)
+    evidence_type = Column(String(30), nullable=False, index=True)  # fact / metric / event / document
+    evidence_id = Column(Integer, nullable=False, index=True)
+    locator = Column(JSON, default=dict)
+    note = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.now)
+
+
+class ResearchAIRun(Base):
+    """AI 运行审计。保留任务、快照和路由信息，不保存密钥。"""
+    __tablename__ = "research_ai_runs"
+    tenant_id = Column(String(64), default="default", index=True)
+    user_id = Column(Integer, default=1, index=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(Integer, nullable=True, index=True)
+    snapshot_id = Column(Integer, nullable=True, index=True)
+    scene = Column(String(80), default="", index=True)
+    provider = Column(String(80), default="")
+    model = Column(String(120), default="")
+    prompt_version = Column(String(60), default="")
+    input_digest = Column(String(128), default="", index=True)
+    output_digest = Column(String(128), default="")
+    route_policy = Column(String(120), default="")
+    fallback_status = Column(String(40), default="none")
+    input_tokens = Column(Integer, default=0)
+    output_tokens = Column(Integer, default=0)
+    cost_cny = Column(Float, default=0.0)
+    status = Column(String(20), default="running", index=True)  # running / success / failed / blocked
+    error = Column(Text, default="")
+    started_at = Column(DateTime, default=datetime.now, index=True)
+    finished_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.now)
+
+
 def init_db() -> None:
     Base.metadata.create_all(engine)
     # 旧审计记录保留 NULL，避免把未测量的延迟计为零。
@@ -441,6 +751,14 @@ def init_db() -> None:
             ]
             s.add_all(preset_rules)
             s.commit()
+    try:
+        # Phase 1 研究底座只登记官方来源计划，不启用任何新外网适配器。
+        from .services.research_base_service import seed_default_source_registry
+
+        seed_default_source_registry()
+    except Exception:
+        # 旧版本数据库或独立离线脚本不应因来源目录登记失败而阻塞原有启动流程。
+        pass
     migrate_settings_timeseries_blobs()
 
 
@@ -448,7 +766,6 @@ def init_db() -> None:
 _SETTINGS_MISSING = object()
 _SETTINGS_CACHE_TTL_SEC = 60.0
 _settings_cache_lock = __import__("threading").RLock()
-_settings_write_lock = __import__("threading").RLock()
 _settings_cache: dict[str, tuple[float, Any]] = {}
 
 
@@ -499,26 +816,14 @@ def set_setting(key: str, value: Any) -> None:
     from .tenant import scoped_setting_key
 
     eff_key = scoped_setting_key(key)
-    with _settings_write_lock:
-        with SessionLocal() as s:
-            row = s.get(Setting, eff_key)
-            data = json.dumps(value, ensure_ascii=False)
-            if row is None:
-                try:
-                    s.add(Setting(key=eff_key, value=data))
-                    s.commit()
-                except IntegrityError:
-                    # 并发首插冲突：回滚后改为更新，彻底消除 UNIQUE constraint failed
-                    s.rollback()
-                    row = s.get(Setting, eff_key)
-                    if row is None:
-                        s.add(Setting(key=eff_key, value=data))
-                    else:
-                        row.value = data
-                    s.commit()
-            else:
-                row.value = data
-                s.commit()
+    with SessionLocal() as s:
+        row = s.get(Setting, eff_key)
+        data = json.dumps(value, ensure_ascii=False)
+        if row is None:
+            s.add(Setting(key=eff_key, value=data))
+        else:
+            row.value = data
+        s.commit()
     with _settings_cache_lock:
         _settings_cache[eff_key] = (__import__("time").monotonic() + _SETTINGS_CACHE_TTL_SEC, _clone_setting_value(value))
 

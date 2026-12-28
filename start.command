@@ -2,6 +2,7 @@
 # AStock Lens 一键启动/热重启脚本（双击即可运行最新服务并自动打开网页）
 
 cd "$(dirname "$0")" || exit 1
+ulimit -n 65536 2>/dev/null || ulimit -n 16384 2>/dev/null || true
 
 PORT="${ASTOCK_PORT:-8686}"
 HOST="${ASTOCK_HOST:-127.0.0.1}"

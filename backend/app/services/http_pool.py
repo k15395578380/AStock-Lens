@@ -22,8 +22,8 @@ _lock = threading.Lock()
 _clients: dict[tuple[str, bool, bool], httpx.Client] = {}
 
 DEFAULT_LIMITS = httpx.Limits(
-    max_connections=100,
-    max_keepalive_connections=24,
+    max_connections=32,
+    max_keepalive_connections=12,
     keepalive_expiry=8.0,
 )
 

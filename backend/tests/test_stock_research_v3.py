@@ -9,12 +9,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-# 避免单测与运行中的主进程争抢 DuckDB 文件锁
-if "app.market_store" not in sys.modules:
-    _stub = types.ModuleType("app.market_store")
-    _stub.market_store = None
-    sys.modules["app.market_store"] = _stub
-
 from app.services.stock_research_analytics import (
     MIN_HISTORY_SAMPLE_DAYS,
     compute_whitebox_valuation,

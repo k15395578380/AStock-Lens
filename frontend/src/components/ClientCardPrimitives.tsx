@@ -92,10 +92,26 @@ export const CardSectionHeader: React.FC<{
  * 零轴蝴蝶红绿反差图（纯 CSS，零图表库开销）
  * 左翼绿色（承压板块，普涨日自动切中性灰）、中轴 0.0%、右翼红色（领涨主线）
  */
+export interface ButterflyRankItem {
+  name: string;
+  pct: number | null | undefined;
+  persistence_tag?: string;
+  zt_count?: number;
+  dt_count?: number;
+  zb_count?: number;
+  leader?: string;
+}
+
+function compactPersistenceTag(tag?: string): string {
+  const s = String(tag || '').trim();
+  if (!s || s === '--') return '';
+  return s.replace(/\([^)]*\)/g, '').trim();
+}
+
 export const CardButterflyRank: React.FC<{
   template: ClientCardTemplateKey;
-  topItems: Array<{ name: string; pct: number | null | undefined }>;
-  bottomItems: Array<{ name: string; pct: number | null | undefined }>;
+  topItems: ButterflyRankItem[];
+  bottomItems: ButterflyRankItem[];
   maxRows?: number;
 }> = ({ template, topItems, bottomItems, maxRows = 4 }) => {
   const pal = getClientCardPalette(template);
@@ -111,6 +127,18 @@ export const CardButterflyRank: React.FC<{
     ...bots.map((it) => Math.abs(it.pct ?? 0)),
   );
 
+  const buildMetaCaption = (it: ButterflyRankItem | undefined, isRight: boolean): string => {
+    if (!it) return '';
+    const parts: string[] = [];
+    const pTag = compactPersistenceTag(it.persistence_tag);
+    if (pTag) parts.push(pTag);
+    if (isRight && (it.zt_count ?? 0) > 0) parts.push(`${it.zt_count}涨停`);
+    if (!isRight && (it.dt_count ?? 0) > 0) parts.push(`${it.dt_count}跌停`);
+    if (!isRight && (it.zb_count ?? 0) > 0 && (it.dt_count ?? 0) === 0) parts.push(`${it.zb_count}炸板`);
+    if (it.leader) parts.push(it.leader);
+    return parts.slice(0, 3).join(' · ');
+  };
+
   return (
     <div style={{ padding: '4px 0' }}>
       <div
@@ -124,15 +152,15 @@ export const CardButterflyRank: React.FC<{
         }}
       >
         <span style={{ color: allBotNonNeg ? pal.mutedText : pal.downText }}>
-          {allBotNonNeg ? '涨幅靠后板块' : '承压回调板块'}
+          {allBotNonNeg ? '涨幅靠后板块' : '承压退潮板块'}
         </span>
         <span style={{ textAlign: 'center', color: pal.mutedText, fontSize: 10.5, fontWeight: 600 }}>
           0.0%
         </span>
-        <span style={{ textAlign: 'right', color: pal.upText }}>领涨主线板块</span>
+        <span style={{ textAlign: 'right', color: pal.upText }}>领涨主线风向标</span>
       </div>
 
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
         {Array.from({ length: rowCount }).map((_, idx) => {
           const left = bots[idx];
           const right = tops[idx];
@@ -143,132 +171,171 @@ export const CardButterflyRank: React.FC<{
           const rightWidth = right
             ? Math.min(100, Math.max(12, (Math.abs(right.pct ?? 0) / maxAbs) * 100))
             : 0;
+          const leftMeta = buildMetaCaption(left, false);
+          const rightMeta = buildMetaCaption(right, true);
+          const hasMeta = Boolean(leftMeta || rightMeta);
 
           return (
-            <div
-              key={idx}
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '1fr 1px 1fr',
-                alignItems: 'center',
-                gap: 0,
-              }}
-            >
-              {/* 左翼：承压板块（条向右贴近零轴） */}
+            <div key={idx} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'minmax(68px, auto) 52px minmax(52px, 1fr)',
+                  gridTemplateColumns: 'minmax(0,1fr) 1px minmax(0,1fr)',
                   alignItems: 'center',
-                  gap: 6,
-                  paddingRight: 10,
+                  gap: 0,
                 }}
               >
-                <span
-                  style={{
-                    fontSize: 12.4,
-                    fontWeight: 600,
-                    color: pal.cardText,
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {left?.name || ''}
-                </span>
-                <span
-                  style={{
-                    fontSize: 12.2,
-                    fontWeight: 800,
-                    textAlign: 'right',
-                    color: left ? (leftIsNeg ? pal.downText : pal.mutedText) : 'transparent',
-                    fontVariantNumeric: 'tabular-nums',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  {left ? fmtPct(left.pct) : ''}
-                </span>
+                {/* 左翼：承压板块（条向右贴近零轴） */}
                 <div
                   style={{
-                    height: 9,
-                    backgroundColor: left ? (leftIsNeg ? pal.downBarTrack : pal.subtleBg) : 'transparent',
-                    borderRadius: '4px 0 0 4px',
-                    display: 'flex',
-                    justifyContent: 'flex-end',
-                    overflow: 'hidden',
+                    display: 'grid',
+                    gridTemplateColumns: 'minmax(0, 70px) 47px minmax(8px, 1fr)',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingRight: 10,
                   }}
                 >
-                  {left && (
-                    <div
-                      style={{
-                        width: `${leftWidth}%`,
-                        height: '100%',
-                        backgroundColor: leftIsNeg ? pal.downBarFill : '#94A3B8',
-                        borderRadius: '4px 0 0 4px',
-                      }}
-                    />
-                  )}
+                  <span
+                    style={{
+                      fontSize: 12.4,
+                      fontWeight: 600,
+                      color: pal.cardText,
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {left?.name || ''}
+                  </span>
+                  <span
+                    style={{
+                      fontSize: 12.2,
+                      fontWeight: 800,
+                      textAlign: 'right',
+                      color: left ? (leftIsNeg ? pal.downText : pal.mutedText) : 'transparent',
+                      fontVariantNumeric: 'tabular-nums',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {left ? fmtPct(left.pct) : ''}
+                  </span>
+                  <div
+                    style={{
+                      height: 9,
+                      backgroundColor: left ? (leftIsNeg ? pal.downBarTrack : pal.subtleBg) : 'transparent',
+                      borderRadius: '4px 0 0 4px',
+                      display: 'flex',
+                      justifyContent: 'flex-end',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    {left && (
+                      <div
+                        style={{
+                          width: `${leftWidth}%`,
+                          height: '100%',
+                          backgroundColor: leftIsNeg ? pal.downBarFill : '#94A3B8',
+                          borderRadius: '4px 0 0 4px',
+                        }}
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {/* 零轴细线 */}
+                <div style={{ width: 1, height: 22, backgroundColor: '#CBD5E1' }} />
+
+                {/* 右翼：领涨主线（条从零轴向右延展） */}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'minmax(8px, 1fr) 47px minmax(0, 70px)',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingLeft: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      height: 9,
+                      backgroundColor: right ? pal.upBarTrack : 'transparent',
+                      borderRadius: '0 4px 4px 0',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    {right && (
+                      <div
+                        style={{
+                          width: `${rightWidth}%`,
+                          height: '100%',
+                          backgroundColor: pal.upBarFill,
+                          borderRadius: '0 4px 4px 0',
+                        }}
+                      />
+                    )}
+                  </div>
+                  <span
+                    style={{
+                      fontSize: 12.2,
+                      fontWeight: 800,
+                      textAlign: 'left',
+                      color: right ? pal.upText : 'transparent',
+                      fontVariantNumeric: 'tabular-nums',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {right ? fmtPct(right.pct) : ''}
+                  </span>
+                  <span
+                    style={{
+                      fontSize: 12.4,
+                      fontWeight: 600,
+                      color: pal.cardText,
+                      textAlign: 'right',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {right?.name || ''}
+                  </span>
                 </div>
               </div>
 
-              {/* 零轴细线 */}
-              <div style={{ width: 1, height: 22, backgroundColor: '#CBD5E1' }} />
-
-              {/* 右翼：领涨主线（条从零轴向右延展） */}
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'minmax(52px, 1fr) 52px minmax(68px, auto)',
-                  alignItems: 'center',
-                  gap: 6,
-                  paddingLeft: 10,
-                }}
-              >
+              {hasMeta && (
                 <div
                   style={{
-                    height: 9,
-                    backgroundColor: right ? pal.upBarTrack : 'transparent',
-                    borderRadius: '0 4px 4px 0',
-                    overflow: 'hidden',
+                    display: 'grid',
+                    gridTemplateColumns: 'minmax(0,1fr) 1px minmax(0,1fr)',
+                    fontSize: 10.4,
+                    color: pal.mutedText,
+                    lineHeight: 1.35,
                   }}
                 >
-                  {right && (
-                    <div
-                      style={{
-                        width: `${rightWidth}%`,
-                        height: '100%',
-                        backgroundColor: pal.upBarFill,
-                        borderRadius: '0 4px 4px 0',
-                      }}
-                    />
-                  )}
+                  <div
+                    style={{
+                      paddingRight: 10,
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {leftMeta}
+                  </div>
+                  <div style={{ width: 1, backgroundColor: 'transparent' }} />
+                  <div
+                    style={{
+                      paddingLeft: 10,
+                      textAlign: 'right',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {rightMeta}
+                  </div>
                 </div>
-                <span
-                  style={{
-                    fontSize: 12.2,
-                    fontWeight: 800,
-                    textAlign: 'left',
-                    color: right ? pal.upText : 'transparent',
-                    fontVariantNumeric: 'tabular-nums',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  {right ? fmtPct(right.pct) : ''}
-                </span>
-                <span
-                  style={{
-                    fontSize: 12.4,
-                    fontWeight: 600,
-                    color: pal.cardText,
-                    textAlign: 'right',
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {right?.name || ''}
-                </span>
-              </div>
+              )}
             </div>
           );
         })}

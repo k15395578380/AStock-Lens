@@ -20,7 +20,11 @@ import pandas as pd
 from ..datasource.akshare_source import source
 from . import market_facts
 from . import cache
-from .data_watchdog import audit_intraday_cockpit
+from .fact_gate import (
+    build_blocked_intraday_brief,
+    build_blocked_intraday_verdict,
+    gate_intraday_cockpit_facts,
+)
 from .hot_aggregator_service import get_hot_aggregation
 from .intraday_markers_service import collect_and_get_intraday_markers
 from .intraday_p2_enhancements import build_broad_etf_pulse_radar, build_opening_auction_digest
@@ -63,19 +67,45 @@ _BREADTH_BUCKETS_ORDER = [
 
 
 def _compute_breadth_from_spot_df(df: pd.DataFrame | None) -> dict[str, Any] | None:
-    """将 5500+ 行全市场 DataFrame 压缩为 ~250 字节的 11 档统计结果，彻底消除 315KB×2 Pickle 缓存膨胀。"""
+    """将 5500+ 行沪深京全市场 DataFrame 压缩为 11 档统计 + 沪/深/京分市场明细，覆盖 10cm/20cm/30cm 全口径。"""
     if df is None or df.empty or "pct" not in df.columns:
         return None
     v_all = pd.to_numeric(df["pct"], errors="coerce").to_numpy(dtype=np.float64)
     valid_mask = ~np.isnan(v_all)
     v = v_all[valid_mask]
+    exchanges: dict[str, dict[str, Any]] = {}
+    total_amt_yi = None
+    if "amount" in df.columns:
+        amt_all = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        tot_a = float(amt_all.sum())
+        if tot_a > 0:
+            total_amt_yi = safe_round(tot_a / 1e8, 1)
+    else:
+        amt_all = None
+
     if len(v) > 0:
         if "code" in df.columns:
-            codes_s = df["code"].iloc[np.flatnonzero(valid_mask)].astype(str).str.zfill(6)
+            valid_idx = np.flatnonzero(valid_mask)
+            codes_s = df["code"].iloc[valid_idx].astype(str).str.zfill(6)
             is_30 = codes_s.str.startswith(("8", "4", "92")).to_numpy()
             is_20 = (~is_30) & codes_s.str.startswith(("30", "68")).to_numpy()
+            is_sh = (~is_30) & codes_s.str.startswith(("5", "6", "9")).to_numpy()
+            is_sz = (~is_30) & (~is_sh)
             up_lim = np.where(is_30, 29.5, np.where(is_20, 19.6, 9.7))
             dn_lim = -up_lim
+            amt_valid = amt_all[valid_idx] if amt_all is not None else None
+            for mk_key, mk_label, mk_mask in (("sh", "沪市", is_sh), ("sz", "深市", is_sz), ("bj", "京市", is_30)):
+                mv = v[mk_mask]
+                m_amt = float(amt_valid[mk_mask].sum()) / 1e8 if (amt_valid is not None and len(mv) > 0) else 0.0
+                exchanges[mk_key] = {
+                    "label": mk_label,
+                    "count": int(len(mv)),
+                    "up": int(np.sum(mv > 0.01)),
+                    "down": int(np.sum(mv < -0.01)),
+                    "flat": int(np.sum((mv >= -0.01) & (mv <= 0.01))),
+                    "median_pct": safe_round(float(np.median(mv)), 2) if len(mv) > 0 else None,
+                    "amount_yi": safe_round(m_amt, 1) if m_amt > 0 else None,
+                }
         else:
             up_lim = 9.7
             dn_lim = -9.7
@@ -103,10 +133,14 @@ def _compute_breadth_from_spot_df(df: pd.DataFrame | None) -> dict[str, Any] | N
     down_total = sum(counts[k] for k in ("跌停", "-20%~-10%", "-10%~-5%", "-5%~-2%", "-2%~0%"))
     return {
         "available": True,
+        "market_scope": "沪深京全市场",
+        "total_stocks": int(len(v)),
+        "total_amount_yi": total_amt_yi,
         "up_total": up_total,
         "down_total": down_total,
         "flat_total": counts["平盘"],
         "median_pct": median_pct,
+        "exchanges": exchanges,
         "buckets": [{"label": k, "count": counts[k]} for k in _BREADTH_BUCKETS_ORDER],
     }
 
@@ -183,6 +217,7 @@ COCKPIT_INDICES: dict[str, str] = {
     "sz399006": "创业板指",
     "sh000300": "沪深300",
     "sh000688": "科创50",
+    "bj899050": "北证50",
 }
 
 INDEX_HEAVYWEIGHTS: list[tuple[str, str, str]] = [
@@ -259,7 +294,8 @@ def get_intraday_cockpit(
         all_basket_codes.extend(codes)
     all_basket_codes = list(dict.fromkeys(all_basket_codes))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=12)
+    try:
         f_curves = {
             s: pool.submit(lambda sym=s: cache.cached(f"intraday:curve:{sym}", ttl=ttl_sec, fn=lambda: source.index_intraday_curve(sym)))
             for s in COCKPIT_INDICES
@@ -370,6 +406,8 @@ def get_intraday_cockpit(
             etf_pulse_radar = f_etf_radar.result(timeout=10) or etf_pulse_radar
         except Exception:
             pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     target_curve = curves_map.get(target_sym) or {}
     points = target_curve.get("points") or []
@@ -394,17 +432,20 @@ def get_intraday_cockpit(
         intraday_series.append({"symbol": sym, "name": label, "data": aligned, "latest_pct": last_v})
 
     # ==================== 2. 盘面五维体感仪表 ====================
-    # (1) 量能体感（含具体放/缩量亿数 + 指数日线兜底昨日基准）
-    sh_amt = sz_amt = 0.0
+    # (1) 量能体感（沪深京三市全市场成交额 + 具体放/缩量亿数）
+    sh_amt = sz_amt = bj_amt = 0.0
     indices_bar: list[dict[str, Any]] = []
     if idx_df is not None and not idx_df.empty:
         for r in idx_df.to_dict("records"):
             nm = str(r.get("name") or "")
+            sym_l = str(r.get("symbol") or "").lower()
             amt = float(r.get("amount") or 0.0)
-            if "上证" in nm:
+            if "上证" in nm or sym_l == "sh000001":
                 sh_amt = amt
-            elif "深证成指" in nm:
+            elif "深证成指" in nm or sym_l == "sz399001":
                 sz_amt = amt
+            elif "北证" in nm or sym_l == "bj899050":
+                bj_amt = amt
             indices_bar.append({
                 "symbol": str(r.get("symbol") or ""),
                 "name": nm,
@@ -413,11 +454,16 @@ def get_intraday_cockpit(
                 "amount_yi": safe_round(amt / 1e8, 1) if amt else None,
             })
 
+    if bj_amt <= 0 and isinstance(breadth.get("exchanges"), dict):
+        bj_ex_yi = ((breadth.get("exchanges") or {}).get("bj") or {}).get("amount_yi")
+        if bj_ex_yi:
+            bj_amt = float(bj_ex_yi) * 1e8
+
     sh_curve = curves_map.get("sh000001") or {}
     if sh_curve.get("date") and sh_curve.get("points"):
         save_intraday_vol_curve(sh_curve["date"], sh_curve["points"])
 
-    cur_turnover_yi = safe_round((sh_amt + sz_amt) / 1e8, 1) if (sh_amt + sz_amt) > 0 else None
+    cur_turnover_yi = safe_round((sh_amt + sz_amt + bj_amt) / 1e8, 1) if (sh_amt + sz_amt + bj_amt) > 0 else None
     is_intraday_session = bool(phase["is_market_open"] or phase.get("status_label") == "午间休市")
     if is_intraday_session:
         prog_ratio, _prog_mode = get_intraday_progress_ratio(curve_date, latest_hhmm)
@@ -534,8 +580,11 @@ def get_intraday_cockpit(
             "color": money_color,
         },
         "volume_pulse": {
-            "market_scope": "沪深两市",
+            "market_scope": "沪深京全市场",
             "current_turnover_yi": cur_turnover_yi,
+            "sh_turnover_yi": safe_round(sh_amt / 1e8, 1) if sh_amt > 0 else None,
+            "sz_turnover_yi": safe_round(sz_amt / 1e8, 1) if sz_amt > 0 else None,
+            "bj_turnover_yi": safe_round(bj_amt / 1e8, 1) if bj_amt > 0 else None,
             "est_full_day_yi": est_full_turnover_yi,
             "prev_day_yi": prev_turnover_yi,
             "prev_sync_yi": prev_sync_yi,
@@ -628,8 +677,20 @@ def get_intraday_cockpit(
     sector_lifters = sorted([x for x in sector_rows if x["pct"] > 0], key=lambda x: x["pct"], reverse=True)[:5]
     sector_draggers = sorted([x for x in sector_rows if x["pct"] < 0], key=lambda x: x["pct"])[:5]
 
+    # 铁律：结论要在质检后（在生成结构定调与盘中即时快报前执行前置门控）
+    fact_gate = gate_intraday_cockpit_facts(
+        curve_date=curve_date,
+        latest_hhmm=latest_hhmm,
+        indices_bar=indices_bar,
+        five_gauges=five_gauges,
+        breadth=breadth,
+        sector_rows=sector_rows,
+    )
+
     sh_pct = latest_idx_pct.get("sh000001", 0.0)
-    if sh_pct >= 0.15 and up_ratio_pct < 44:
+    if not fact_gate["conclusion_allowed"]:
+        structure_verdict = build_blocked_intraday_verdict(fact_gate)
+    elif sh_pct >= 0.15 and up_ratio_pct < 44:
         structure_verdict = {
             "type": "warning",
             "title": "⚠️ 典型『权重护盘型虚涨（赚指数不赚钱）』",
@@ -773,18 +834,21 @@ def get_intraday_cockpit(
     })
 
     # ==================== 5. 盘中即时战报 & 历史快照 ====================
-    instant_brief = build_intraday_instant_brief(
-        curve_date=curve_date,
-        latest_hhmm=latest_hhmm,
-        indices_bar=indices_bar,
-        five_gauges=five_gauges,
-        breadth=breadth,
-        sector_lifters=sector_lifters,
-        sector_draggers=sector_draggers,
-        top_lifters=top_lifters,
-        top_draggers=top_draggers,
-        allow_sync_ai=force,
-    )
+    if not fact_gate["conclusion_allowed"]:
+        instant_brief = build_blocked_intraday_brief(curve_date, latest_hhmm, fact_gate)
+    else:
+        instant_brief = build_intraday_instant_brief(
+            curve_date=curve_date,
+            latest_hhmm=latest_hhmm,
+            indices_bar=indices_bar,
+            five_gauges=five_gauges,
+            breadth=breadth,
+            sector_lifters=sector_lifters,
+            sector_draggers=sector_draggers,
+            top_lifters=top_lifters,
+            top_draggers=top_draggers,
+            allow_sync_ai=force,
+        )
     saved_snapshots = list_intraday_snapshots(curve_date)
     recent_anomalies: list[dict[str, Any]] = []
     sh_aligned = next((s.get("data") or [] for s in intraday_series if s.get("symbol") == "sh000001"), [])
@@ -837,6 +901,7 @@ def get_intraday_cockpit(
         "quadrants": quadrants,
         "hot_aggregation": hot_agg,
         "recent_anomalies": recent_anomalies,
+        "fact_gate": fact_gate,
+        "watchdog": fact_gate["watchdog"],
     }
-    payload_out["watchdog"] = audit_intraday_cockpit(payload_out)
     return clean_json(payload_out)

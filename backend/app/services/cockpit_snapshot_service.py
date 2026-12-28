@@ -196,7 +196,29 @@ def refresh_cockpit_snapshot(
     key = _cache_key(symbol, threshold_pct)
     is_default = key == _cache_key(DEFAULT_SYMBOL, DEFAULT_THRESHOLD)
 
-    with _refresh_lock:
+    acquired = _refresh_lock.acquire(timeout=25.0)
+    if not acquired:
+        log.warning("cockpit 等待 _refresh_lock 超时（>25s），返回最近有效降级快照")
+        with _state_lock:
+            existing = _memory_snapshots.get(key)
+        if existing is None and is_default:
+            disk_entry = _load_disk_snapshot(path=disk_path)
+            if disk_entry is not None:
+                existing = disk_entry
+                with _state_lock:
+                    _memory_snapshots[key] = existing
+        if existing is not None and _is_valid_cockpit_payload(existing.get("data")):
+            reason = "后台行情刷新忙碌或超时，当前展示最近有效快照"
+            return _attach_meta(
+                existing["data"],
+                as_of=str(existing.get("as_of") or ""),
+                stale=True,
+                stale_reason=reason,
+                snapshot_source="degraded_fallback",
+            )
+        raise RuntimeError("行情刷新繁忙或超时，请稍后重试")
+
+    try:
         try:
             fresh = get_intraday_cockpit(
                 symbol=symbol,
@@ -254,6 +276,8 @@ def refresh_cockpit_snapshot(
                     snapshot_source="degraded_fallback",
                 )
             raise
+    finally:
+        _refresh_lock.release()
 
 
 def get_cockpit_snapshot(

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { Button, Space } from 'antd';
-import { CopyOutlined, DownloadOutlined } from '@ant-design/icons';
-import { fmtPct } from '../../api';
+import { Button, Space, message } from 'antd';
+import { BellOutlined, CopyOutlined, DownloadOutlined } from '@ant-design/icons';
+import { apiFetch, fmtPct } from '../../api';
 import {
   ClientCardTemplateSegmented,
   getClientCardPalette,
@@ -145,6 +145,7 @@ export const SingleStockTearSheetCard: React.FC<SingleStockTearSheetCardProps> =
 }) => {
   const [template, setTemplate] = useClientCardTemplate('stock_tearsheet', 'classic');
   const [exporting, setExporting] = useState(false);
+  const [applyingAlert, setApplyingAlert] = useState(false);
 
   if (!item) return null;
 
@@ -162,6 +163,36 @@ export const SingleStockTearSheetCard: React.FC<SingleStockTearSheetCardProps> =
   const iCtx = df?.industry_context || null;
   const tAudit = df?.three_stmt_audit || null;
   const pVerdict = df?.client_plain_verdict || null;
+  const dualAxis = df?.dual_axis_score || null;
+  const suggestedAlerts = df?.suggested_alerts || null;
+
+  const handleApplyAlert = async () => {
+    if (!suggestedAlerts?.available) return;
+    const pureCode = String(item.code || item.canonical || '').replace(/^A:/i, '').replace(/[^0-9]/g, '').slice(0, 6);
+    if (pureCode.length !== 6) {
+      message.warning('仅支持 6 位 A 股代码套用看盘价格预警');
+      return;
+    }
+    setApplyingAlert(true);
+    try {
+      const res = await apiFetch<{ ok: boolean }>('/api/client/watchlist/apply-alert', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: pureCode,
+          name: item.name || pureCode,
+          alert_low: suggestedAlerts.alert_low,
+          alert_high: suggestedAlerts.alert_high,
+        }),
+      });
+      if (res?.ok) {
+        message.success(`已推送至看盘自选预警：低 ${suggestedAlerts.alert_low} / 高 ${suggestedAlerts.alert_high} 元`);
+      }
+    } catch (err: any) {
+      message.error(err?.message || '推送看盘安全垫预警失败');
+    } finally {
+      setApplyingAlert(false);
+    }
+  };
   const hasDeep = Boolean(df);
   const secIdx = (n: number) => String(hasDeep ? n + 1 : n).padStart(2, '0');
 
@@ -214,6 +245,11 @@ export const SingleStockTearSheetCard: React.FC<SingleStockTearSheetCardProps> =
       >
         <ClientCardTemplateSegmented value={template} onChange={setTemplate} />
         <Space wrap size={6}>
+          {suggestedAlerts?.available && (
+            <Button size="small" icon={<BellOutlined />} loading={applyingAlert} onClick={handleApplyAlert}>
+              设为看盘安全垫预警 ({suggestedAlerts.alert_low}~{suggestedAlerts.alert_high})
+            </Button>
+          )}
           <Button size="small" type="primary" icon={<CopyOutlined />} loading={exporting} onClick={() => handleExport(true)}>
             复制「{item.name}」单票卡发微信
           </Button>
@@ -590,9 +626,7 @@ export const SingleStockTearSheetCard: React.FC<SingleStockTearSheetCardProps> =
             rightMeta={
               va.history_valid
                 ? `样本 ${va.sample_days} 交易日`
-                : va.paradigm_shift_triggered
-                ? '范式切换·反向预期'
-                : '次新样本熔断保护'
+                : va.watermark_label || (va.watermark_code === 'new_sample' ? '次新样本熔断保护' : '历史分位已隔离')
             }
           />
 
@@ -922,6 +956,38 @@ export const SingleStockTearSheetCard: React.FC<SingleStockTearSheetCardProps> =
                 : item.manual_anchors || ['营收/利润增速兑现与毛利率变化']
               ).join(' · ')}
             </div>
+            {dualAxis && (
+              <div
+                style={{
+                  backgroundColor: pal.subtleBg,
+                  border: `1px solid ${pal.hairline}`,
+                  borderRadius: 8,
+                  padding: '8px 10px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                  fontSize: 10.9,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                  <strong style={{ color: pal.cardText }}>好坏轴 × 价值轴双轴坐标：{dualAxis.quadrant_tag}</strong>
+                  <span style={{ fontVariantNumeric: 'tabular-nums', fontWeight: 700, color: dk ? '#93C5FD' : '#1D4ED8' }}>
+                    好坏轴 {dualAxis.quality_score}/100 · 价值轴 {dualAxis.value_score}/100
+                    {dualAxis.roic_pct != null ? ` · ROIC ${dualAxis.roic_pct}%` : ''}
+                  </span>
+                </div>
+                {dualAxis.tracking_metric && (
+                  <div style={{ color: pal.subText }}>
+                    <strong>唯一核心跟踪指标：</strong>{dualAxis.tracking_metric}
+                  </div>
+                )}
+                {suggestedAlerts?.available && (
+                  <div style={{ color: pal.mutedText, fontSize: 10.3 }}>
+                    <strong>客观观察带：</strong>{suggestedAlerts.alert_low} ~ {suggestedAlerts.alert_high} 元（{suggestedAlerts.rationale}）
+                  </div>
+                )}
+              </div>
+            )}
             {pVerdict && (
               <div
                 style={{

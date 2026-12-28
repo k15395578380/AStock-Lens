@@ -99,7 +99,7 @@ def _record_llm_cache_hit(kind: str, entry: dict[str, Any]) -> None:
 
 # 场景级每日自动调用配额（防止异常轮询/休市日空转烧钱；人工点击 force/manual 不受此限制）
 SCENE_DAILY_AUTO_LIMITS: dict[str, int] = {
-    "intraday_catalyst_editor": 24,
+    "intraday_catalyst_editor": 6,
     "review_catalyst": 4,
     "morning_news_editor": 4,
     "morning_client_brief": 4,
@@ -141,33 +141,109 @@ def get_scene_daily_quota_snapshot() -> dict[str, dict[str, Any]]:
     return out
 
 
-def _circuit_remaining_sec(prov_key: str) -> float:
-    with _CIRCUIT_LOCK:
-        st = _CIRCUIT_STATE.get(prov_key)
-        if not st:
-            return 0.0
-        rem = float(st.get("open_until", 0.0)) - time.monotonic()
-        return rem if rem > 0.0 else 0.0
+# 高频结构化提取/采编场景（快车道：自动抑制长思考链、启用思考跑飞早停与空正文熔断）
+FAST_JSON_SCENES: frozenset[str] = frozenset({
+    "intraday_catalyst_editor",
+    "review_catalyst",
+    "morning_news_editor",
+    "morning_sentiment_calibrate",
+    "morning_news_search_polish",
+    "policy_digest",
+    "client_multi_channel",
+    "periodic_brief_propose",
+})
+
+# 进程级通道参数能力缓存：记录某个 (provider_key, model_id, param_name) 在 400 时被证实不支持的扩展参数，避免重复试错
+_CAP_LOCK = threading.Lock()
+_UNSUPPORTED_PARAMS: set[tuple[str, str, str]] = set()
+
+# 快车道思考链防跑飞阈值：未吐出任何正文字符时，思考链超过该字数或秒数即主动早断
+FAST_LANE_MAX_REASONING_CHARS = 2400
+FAST_LANE_MAX_REASONING_SEC = 14.0
+LANE_CIRCUIT_COOLDOWN_SEC = 600.0
 
 
-def _record_circuit_success(prov_key: str) -> None:
-    with _CIRCUIT_LOCK:
-        if prov_key in _CIRCUIT_STATE:
-            _CIRCUIT_STATE.pop(prov_key, None)
+def _param_unsupported(provider_key: str, model_id: str, param: str) -> bool:
+    with _CAP_LOCK:
+        return (provider_key, model_id, param) in _UNSUPPORTED_PARAMS
 
 
-def _record_circuit_failure(prov_key: str, reason: str, severe: bool = False) -> None:
+def _mark_param_unsupported(provider_key: str, model_id: str, param: str) -> None:
+    with _CAP_LOCK:
+        _UNSUPPORTED_PARAMS.add((provider_key, model_id, param))
+
+
+def _inject_fast_lane_params(
+    provider_key: str,
+    base_url: str,
+    model_id: str,
+    body: dict[str, Any],
+    fast_lane: bool,
+) -> None:
+    """快车道自适应参数注入：对支持思考开关的模型抑制隐式长思考链，遇 400 自动剥离并永久缓存。"""
+    if not fast_lane:
+        return
+    low_url = (base_url or "").lower()
+    low_model = (model_id or "").lower()
+    if provider_key == "deepseek" or "deepseek.com" in low_url or "deepseek" in low_model:
+        if not _param_unsupported(provider_key, model_id, "thinking"):
+            body["thinking"] = {"type": "disabled"}
+    else:
+        if not _param_unsupported(provider_key, model_id, "reasoning_effort"):
+            body["reasoning_effort"] = "minimal"
+
+
+def _strip_optional_param_on_400(provider_key: str, model_id: str, req_body: dict[str, Any]) -> bool:
+    """遇 HTTP 400 时按优先级剥离可选扩展参数并写入能力缓存，返回 True 表示已剥离可重试。"""
+    for param in ("thinking", "reasoning_effort", "stream_options", "response_format"):
+        if param in req_body:
+            req_body.pop(param, None)
+            if param in ("thinking", "reasoning_effort"):
+                _mark_param_unsupported(provider_key, model_id, param)
+            return True
+    return False
+
+
+def _circuit_key(prov_key: str, lane: str = "default") -> str:
+    return prov_key if not lane or lane == "default" else f"{prov_key}:{lane}"
+
+
+def _circuit_remaining_sec(prov_key: str, lane: str = "default") -> float:
     now = time.monotonic()
     with _CIRCUIT_LOCK:
-        st = _CIRCUIT_STATE.setdefault(prov_key, {"fails": 0, "open_until": 0.0, "reason": ""})
+        rem = 0.0
+        for key in (prov_key, _circuit_key(prov_key, lane)):
+            st = _CIRCUIT_STATE.get(key)
+            if st:
+                r = float(st.get("open_until", 0.0)) - now
+                if r > rem:
+                    rem = r
+        return rem
+
+
+def _record_circuit_success(prov_key: str, lane: str = "default") -> None:
+    with _CIRCUIT_LOCK:
+        _CIRCUIT_STATE.pop(prov_key, None)
+        if lane and lane != "default":
+            _CIRCUIT_STATE.pop(_circuit_key(prov_key, lane), None)
+
+
+def _record_circuit_failure(prov_key: str, reason: str, severe: bool = False, lane: str = "default") -> None:
+    now = time.monotonic()
+    key = _circuit_key(prov_key, lane)
+    with _CIRCUIT_LOCK:
+        st = _CIRCUIT_STATE.setdefault(key, {"fails": 0, "open_until": 0.0, "reason": ""})
         st["fails"] = int(st.get("fails", 0)) + (2 if severe else 1)
         st["reason"] = reason[:120]
         if st["fails"] >= CIRCUIT_FAILURE_THRESHOLD:
-            cooldown = CIRCUIT_LONG_COOLDOWN_SEC if (severe or st["fails"] >= 3) else CIRCUIT_COOLDOWN_SEC
+            if lane != "default":
+                cooldown = CIRCUIT_LONG_COOLDOWN_SEC if severe else LANE_CIRCUIT_COOLDOWN_SEC
+            else:
+                cooldown = CIRCUIT_LONG_COOLDOWN_SEC if (severe or st["fails"] >= 3) else CIRCUIT_COOLDOWN_SEC
             st["open_until"] = now + cooldown
             log.warning(
                 "通道 %s 累计异常权重 %d，已触发熔断冷却 %.0fs（冷却期内将 0ms 直切备用通道）: %s",
-                prov_key,
+                key,
                 st["fails"],
                 cooldown,
                 st["reason"],
@@ -273,8 +349,6 @@ SCENE_TO_GROUP: dict[str, str] = {
     "intraday_cockpit": "intraday_cockpit",
     "intraday_instant_brief": "intraday_cockpit",
     "intraday_catalyst_editor": "intraday_cockpit",
-    "intraday_catalyst_risk_officer": "intraday_cockpit",
-    "intraday_catalyst_final_approver": "intraday_cockpit",
     # 3. 盘后复盘与催化
     "market_review": "market_review",
     "review_catalyst": "market_review",
@@ -359,6 +433,16 @@ class _StreamOptionsUnsupported(Exception):
     pass
 
 
+class _ReasoningRunawayError(LLMError):
+    """快车道中模型仅输出长思考链而迟迟无正文时触发的主动早断异常。"""
+    pass
+
+
+def is_monk(p):
+    model = str((p or {}).get("model") or "").lower().split("/")[-1]
+    return (model == "monk" or model.startswith("monk-")) and not model.startswith("monk-batch")
+
+
 def is_downgraded_free_model(model_name: str | None) -> bool:
     low = str(model_name or "").strip().lower()
     if not low:
@@ -375,9 +459,28 @@ def mask_key(key: str) -> str:
     return f"{k[:4]}****{k[-4:]}"
 
 
+def _workbuddy(p):
+    return str(p.get("model") or "").strip().startswith("workbuddy/")
+
+
+def _call_workbuddy(p, messages, timeout, scene, max_tokens, response_format, temperature):
+    from . import magpie_provider as mp
+    model = p["model"].strip()
+    if not model.startswith("workbuddy/deepseek-"):
+        raise LLMError("请在 DeepSeek 通道选择 WorkBuddy DeepSeek 模型")
+    try:
+        result = mp.generate(model, messages, timeout, scene, max_tokens=max_tokens,
+                             response_format=response_format, temperature=temperature)
+    except mp.Offline as exc:
+        raise LLMError(str(exc)) from exc
+    return result, mp.PREFIX + model
+
+
 def _provider_is_ready(p: dict[str, Any] | None) -> bool:
     if not isinstance(p, dict):
         return False
+    if _workbuddy(p):
+        return True
     return bool(str(p.get("api_key") or "").strip() and str(p.get("base_url") or "").strip() and str(p.get("model") or "").strip())
 
 
@@ -709,6 +812,9 @@ def get_usage_summary(limit: int = 30) -> dict[str, Any]:
 
 
 def available(scene: str | None = None) -> bool:
+    from .ai_router import policy
+    if policy(scene or "general")["channel"]!="api":
+        return True
     cfg = get_llm_config(masked=False)
     if month_cost() >= cfg["monthly_budget"]:
         return False
@@ -771,11 +877,14 @@ def _invoke_openai_via_stream(
     response_format: dict[str, str] | None = None,
     abort_on_free: bool = False,
     read_timeout: float = 90.0,
+    provider_key: str = "custom",
+    base_url: str = "",
+    fast_lane: bool = False,
 ) -> tuple[str, int, int, str]:
     """底层走 SSE stream=True 并拼装完整文本：
     - 规避中转站将非流式请求判为 batch 批量线；
-    - 首包命中 :free / monk-batch / muse-ember 时 0 Token 秒断，彻底消除跑完数千 Token 再丢弃的浪费；
-    - 启用 connect=6s + read=read_timeout 快速熔断，防止单次慢节点阻塞链路。
+    - 首包命中 :free / monk-batch / muse-ember 时 0 Token 秒断；
+    - 快车道启用思考链抑制（thinking/reasoning_effort）+ 思考跑飞早停（Reasoning-Runaway Guard），杜绝 240s 僵尸挂起。
     """
     body: dict[str, Any] = {
         "model": model_id,
@@ -788,6 +897,7 @@ def _invoke_openai_via_stream(
         body["max_tokens"] = max_tokens
     if response_format is not None:
         body["response_format"] = response_format
+    _inject_fast_lane_params(provider_key, base_url, model_id, body, fast_lane)
 
     req_timeout = httpx.Timeout(connect=6.0, read=read_timeout, write=15.0, pool=10.0)
 
@@ -796,12 +906,11 @@ def _invoke_openai_via_stream(
         actual_model = model_id
         in_tok = 0
         out_tok = 0
+        finish_reason: str | None = None
+        reasoning_chars = 0
+        start_mono = time.monotonic()
         with client.stream("POST", url, headers=headers, json=req_body, timeout=req_timeout) as r:
-            if r.status_code == 400 and "stream_options" in req_body:
-                req_body.pop("stream_options", None)
-                raise _StreamOptionsUnsupported()
-            if r.status_code == 400 and "response_format" in req_body:
-                req_body.pop("response_format", None)
+            if r.status_code == 400 and _strip_optional_param_on_400(provider_key, model_id, req_body):
                 raise _StreamOptionsUnsupported()
             if r.status_code != 200:
                 err_txt = r.read().decode("utf-8", errors="ignore")[:280]
@@ -833,14 +942,29 @@ def _invoke_openai_via_stream(
                         out_tok = int(u["completion_tokens"])
                 choices = ev.get("choices") or []
                 if choices:
-                    delta_obj = choices[0].get("delta") or {}
+                    c0 = choices[0] or {}
+                    fr = c0.get("finish_reason")
+                    if fr:
+                        finish_reason = str(fr)
+                    delta_obj = c0.get("delta") or {}
                     delta = delta_obj.get("content") or ""
+                    r_delta = delta_obj.get("reasoning_content") or delta_obj.get("reasoning") or ""
                     if delta:
                         chunks.append(delta)
+                    elif r_delta:
+                        reasoning_chars += len(r_delta)
+                        if fast_lane and not chunks:
+                            elapsed = time.monotonic() - start_mono
+                            if reasoning_chars >= FAST_LANE_MAX_REASONING_CHARS or elapsed >= FAST_LANE_MAX_REASONING_SEC:
+                                raise _ReasoningRunawayError(
+                                    f"快车道思考链跑飞主动早断（已空转 {reasoning_chars} 字 / {elapsed:.1f}s 无正文）"
+                                )
 
         content = "".join(chunks).strip()
         if not content:
-            raise LLMError("流式拼装未返回有效正文，请重试。")
+            fr_tag = f"finish_reason={finish_reason}" if finish_reason else "finish_reason=empty_stream"
+            r_tag = f", reasoning_chars={reasoning_chars}" if reasoning_chars > 0 else ""
+            raise LLMError(f"流式拼装未返回有效正文（{fr_tag}{r_tag}），请重试。")
         if in_tok == 0:
             prompt_chars = sum(len(m.get("content") or "") for m in messages)
             in_tok = max(1, int(prompt_chars * 0.65))
@@ -848,10 +972,12 @@ def _invoke_openai_via_stream(
             out_tok = max(1, int(len(content) * 0.65))
         return content, in_tok, out_tok, actual_model
 
-    try:
-        return _run(body)
-    except _StreamOptionsUnsupported:
-        return _run(body)
+    for _ in range(5):
+        try:
+            return _run(body)
+        except _StreamOptionsUnsupported:
+            continue
+    return _run(body)
 
 
 def _invoke_provider_once(
@@ -864,6 +990,7 @@ def _invoke_provider_once(
     response_format: dict[str, str] | None = None,
     abort_on_free: bool = False,
     read_timeout: float = 90.0,
+    fast_lane: bool = False,
 ) -> tuple[str, int, int, str]:
     """对单一通道发起一次请求，返回 (content, prompt_tokens, completion_tokens, actual_model)。"""
     base_url, model_id, is_native_anthropic = _resolve_model_id(provider_key, p)
@@ -910,7 +1037,7 @@ def _invoke_provider_once(
         "Content-Type": "application/json",
     }
 
-    if bool(p.get("prefer_stream", provider_key == "custom")):
+    if is_monk(p) or bool(p.get("prefer_stream", provider_key == "custom")):
         return _invoke_openai_via_stream(
             client=client,
             url=url,
@@ -923,6 +1050,9 @@ def _invoke_provider_once(
             response_format=response_format,
             abort_on_free=abort_on_free,
             read_timeout=read_timeout,
+            provider_key=provider_key,
+            base_url=base_url,
+            fast_lane=fast_lane,
         )
 
     body = {
@@ -934,10 +1064,14 @@ def _invoke_provider_once(
         body["max_tokens"] = max_tokens
     if response_format is not None:
         body["response_format"] = response_format
+    _inject_fast_lane_params(provider_key, base_url, model_id, body, fast_lane)
+
     r = client.post(url, headers=headers, json=body, timeout=req_timeout)
-    if r.status_code == 400 and "response_format" in body:
-        body.pop("response_format", None)
-        r = client.post(url, headers=headers, json=body, timeout=req_timeout)
+    for _ in range(4):
+        if r.status_code == 400 and _strip_optional_param_on_400(provider_key, model_id, body):
+            r = client.post(url, headers=headers, json=body, timeout=req_timeout)
+            continue
+        break
     if r.status_code != 200:
         err_msg = f"{p['label']} 返回错误 ({r.status_code}): {r.text[:280]}"
         if _is_retryable_http_error(r.status_code, r.text):
@@ -983,18 +1117,39 @@ def chat(
     read_timeout: float = 90.0,
     cache_ttl: float = 0.0,
     bypass_cache: bool = False,
+    fast_lane: bool | None = None,
+) -> tuple[str, str]:
+    args=locals().copy()
+    from .ai_router import dispatch
+    return dispatch(args,_api_chat)
+
+
+def _api_chat(
+    messages: list[dict[str, str]],
+    scene: str = "general",
+    provider: str | None = None,
+    temperature: float = 0.3,
+    max_tokens: int | None = None,
+    response_format: dict[str, str] | None = None,
+    read_timeout: float = 90.0,
+    cache_ttl: float = 0.0,
+    bypass_cache: bool = False,
+    fast_lane: bool | None = None,
 ) -> tuple[str, str]:
     """调用大模型并返回 (回复文本, 模型展示名)。
     - 通道级代理分流 + 短保活抗僵尸连接；
-    - 熔断冷却期内 0ms 瞬切备用通道；
+    - 分车道熔断器：冷却期内 0ms 瞬切备用通道，空正文/思考跑飞纳入快车道熔断；
     - 遇连接重置/代理瞬断自动切换一次性新套接字快速重试；
     - 首包识别 :free / monk-batch / muse-ember 降级 0 Token 秒断并熔断 30 分钟；
-    - Phase 2：支持确定性本地 Prompt 缓存（cache_ttl > 0）、并发 Single-Flight 去重与 finish_reason=length 自动扩容恢复。
+    - 快车道（FAST_JSON_SCENES）：抑制隐式长思考链、思考跑飞早断、单通道快速失败防重试雪崩。
     """
     cfg = get_llm_config(masked=False)
     cur_cost = month_cost()
     if cur_cost >= cfg["monthly_budget"]:
         raise LLMError(f"本月 AI 累计费用（¥{cur_cost:.2f}）已达预算上限（¥{cfg['monthly_budget']:.2f}），已自动熔断保护。")
+
+    eff_fast_lane = bool(scene in FAST_JSON_SCENES) if fast_lane is None else bool(fast_lane)
+    lane = "fast_json" if eff_fast_lane else "default"
 
     primary_key = resolve_provider_for_scene(cfg, scene=scene, explicit_provider=provider)
     fallbacks = [] if provider is not None else resolve_fallback_providers(cfg, primary_key)
@@ -1059,18 +1214,36 @@ def chat(
             _, model_id, _ = _resolve_model_id(prov_key, p)
             has_next = idx < len(candidates) - 1
 
-            # 熔断器快速跳过：若存在备用通道且当前通道正处于冷却期，0ms 瞬切备用（显式测试指定 provider 时不跳过）
+            if prov_key == "deepseek" and _workbuddy(p):
+                try:
+                    result = _call_workbuddy(p, messages, read_timeout, scene, max_tokens, response_format, temperature)
+                except LLMError as exc:
+                    errors.append(str(exc))
+                    break
+                meta = dict(content=result[0], tag=result[1], cost_cny=0, prompt_tokens=0, completion_tokens=0)
+                if use_prompt_cache:
+                    cache.set(cache_key, meta, ttl=float(cache_ttl))
+                if is_flight_owner and flight_entry is not None:
+                    flight_entry.update(result=result, meta=meta)
+                return result
+
+            # 熔断器快速跳过：若存在备用通道且当前通道（全局或当前车道）处于冷却期，0ms 瞬切备用
+            if is_monk(p) and scene != "connectivity_test" and not has_next:
+                if _circuit_remaining_sec(prov_key, lane=lane) > 0:
+                    errors.append("Monk 冷却中，未再次请求中转站")
+                    break
             if provider is None and has_next:
-                rem_cd = _circuit_remaining_sec(prov_key)
+                rem_cd = _circuit_remaining_sec(prov_key, lane=lane)
                 if rem_cd > 0:
-                    log.info("通道 %s 处于熔断冷却期（剩余 %.0fs），0ms 直切备用通道 %s", prov_key, rem_cd, candidates[idx + 1])
+                    log.info("通道 %s(%s) 处于熔断冷却期（剩余 %.0fs），0ms 直切备用通道 %s", prov_key, lane, rem_cd, candidates[idx + 1])
                     continue
 
-            max_attempts = 2 if has_next else 3
+            # 快车道有备用通道时每通道最多尝试 1 次（快速故障切换，杜绝 2×2×2 嵌套重试风暴）
+            max_attempts = 1 if (is_monk(p) or (eff_fast_lane and has_next)) else (2 if has_next else 3)
             usage = _start_usage(scene, prov_key, model_id, messages, temperature, max_tokens, response_format)
             use_ephemeral = (prov_key == "custom")
             force_sys_proxy = False
-            should_abort_free = bool(auto_fb_on_free and has_next)
+            should_abort_free = is_monk(p) or bool(auto_fb_on_free and has_next)
             cur_max_tokens = max_tokens
             bumped_for_length = False
 
@@ -1095,6 +1268,7 @@ def chat(
                         response_format=response_format,
                         abort_on_free=should_abort_free,
                         read_timeout=read_timeout,
+                        fast_lane=eff_fast_lane,
                     )
                     usage.model = actual_model
                     usage.prompt_tokens = in_tok
@@ -1106,7 +1280,7 @@ def chat(
                     usage.cost_cny = cost_cny
 
                     if should_abort_free and is_downgraded_free_model(actual_model):
-                        err_msg = f"通道 {prov_key} 被静默降级至免费模型 {actual_model}，已熔断 30 分钟并切换备用通道 {candidates[idx + 1]}"
+                        err_msg = f"通道 {prov_key} 被静默降级至免费模型 {actual_model}，已拒绝结果并冷却 30 分钟"
                         _record_circuit_failure(prov_key, err_msg, severe=True)
                         usage.ok = 0
                         usage.error = err_msg[:500]
@@ -1115,7 +1289,7 @@ def chat(
                         log.warning(err_msg)
                         break
 
-                    _record_circuit_success(prov_key)
+                    _record_circuit_success(prov_key, lane=lane)
                     usage.ok = 1
                     _record_usage(usage)
                     tag = f"{p['label'].split('（')[0]}/{actual_model}"
@@ -1135,7 +1309,7 @@ def chat(
                         flight_entry["meta"] = cache_meta
                     return content, tag
                 except _DowngradedFreeModelError as e:
-                    err_msg = f"通道 {prov_key} 首包命中降级模型 {e.actual_model}，已 0 Token 秒断并熔断 30 分钟"
+                    err_msg = f"通道 {prov_key} 首包命中降级模型 {e.actual_model}，已中止并冷却 30 分钟"
                     _record_circuit_failure(prov_key, err_msg, severe=True)
                     usage.model = e.actual_model
                     usage.prompt_tokens = 0
@@ -1146,6 +1320,15 @@ def chat(
                     _record_usage(usage)
                     errors.append(err_msg)
                     log.warning(err_msg)
+                    break
+                except _ReasoningRunawayError as e:
+                    err_msg = str(e)
+                    _record_circuit_failure(prov_key, err_msg, lane=lane)
+                    usage.ok, usage.error = 0, err_msg[:500]
+                    _record_usage(usage)
+                    errors.append(err_msg)
+                    if has_next:
+                        log.warning("通道 %s 快车道思考跑飞早断，切换备用通道 %s: %s", prov_key, candidates[idx + 1], err_msg)
                     break
                 except _RetryableProviderError as e:
                     if attempt + 1 < max_attempts:
@@ -1183,22 +1366,27 @@ def chat(
                         log.warning("通道 %s 网络/代理异常，自动切换备用通道 %s", prov_key, candidates[idx + 1])
                     break
                 except LLMError as e:
-                    # 生产高频故障自愈：推理模型因 max_tokens 不足导致 finish_reason=length 空正文时，自动扩容重试 1 次
+                    msg_e = str(e)
+                    is_empty_err = ("finish_reason=length" in msg_e) or ("有效正文" in msg_e)
+                    # 生产高频故障自愈：仅在非快车道或无备用通道时，对 finish_reason=length 空正文做 1 次扩容重试
                     if (
-                        "finish_reason=length" in str(e)
+                        "finish_reason=length" in msg_e
                         and not bumped_for_length
                         and attempt + 1 < max_attempts
                     ):
                         bumped_for_length = True
-                        base_tok = cur_max_tokens or 1200
-                        cur_max_tokens = min(max(int(base_tok * 1.6), 2048), 4096)
+                        base_tok = cur_max_tokens or 1600
+                        cur_max_tokens = min(max(int(base_tok * 1.8), 2800), 4096)
                         log.warning("通道 %s 触发 finish_reason=length 空正文，自动扩容 max_tokens=%d 重试", prov_key, cur_max_tokens)
                         continue
-                    usage.ok, usage.error = 0, str(e)[:500]
+                    # 关键修复：空正文/截断失败正式计入车道级熔断器，杜绝劣化通道反复死磕 240s
+                    if is_empty_err:
+                        _record_circuit_failure(prov_key, msg_e, lane=lane)
+                    usage.ok, usage.error = 0, msg_e[:500]
                     _record_usage(usage)
-                    errors.append(str(e))
+                    errors.append(msg_e)
                     if has_next:
-                        log.warning("通道 %s 调用失败，自动切换备用通道 %s: %s", prov_key, candidates[idx + 1], e)
+                        log.warning("通道 %s 调用失败，自动切换备用通道 %s: %s", prov_key, candidates[idx + 1], msg_e)
                     break
                 except Exception as e:  # noqa: BLE001
                     err_msg = f"调用 {p['label']} 异常：{e}"
@@ -1238,8 +1426,13 @@ def chat_json(
     cache_ttl: float | None = None,
     bypass_cache: bool = False,
 ) -> tuple[dict[str, Any] | list[Any], str]:
-    """结构化 JSON 调用封装：自动启用 json_object 约束（仅 dict）、确定性本地 Prompt 缓存、extract_json_safely 容错及有界重试。"""
+    """结构化 JSON 调用封装：
+    - 高频提取/采编场景自动进入快车道（关闭长思考链 + 思考跑飞早停 + 分车道熔断）；
+    - 自动启用 json_object 约束（仅 dict）、确定性本地 Prompt 缓存、截断 JSON 自愈；
+    - 仅在全通道均因长度/解析失败时做 1 次有界扩容兜底（解除思考跑飞早断并放宽预算），杜绝嵌套重试风暴。
+    """
     resp_fmt = {"type": "json_object"} if expected_type is dict else None
+    is_fast_scene = scene in FAST_JSON_SCENES
     eff_cache_ttl = (
         float(cache_ttl)
         if cache_ttl is not None
@@ -1251,9 +1444,11 @@ def chat_json(
         cur_temp = temperature if attempt == 0 else min(temperature, 0.05)
         if attempt == 0:
             cur_max_tok = max_tokens
+            cur_fast_lane = is_fast_scene
         else:
             base_tok = max_tokens or 1800
-            cur_max_tok = min(max(int(base_tok * 1.4), 2000), 3600)
+            cur_max_tok = min(max(int(base_tok * 1.8), 3072), 4096)
+            cur_fast_lane = False
         try:
             raw_text, model_tag = chat(
                 messages=messages,
@@ -1265,16 +1460,20 @@ def chat_json(
                 read_timeout=read_timeout,
                 cache_ttl=eff_cache_ttl if attempt == 0 else 0.0,
                 bypass_cache=bypass_cache or (attempt > 0),
+                fast_lane=cur_fast_lane,
             )
             parsed = extract_json_safely(raw_text)
             if isinstance(parsed, expected_type):
                 return parsed, model_tag
             last_err = LLMError(f"模型返回非预期 JSON 类型（期望 {expected_type.__name__}）")
+            if attempt == 0:
+                log.warning("场景 %s 结构化 JSON 类型不匹配，自动放宽预算重试 1 次", scene)
+                continue
         except LLMError as e:
             last_err = e
             msg = str(e)
-            if attempt == 0 and ("finish_reason=length" in msg or "有效正文" in msg or "非预期 JSON" in msg):
-                log.warning("场景 %s 结构化调用首次异常（%s），自动适度提高预算重试", scene, msg[:80])
+            if attempt == 0 and ("finish_reason=length" in msg or "有效正文" in msg or "非预期 JSON" in msg or "跑飞" in msg):
+                log.warning("场景 %s 结构化调用首次异常（%s），自动放宽预算重试 1 次", scene, msg[:80])
                 continue
             raise
 
@@ -1305,6 +1504,24 @@ def chat_stream(
     read_timeout: float = 120.0,
 ) -> Iterator[str]:
     """以 SSE (text/event-stream) 格式流式输出大模型增量文本，支持通道级代理分流、熔断器快速跳过与降级自动兜底。"""
+    from .ai_router import policy
+    route=policy(scene)
+    if (provider is None or route.get("gemini_only")) and route["channel"]!="api":
+        def subscription_events():
+            def encode(value):
+                return "data: "+json.dumps(value,ensure_ascii=False)+"\n\n"
+            try:
+                yield encode({"type":"meta","model":"正在核对模型结果"})
+                text,label=chat(messages,scene,provider,temperature,max_tokens,response_format,read_timeout)
+                yield encode({"type":"meta","model":label})
+                for pos in range(0,len(text),160):
+                    yield encode({"type":"delta","text":text[pos:pos+160]})
+                if on_complete:
+                    on_complete(text,label)
+                yield encode({"type":"done","model":label,"updated_at":datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+            except LLMError as exc:
+                yield encode({"type":"error","message":str(exc)})
+        return subscription_events()
     cfg = get_llm_config(masked=False)
     cur_cost = month_cost()
     if cur_cost >= cfg["monthly_budget"]:
@@ -1344,13 +1561,28 @@ def chat_stream(
             label_short = p["label"].split("（")[0]
             has_next = idx < len(candidates) - 1
 
+            if prov_key == "deepseek" and _workbuddy(p):
+                try:
+                    text, label = _call_workbuddy(p, messages, read_timeout, scene, max_tokens, response_format, temperature)
+                except LLMError as exc:
+                    yield _sse(dict(type="error", message=str(exc)))
+                    return
+                yield _sse(dict(type="meta", model=label))
+                yield _sse(dict(type="delta", text=text))
+                if on_complete:
+                    on_complete(text, label)
+                yield _sse(dict(type="done", model=label, updated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                return
+            if is_monk(p) and scene != "connectivity_test" and not has_next and _circuit_remaining_sec(prov_key)>0:
+                yield _sse({"type":"error","message":"Monk 冷却中，未再次请求中转站"})
+                return
             if provider is None and has_next:
                 rem_cd = _circuit_remaining_sec(prov_key)
                 if rem_cd > 0:
                     log.info("流式通道 %s 处于熔断冷却期（剩余 %.0fs），0ms 直切备用通道 %s", prov_key, rem_cd, candidates[idx + 1])
                     continue
 
-            max_attempts = 2 if has_next else 3
+            max_attempts = 1 if is_monk(p) else (2 if has_next else 3)
             use_ephemeral = False
             force_sys_proxy = False
 
@@ -1482,7 +1714,7 @@ def chat_stream(
                                     if ev_model:
                                         actual_model = ev_model
                                         usage.model = actual_model
-                                        if auto_fb_on_free and has_next and not yielded_any and is_downgraded_free_model(actual_model):
+                                        if (is_monk(p) or (auto_fb_on_free and has_next and not yielded_any)) and is_downgraded_free_model(actual_model):
                                             raise _DowngradedFreeModelError(actual_model)
                                     u = ev.get("usage")
                                     if isinstance(u, dict):
@@ -1544,7 +1776,7 @@ def chat_stream(
                     last_err = str(e)
                     _record_circuit_failure(prov_key, last_err, severe=True)
                     usage.model = e.actual_model
-                    usage.ok, usage.error = 0, f"{last_err}，已熔断 30 分钟并切换备用通道"[:500]
+                    usage.ok, usage.error = 0, f"{last_err}，已拒绝结果并冷却 30 分钟"[:500]
                     _record_usage(usage)
                     if not yielded_any and has_next:
                         log.warning("流式通道 %s 被降级至 %s，已熔断 30 分钟并自动切换备用通道 %s", prov_key, e.actual_model, candidates[idx + 1])

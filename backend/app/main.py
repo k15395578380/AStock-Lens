@@ -20,6 +20,7 @@ from sqlalchemy import select
 
 from .config import FRONTEND_DIST
 from .services import research_metrics
+from .services import research_base_service
 from .datasource.akshare_source import health as source_health
 from .db import Report, SessionLocal, get_setting, init_db, set_setting
 from .market_store import market_store
@@ -220,7 +221,7 @@ def api_advisor_login(payload: dict[str, Any], response: Response) -> dict[str, 
 
 @app.post("/api/access/advisor-logout")
 def api_advisor_logout(response: Response) -> dict[str, Any]:
-    response.delete_cookie(ADVISOR_COOKIE_NAME, path="/")
+    response.delete_cookie(key=ADVISOR_COOKIE_NAME, path="/")
     next_role = "client" if is_cloud_mode() else "advisor"
     return {"ok": True, **access_summary(next_role)}
 
@@ -298,102 +299,12 @@ def api_client_watchlist_apply_alert(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         return apply_watchlist_alert(
             code=str(body.get("code") or ""),
-            high_line=float(body.get("high_line") or 0),
-            low_line=float(body.get("low_line") or 0),
+            name=str(body.get("name") or ""),
+            alert_low=body.get("alert_low", body.get("alertLow")),
+            alert_high=body.get("alert_high", body.get("alertHigh")),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@app.get("/api/client/tape-radar")
-def api_client_tape_radar(
-    force: bool = Query(default=False, description="强制刷新盘口情绪周期与异动雷达"),
-) -> dict[str, Any]:
-    """客户看盘端盘中盘口异动雷达（零 AI 消耗、纯本地白盒统计）。"""
-    from .services.tape_radar_service import get_tape_sentiment_radar
-
-    return get_tape_sentiment_radar(force=force)
-
-
-@app.get("/api/client/smart-money")
-def api_client_smart_money(
-    force: bool = Query(default=False, description="强制刷新"),
-) -> dict[str, Any]:
-    """客户看盘端主力/杠杆资金温度计（零 AI 消耗）。"""
-    from .services.tape_radar_service import build_smart_money_resonance
-
-    return build_smart_money_resonance()
-
-
-@app.get("/api/client/continuity-brief")
-def api_client_continuity_brief(
-    force: bool = Query(default=False, description="强制刷新"),
-) -> dict[str, Any]:
-    """客户看盘端连续性简报（今日盘面定调与自选相关事件）。"""
-    from .services.client_continuity_service import get_client_continuity_brief
-
-    return get_client_continuity_brief(force=force)
-
-
-@app.get("/api/client/kline")
-def api_client_kline(
-    symbol: str = Query(..., description="6位代码或带交易所前缀代码"),
-    is_index: bool = Query(default=False, description="是否为指数"),
-    period: str = Query(default="day", description="K线周期: day / week / month"),
-    days: int = Query(default=90, ge=20, le=240, description="返回K线根数"),
-) -> dict[str, Any]:
-    """客户看盘终端高速多周期K线（日K/周K/月K）+ MA5/10/20/60 + 短长微三维白盒诊断（零 AI 成本）。"""
-    from .services.client_kline_service import get_client_kline
-
-    try:
-        return get_client_kline(symbol=symbol, is_index=is_index, days=days, period=period)
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"加载多周期K线失败：{exc}") from exc
-
-
-@app.get("/api/client/panorama")
-def api_client_panorama(
-    force: bool = Query(default=False, description="强制刷新宏观、外盘、宽基ETF与同花顺产业全景"),
-) -> dict[str, Any]:
-    """宏观罗盘 × 全球外盘 × 宽基ETF长线资金 × 同花顺一/二级产业全景（对客只读、零 AI 成本）。"""
-    from .services.client_panorama_service import get_client_panorama
-
-    try:
-        return get_client_panorama(force=force)
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"加载全维度全景指挥台失败：{exc}") from exc
-
-
-@app.get("/api/client/screener")
-def api_client_screener(
-    preset: str = Query(default="", description="预设策略: main_up / limit_surge / pullback / high_turnover / turnover_top"),
-    keyword: str = Query(default="", description="代码或股票简称模糊过滤"),
-    board: str = Query(default="all", description="板块过滤: all / main / cyb / kcb / bse"),
-    min_pct: float | None = Query(default=None, description="最小涨跌幅(%)"),
-    max_pct: float | None = Query(default=None, description="最大涨跌幅(%)"),
-    min_amount_yi: float | None = Query(default=None, ge=0, description="最小成交额(亿元)"),
-    min_turnover: float | None = Query(default=None, ge=0, description="最小换手率(%)"),
-    min_amp: float | None = Query(default=None, ge=0, description="最小振幅(%)"),
-    exclude_st: bool = Query(default=True, description="是否排除 ST/退市股"),
-    sort_by: str = Query(default="amount_yi", description="排序字段: amount_yi / pct / turnover / amplitude_pct / vol_ratio"),
-    limit: int = Query(default=30, ge=1, le=80),
-) -> dict[str, Any]:
-    """客户看盘端实时异动选股筛选接口（零 AI 消耗、全只读、多源容错）。"""
-    from .services.client_screener_service import screen_a_share_stocks
-
-    return screen_a_share_stocks(
-        preset=preset,
-        keyword=keyword,
-        board=board,
-        min_pct=min_pct,
-        max_pct=max_pct,
-        min_amount_yi=min_amount_yi,
-        min_turnover=min_turnover,
-        min_amp=min_amp,
-        exclude_st=exclude_st,
-        sort_by=sort_by,
-        limit=limit,
-    )
 
 
 @app.get("/api/client/telemetry")
@@ -435,6 +346,103 @@ def api_post_client_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
         dwell_sec=int(body.get("dwell_sec") or 0),
         watchlist_count=body.get("watchlist_count") if isinstance(body.get("watchlist_count"), int) else None,
         alert_count=int(body.get("alert_count") or 1),
+    )
+
+
+@app.get("/api/client/tape-radar")
+def api_client_tape_radar(
+    date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
+    force: bool = Query(default=False, description="强制刷新盘口情绪周期与异动雷达"),
+) -> dict[str, Any]:
+    """开盘啦/同花顺/东财级看盘情绪周期、连板梯队、主力净流入与盘口异动雷达（对客只读）。"""
+    from .services.tape_radar_service import get_tape_sentiment_radar
+    try:
+        return get_tape_sentiment_radar(date_str=date, force=force)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"加载看盘情绪雷达失败：{exc}") from exc
+
+
+@app.get("/api/client/smart-money")
+def api_client_smart_money(
+    date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
+) -> dict[str, Any]:
+    """四路聪明钱（国家队宽基ETF + 龙虎榜机构/游资 + 两融杠杆 + 宏观ERP与行业主线）本地共振视图（零外网）。"""
+    from .services.tape_radar_service import build_smart_money_resonance
+    try:
+        return build_smart_money_resonance(date_str=date)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"加载聪明钱共振雷达失败：{exc}") from exc
+
+
+@app.get("/api/client/continuity-brief")
+def api_client_continuity_brief(
+    date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
+    force: bool = Query(default=False, description="强制刷新"),
+) -> dict[str, Any]:
+    """对客人话三句话速览 + 近 5 日观点连续性追踪轴（对客只读、零 AI 成本）。"""
+    from .services.client_continuity_service import get_client_continuity_brief
+    try:
+        return get_client_continuity_brief(date_str=date, force=force)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"加载对客观点连续性简报失败：{exc}") from exc
+
+
+@app.get("/api/client/kline")
+def api_client_kline(
+    symbol: str = Query(..., description="6位代码或带交易所前缀代码"),
+    is_index: bool = Query(default=False, description="是否为指数"),
+    period: Literal["day", "week", "month"] = Query(default="day", description="K线周期: day / week / month"),
+    days: int = Query(default=90, ge=20, le=240, description="返回K线根数"),
+) -> dict[str, Any]:
+    """客户看盘终端高速多周期K线（日K/周K/月K）+ MA5/10/20/60 + 短长微三维白盒诊断（零 AI 成本）。"""
+    from .services.client_kline_service import get_client_kline
+    try:
+        return get_client_kline(symbol=symbol, is_index=is_index, days=days, period=period)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"加载多周期K线失败：{exc}") from exc
+
+
+@app.get("/api/client/panorama")
+def api_client_panorama(
+    force: bool = Query(default=False, description="强制刷新宏观、外盘、宽基ETF与同花顺产业全景"),
+) -> dict[str, Any]:
+    """宏观罗盘 × 全球外盘 × 宽基ETF长线资金 × 同花顺一/二级产业全景（对客只读、零 AI 成本）。"""
+    from .services.client_panorama_service import get_client_panorama
+    try:
+        return get_client_panorama(force=force)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"加载全维度全景指挥台失败：{exc}") from exc
+
+
+@app.get("/api/client/screener")
+def api_client_screener(
+    preset: str = Query(default="", description="预设策略: main_up / limit_surge / pullback / high_turnover / turnover_top"),
+    keyword: str = Query(default="", description="代码或股票简称模糊过滤"),
+    board: str = Query(default="all", description="板块过滤: all / main / cyb / kcb / bse"),
+    min_pct: float | None = Query(default=None, description="最小涨跌幅(%)"),
+    max_pct: float | None = Query(default=None, description="最大涨跌幅(%)"),
+    min_amount_yi: float | None = Query(default=None, ge=0, description="最小成交额(亿元)"),
+    min_turnover: float | None = Query(default=None, ge=0, description="最小换手率(%)"),
+    min_amp: float | None = Query(default=None, ge=0, description="最小振幅(%)"),
+    exclude_st: bool = Query(default=True, description="是否排除 ST/退市股"),
+    sort_by: str = Query(default="amount_yi", description="排序字段: amount_yi / pct / turnover / amplitude_pct / vol_ratio"),
+    limit: int = Query(default=30, ge=1, le=80),
+) -> dict[str, Any]:
+    """客户看盘端实时异动选股筛选接口（零 AI 消耗、全只读、多源容错）。"""
+    from .services.client_screener_service import screen_a_share_stocks
+
+    return screen_a_share_stocks(
+        preset=preset,
+        keyword=keyword,
+        board=board,
+        min_pct=min_pct,
+        max_pct=max_pct,
+        min_amount_yi=min_amount_yi,
+        min_turnover=min_turnover,
+        min_amp=min_amp,
+        exclude_st=exclude_st,
+        sort_by=sort_by,
+        limit=limit,
     )
 
 
@@ -527,6 +535,8 @@ def api_save_morning_scenarios(payload: dict[str, Any]) -> dict[str, Any]:
         watch_signals=payload.get("watch_signals"),
         source_mode="custom",
     )
+    from .services.advisor_playbook_service import learn_from_user_edit
+    learn_from_user_edit(today_str, "", payload.get("stage_verdict"), payload.get("key_variables"), payload.get("watch_signals"), phase="morning")
     return {"ok": True}
 
 
@@ -623,6 +633,8 @@ def api_save_intraday_scenarios(payload: dict[str, Any]) -> dict[str, Any]:
     curve_date = str(payload.get("date") or datetime.now().strftime("%Y-%m-%d"))
     saved = save_intraday_scenarios_override(curve_date, payload)
     sync_scenarios_to_memory(curve_date, saved)
+    from .services.advisor_playbook_service import learn_from_user_edit
+    learn_from_user_edit(curve_date, "", saved.get("stage_verdict"), saved.get("key_variables"), saved.get("watch_signals"), phase="intraday")
     return {"ok": True, "scenarios": saved}
 
 
@@ -650,7 +662,8 @@ def api_get_review(
     force: bool = Query(default=False, description="是否强制重新拉取计算"),
 ) -> Response:
     try:
-        data = build_market_review_data(target_date=date, force=force)
+        from .services.tiger_card import present
+        data = present(build_market_review_data(target_date=date, force=force))
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         etag = '"' + hashlib.blake2b(raw, digest_size=12).hexdigest() + '"'
         if not force and request.headers.get("if-none-match") == etag:
@@ -748,6 +761,24 @@ def api_periodic_refresh_status() -> dict[str, Any]:
     return get_periodic_refresh_status()
 
 
+@app.post("/api/periodic-reports/propose-brief")
+def api_propose_periodic_brief(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.periodic_report_service import propose_periodic_research_brief
+
+    p = payload or {}
+    try:
+        return propose_periodic_research_brief(
+            granularity=str(p.get("granularity") or "weekly"),
+            end_date=p.get("end_date"),
+            custom_focus=str(p.get("custom_focus") or ""),
+            advisor_thesis=str(p.get("advisor_thesis") or ""),
+        )
+    except llm.LLMError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"AI 拟定研究大纲与假说失败：{e}") from e
+
+
 @app.post("/api/periodic-reports/ai")
 def api_generate_periodic_ai_report(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     from .services.periodic_report_service import generate_periodic_ai_report
@@ -760,6 +791,7 @@ def api_generate_periodic_ai_report(payload: dict[str, Any] | None = None) -> di
             custom_focus=str(p.get("custom_focus") or ""),
             advisor_thesis=str(p.get("advisor_thesis") or ""),
             force=bool(p.get("force", False)),
+            confirmed_brief=p.get("confirmed_brief") if isinstance(p.get("confirmed_brief"), dict) else None,
         )
     except llm.LLMError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -779,6 +811,7 @@ def api_stream_periodic_ai_report(payload: dict[str, Any] | None = None):
             custom_focus=str(p.get("custom_focus") or ""),
             advisor_thesis=str(p.get("advisor_thesis") or ""),
             force=bool(p.get("force", False)),
+            confirmed_brief=p.get("confirmed_brief") if isinstance(p.get("confirmed_brief"), dict) else None,
         )
         return StreamingResponse(
             gen,
@@ -948,16 +981,364 @@ def api_save_review_config(payload: dict[str, Any]) -> dict[str, Any]:
 
 @app.put("/api/review/scenarios")
 def api_save_review_scenarios(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.advisor_playbook_service import learn_from_user_edit
+
     date_str = str(payload.get("date") or datetime.now().strftime("%Y-%m-%d")).strip()
+    headline = str(payload.get("headline") or "").strip()
+    stage_verdict = str(payload.get("stage_verdict") or payload.get("interpretation") or "")
+    key_variables = str(payload.get("key_variables") or "")
+    watch_signals = payload.get("watch_signals")
     record_review_scenarios(
         trade_date=date_str,
-        stage_verdict=str(payload.get("stage_verdict") or payload.get("interpretation") or ""),
-        key_variables=str(payload.get("key_variables") or ""),
-        watch_signals=payload.get("watch_signals"),
+        headline=headline,
+        stage_verdict=stage_verdict,
+        key_variables=key_variables,
+        watch_signals=watch_signals,
         source_mode="custom",
     )
+    learned = None
+    try:
+        sigs_list = (
+            [str(x).strip() for x in watch_signals if str(x or "").strip()]
+            if isinstance(watch_signals, list)
+            else []
+        )
+        learned = learn_from_user_edit(
+            date_str=date_str,
+            final_headline=headline,
+            final_verdict=stage_verdict,
+            final_vars=key_variables,
+            final_sigs=sigs_list,
+        )
+    except Exception:
+        pass
     invalidate_review_cache(date_str)
-    return {"ok": True}
+    return {"ok": True, "learned": bool(learned)}
+
+
+@app.get("/api/dakang")
+def dakang_read(day: str, phase: str, at: str = ""):
+    from .services.dakang import edition, approved
+    try:
+        return dict(**edition(day, phase, at), prior=approved(day, phase, at))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/dakang/timeline")
+def api_get_dakang_timeline(
+    request: Request,
+    date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
+    force: bool = Query(default=False, description="强制重新预生成当日全时段成品"),
+) -> Response:
+    from .services.snapshot_precompute_service import get_daily_story_timeline
+    try:
+        _, etag, raw_bytes = get_daily_story_timeline(date_str=date, force=force)
+        if not force and request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        return Response(
+            content=raw_bytes,
+            media_type="application/json; charset=utf-8",
+            headers={"ETag": etag, "Cache-Control": "no-cache"},
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"加载今日主线失败：{exc}") from exc
+
+
+@app.post("/api/dakang/timeline/pregenerate")
+def api_pregenerate_dakang_slot(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.snapshot_precompute_service import pregenerate_phase_artifact
+    phase = str(payload.get("phase") or "review")
+    date_str = payload.get("date")
+    at_hhmm = str(payload.get("at") or "")
+    director_note = str(payload.get("director_note") or "").strip()
+    try:
+        pack = pregenerate_phase_artifact(
+            phase=phase,
+            date_str=date_str,
+            at_hhmm=at_hhmm,
+            force=True,
+            director_note=director_note,
+        )
+        return {"ok": True, "pack": pack}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"时段预生成失败：{exc}") from exc
+
+
+@app.post("/api/dakang/director-rewrite")
+def api_dakang_director_rewrite(payload: dict[str, Any]) -> dict[str, Any]:
+    """主理人『导演批注』模式：输入半句核心直觉，复用本地最新事实快照 3 秒重写当前幕 A/B 双稿。"""
+    from .services.snapshot_precompute_service import pregenerate_phase_artifact
+    phase = str(payload.get("phase") or "review")
+    date_str = payload.get("date")
+    at_hhmm = str(payload.get("at") or "")
+    director_note = str(payload.get("director_note") or "").strip()
+    if not director_note:
+        raise HTTPException(400, "请输入一句话导演批注")
+    try:
+        pack = pregenerate_phase_artifact(
+            phase=phase,
+            date_str=date_str,
+            at_hhmm=at_hhmm,
+            force=False,
+            director_note=director_note,
+        )
+        return {"ok": True, "pack": pack}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"导演批注重写失败：{exc}") from exc
+
+
+@app.get("/api/dakang/stance")
+def api_get_dakang_stance_and_memory() -> dict[str, Any]:
+    from .services.unified_memory_service import get_memory_overview
+    return {"ok": True, **get_memory_overview()}
+
+
+@app.get("/api/dakang/cognition")
+def api_dakang_cognition() -> dict[str, Any]:
+    from .services.view_cognition_service import get_cognition_overview
+    return {"ok": True, **get_cognition_overview()}
+
+
+@app.get("/api/dakang/weekly-learning")
+def api_dakang_weekly_learning() -> dict[str, Any]:
+    from .services.view_weekly_report_service import list_weekly_learning_reports
+    return {"ok": True, **list_weekly_learning_reports(ensure_latest=True)}
+
+
+@app.post("/api/dakang/weekly-learning/generate")
+def api_dakang_weekly_learning_generate(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.view_weekly_report_service import build_weekly_learning_report
+    as_of = str((payload or {}).get("as_of") or "").strip() or None
+    rep = build_weekly_learning_report(as_of=as_of, persist=True)
+    return {"ok": True, "report": rep}
+
+
+@app.get("/api/dakang/disagreements")
+def api_dakang_disagreements() -> dict[str, Any]:
+    from .services.view_debate_service import disagreement_summary
+    return {"ok": True, **disagreement_summary()}
+
+
+@app.put("/api/dakang/cond-tree")
+def api_dakang_cond_tree(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.view_cognition_service import save_tree
+    try:
+        return {"ok": True, "tree": save_tree(payload)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/dakang/evolution")
+def api_dakang_evolution(limit: int = 30) -> dict[str, Any]:
+    from .services.stance_evolution_service import get_evolution_overview
+    return {"ok": True, **get_evolution_overview(limit=max(1, min(limit, 100)))}
+
+
+@app.put("/api/dakang/stance")
+def api_update_dakang_stance(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.unified_memory_service import save_stance_params
+    updated = save_stance_params(payload)
+    return {"ok": True, "stance_params": updated}
+
+
+@app.post("/api/dakang/stance/suggestions/{suggestion_id}")
+def api_resolve_dakang_stance_suggestion(suggestion_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.unified_memory_service import resolve_stance_suggestion
+    accept = bool((payload or {}).get("accept", True))
+    return resolve_stance_suggestion(suggestion_id, accept=accept)
+
+
+@app.post("/api/dakang/rewrite-sentence")
+def api_dakang_rewrite_sentence(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.dakang_card_engine import rewrite_single_sentence
+    try:
+        return rewrite_single_sentence(
+            phase=str(payload.get("phase") or "review"),
+            date_str=str(payload.get("date") or ""),
+            headline=str(payload.get("headline") or ""),
+            sentences=list(payload.get("sentences") or []),
+            sentence_index=int(payload.get("sentence_index", 0)),
+            instruction=str(payload.get("instruction") or "更干脆利落，去AI套话"),
+            anchors=payload.get("anchors") or {},
+        )
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/dakang/learn-confirm")
+def api_dakang_learn_confirm(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.unified_memory_service import record_edit_and_learn_triple
+    from .services.dakang_card_engine import build_four_delivery_formats, render_dakang_card_svg, DEFAULT_RISK_FOOTER
+    date_str = str(payload.get("date") or "")
+    phase = str(payload.get("phase") or "review")
+    regime_key = str(payload.get("regime_key") or "oscillation_shrink_bottom")
+    final_hl = str(payload.get("final_headline") or "").strip()
+    final_body = str(payload.get("final_body") or "").strip()
+    if not date_str or not final_hl or not final_body:
+        raise HTTPException(400, "缺少日期、标题或正文")
+
+    res = record_edit_and_learn_triple(
+        date_str=date_str,
+        phase=phase,
+        regime_key=regime_key,
+        before_headline=str(payload.get("before_headline") or final_hl),
+        before_body=str(payload.get("before_body") or final_body),
+        final_headline=final_hl,
+        final_body=final_body,
+        chosen_variant=str(payload.get("chosen_variant") or ""),
+    )
+    try:
+        from .services.snapshot_precompute_service import save_confirmed_card_to_timeline
+        save_confirmed_card_to_timeline(
+            date_str=date_str,
+            phase=phase,
+            headline=final_hl,
+            body=final_body,
+            at_hhmm=str(payload.get("at") or ""),
+        )
+    except Exception:
+        pass
+    author = str(payload.get("author_tag") or "dakang")
+    header_meta = str(payload.get("header_meta") or f"盘后观察 · {date_str}")
+    metrics = list(payload.get("metrics") or [])
+    catalyst = str(payload.get("catalyst") or "")
+    style = str(payload.get("style") or "classic")
+    card_obj = {
+        "author_tag": author,
+        "header_meta": header_meta,
+        "headline": final_hl,
+        "body": final_body,
+        "metrics": metrics,
+        "catalyst": catalyst,
+        "footer": DEFAULT_RISK_FOOTER,
+    }
+    svg = render_dakang_card_svg(card_obj, style=style)
+    formats = build_four_delivery_formats(
+        author=author,
+        header_meta=header_meta,
+        headline=final_hl,
+        body=final_body,
+        metrics=metrics,
+        catalyst=catalyst,
+        footer=DEFAULT_RISK_FOOTER,
+    )
+    return {"ok": True, "svg": svg, "formats": formats, **res}
+
+
+@app.post("/api/dakang/render-svg")
+def api_dakang_render_svg(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.dakang_card_engine import render_dakang_card_svg, build_four_delivery_formats, DEFAULT_RISK_FOOTER
+    style = str(payload.get("style") or "classic")
+    card_obj = {
+        "author_tag": str(payload.get("author_tag") or "dakang"),
+        "header_meta": str(payload.get("header_meta") or ""),
+        "headline": str(payload.get("headline") or ""),
+        "body": str(payload.get("body") or ""),
+        "metrics": list(payload.get("metrics") or []),
+        "catalyst": str(payload.get("catalyst") or ""),
+        "footer": str(payload.get("footer") or DEFAULT_RISK_FOOTER),
+    }
+    return {
+        "ok": True,
+        "svg": render_dakang_card_svg(card_obj, style=style),
+        "formats": build_four_delivery_formats(
+            author=card_obj["author_tag"],
+            header_meta=card_obj["header_meta"],
+            headline=card_obj["headline"],
+            body=card_obj["body"],
+            metrics=card_obj["metrics"],
+            catalyst=card_obj["catalyst"],
+            footer=card_obj["footer"],
+        ),
+    }
+
+
+@app.post("/api/dakang/share")
+def api_create_dakang_share(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.dakang_card_engine import create_tracked_share_link
+    res = create_tracked_share_link(
+        phase=str(payload.get("phase") or "review"),
+        date_str=str(payload.get("date") or ""),
+        card=payload.get("card") or {},
+        style=str(payload.get("style") or "classic"),
+        channel_tag=str(payload.get("channel_tag") or "微信私聊"),
+    )
+    return {"ok": True, **res}
+
+
+@app.get("/api/dakang/shares")
+def api_list_dakang_shares() -> dict[str, Any]:
+    from .services.dakang_card_engine import list_share_tracking_stats
+    return {"ok": True, "items": list_share_tracking_stats()}
+
+
+@app.post("/api/dakang/share/{share_id}/event")
+async def api_record_dakang_share_event(share_id: str, request: Request) -> dict[str, Any]:
+    from .services.dakang_card_engine import record_share_event
+    try:
+        raw = await request.body()
+        body = json.loads(raw.decode("utf-8")) if raw else {}
+    except Exception:
+        body = {}
+    ev = str(body.get("event") or "open")
+    dwell = int(body.get("dwell_sec") or 0)
+    rec = record_share_event(share_id, event_type=ev, dwell_sec=dwell)
+    return {"ok": rec is not None}
+
+
+@app.get("/s/{share_id}")
+def serve_dakang_tracked_share_h5(share_id: str) -> Response:
+    from .services.dakang_card_engine import render_tracked_share_html
+    html_str = render_tracked_share_html(share_id)
+    if not html_str:
+        raise HTTPException(404, "分享卡片不存在或已过期")
+    return Response(content=html_str, media_type="text/html; charset=utf-8")
+
+
+@app.post("/api/dakang/{action}")
+def dakang_write(action: Literal["confirm","edit"], payload: dict[str, Any]):
+    from .services.dakang import confirm, edit
+    try:
+        return (confirm if action == "confirm" else edit)(payload)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/review/playbook")
+def api_get_review_playbook() -> dict[str, Any]:
+    from .services.tiger_memory import memory_center
+    from .services.advisor_playbook_service import get_advisor_playbook, list_learned_memories
+
+    return {
+        "ok": True,
+        "center": memory_center(),
+        "playbook": get_advisor_playbook(),
+        "memories": list_learned_memories(),
+    }
+
+
+@app.put("/api/review/playbook")
+def api_save_review_playbook(payload: dict[str, Any]) -> dict[str, Any]:
+    from .services.advisor_playbook_service import list_learned_memories, save_advisor_playbook
+
+    if "notes" in payload:
+        from .services.tiger_memory import save_notes
+        save_notes(payload["notes"])
+    pb = save_advisor_playbook(payload or {})
+    return {
+        "ok": True,
+        "playbook": pb,
+        "memories": list_learned_memories(),
+    }
+
+
+@app.delete("/api/review/playbook/memory/{mem_id}")
+def api_delete_review_playbook_memory(mem_id: int) -> dict[str, Any]:
+    from .services.advisor_playbook_service import delete_learned_memory
+
+    items = delete_learned_memory(mem_id)
+    return {"ok": True, "memories": items}
 
 
 @app.post("/api/review/scenarios/ai")
@@ -971,7 +1352,7 @@ def api_generate_review_scenarios_ai(payload: dict[str, Any]) -> dict[str, Any]:
     except llm.LLMError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"AI 生成盘后三态路标失败：{e}") from e
+        raise HTTPException(status_code=500, detail=f"AI 生成盘后定调失败：{e}") from e
 
 
 @app.post("/api/review/catalysts/refresh")
@@ -983,7 +1364,9 @@ def api_refresh_review_catalysts(payload: dict[str, Any] | None = None) -> dict[
         breadth = rev.get("breadth") or {}
         sentiment = rev.get("sentiment") or {}
         etf_sum = rev.get("etf_flow_summary") or {}
+        from .services.tiger_research import research
         market_stats_ctx = {
+            "research": research(rev),
             "total_turnover_yi": rev.get("total_turnover_yi"),
             "turnover_diff_yi": rev.get("turnover_diff_yi"),
             "turnover_diff_pct": rev.get("turnover_diff_pct"),
@@ -1126,6 +1509,55 @@ def api_get_macro_etf_flow(
         raise HTTPException(status_code=500, detail=f"加载宽基 ETF 份额资金观察失败：{e}") from e
 
 
+# ---------- ETF 资产热度表与多因子轮动回测 ----------
+@app.get("/api/etf-heat")
+def api_get_etf_heat(
+    lookback_days: int = Query(default=20, ge=10, le=40, description="热度计算与动量周期(天)"),
+    window: str = Query(default="1y", description="回测窗口: 1y / 3y"),
+    mode: str = Query(default="top2_defense", description="轮动模式: top1 / top2 / top2_defense"),
+    fee_bps: float = Query(default=3.0, ge=0.0, le=50.0, description="单边佣金(万分之几，3=万3，0.5=万0.5)"),
+    min_fee_yuan: float = Query(default=5.0, ge=0.0, le=50.0, description="单笔最低起收(元，默认5元，优惠0.2元)"),
+    capital_wan: float = Query(default=10.0, ge=1.0, le=10000.0, description="模拟本金(万元，用于精确计算最低起收)"),
+    rebalance_days: int = Query(default=1, ge=1, le=20, description="调仓检查频率(交易日)"),
+    force: bool = Query(default=False, description="强制刷新底层行情缓存"),
+) -> dict[str, Any]:
+    from .services.etf_heat_service import get_etf_heat_workspace
+
+    try:
+        return get_etf_heat_workspace(
+            lookback_days=lookback_days,
+            window=window,
+            mode=mode,
+            fee_bps=fee_bps,
+            min_fee_yuan=min_fee_yuan,
+            capital_wan=capital_wan,
+            rebalance_days=rebalance_days,
+            force=force,
+        )
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"加载 ETF 资产热度表失败：{e}") from e
+
+
+@app.post("/api/etf-heat/backtest")
+def api_post_etf_heat_backtest(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.etf_heat_service import get_etf_heat_workspace
+
+    p = payload or {}
+    try:
+        return get_etf_heat_workspace(
+            lookback_days=int(p.get("lookback_days", 20)),
+            window=str(p.get("window") or "1y"),
+            mode=str(p.get("mode") or "top2_defense"),
+            fee_bps=float(p.get("fee_bps", 3.0)),
+            min_fee_yuan=float(p.get("min_fee_yuan", 5.0)),
+            capital_wan=float(p.get("capital_wan", 10.0)),
+            rebalance_days=int(p.get("rebalance_days", 1)),
+            force=bool(p.get("force", False)),
+        )
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"执行 ETF 轮动回测失败：{e}") from e
+
+
 # ---------- 下一级：快讯催化池 ----------
 @app.get("/api/news")
 def api_get_news(
@@ -1195,6 +1627,10 @@ def api_generate_news_brief(payload: AIRequestPayload) -> dict[str, Any]:
 
 
 # ---------- 系统设置与运行监控 ----------
+from .services.ai_settings import router as ai_settings_router
+app.include_router(ai_settings_router)
+
+
 @app.get("/api/settings/llm")
 def api_get_llm_settings() -> dict[str, Any]:
     return {
@@ -1570,6 +2006,13 @@ def api_get_review_verification_ledger(days: int = Query(default=30, ge=5, le=60
     return build_verification_ledger(days=days)
 
 
+@app.get("/api/ledger/scorecard")
+def api_get_ledger_scorecard(days: int = Query(default=30, ge=5, le=90)) -> dict[str, Any]:
+    from .services.ledger_scorecard_service import compute_ledger_scorecard
+
+    return compute_ledger_scorecard(days=days)
+
+
 # ---------- 投研逻辑假设与硬性证伪账本 ----------
 @app.get("/api/theses")
 def api_list_theses(with_quotes: bool = Query(default=True)) -> dict[str, Any]:
@@ -1605,18 +2048,37 @@ def api_delete_thesis(code: str) -> dict[str, Any]:
     return {"ok": delete_thesis(code)}
 
 
-# ---------- 跨市场每周打新监控雷达（A股新股 + 可转债 + 港股） ----------
+# ---------- A股每周打新监控与对客转化雷达（沪深新股 + 北交所 + 可转债） ----------
 @app.get("/api/ipo-radar")
 def api_get_ipo_radar(
     week_offset: int | None = Query(default=None, description="0=本周，1=下周，默认周末自动预览下周"),
     force: bool = Query(default=False, description="是否跳过缓存强制刷新实盘数据"),
+    bse_budget_wan: float = Query(default=100.0, ge=1.0, le=50000.0, description="北交所打新可用现金测算基数（万元）"),
 ) -> dict[str, Any]:
     from .services.ipo_radar_service import get_ipo_radar_workspace
 
     try:
-        return get_ipo_radar_workspace(week_offset=week_offset, force=force)
+        return get_ipo_radar_workspace(
+            week_offset=week_offset,
+            force=force,
+            bse_budget_wan=bse_budget_wan,
+        )
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"加载打新雷达失败：{e}") from e
+
+
+@app.post("/api/ipo-radar/bse-calculator")
+def api_ipo_radar_bse_calculator(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .services.ipo_radar_service import get_ipo_radar_workspace
+
+    p = payload or {}
+    budget_wan = float(p.get("budget_wan") or 100.0)
+    ws = get_ipo_radar_workspace(week_offset=p.get("week_offset"), force=False, bse_budget_wan=budget_wan)
+    return {
+        "ok": True,
+        "bse_cash_plan": ws.get("bse_cash_plan") or {},
+        "hnw_wechat_draft": (ws.get("tiered_wechat_drafts") or {}).get("hnw", ""),
+    }
 
 
 @app.put("/api/ipo-radar/config")
@@ -1634,7 +2096,12 @@ def api_ipo_radar_ai_digest(payload: dict[str, Any] | None = None) -> dict[str, 
         p = payload or {}
         week_offset = p.get("week_offset")
         custom_focus = str(p.get("custom_focus") or "")
-        return generate_ipo_weekly_ai_digest(week_offset=week_offset, custom_focus=custom_focus)
+        client_tier = str(p.get("client_tier") or "all")
+        return generate_ipo_weekly_ai_digest(
+            week_offset=week_offset,
+            custom_focus=custom_focus,
+            client_tier=client_tier,
+        )
     except llm.LLMError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:  # noqa: BLE001
@@ -1651,55 +2118,6 @@ def api_ipo_radar_send_push(payload: dict[str, Any] | None = None) -> dict[str, 
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=f"打新周报推送未成功：{res.get('dispatch')}")
     return res
-
-
-# ---------- ETF 资产热度表与多因子轮动回测 ----------
-@app.get("/api/etf-heat")
-def api_get_etf_heat(
-    lookback_days: int = Query(default=20, ge=10, le=40, description="动量/热度回看交易日（10–40）"),
-    window: str = Query(default="1y", description="回测窗口：1y / 3y"),
-    mode: str = Query(default="top2_defense", description="轮动模式：top1 / top2 / top2_defense"),
-    fee_bps: float = Query(default=3.0, ge=0.0, le=50.0, description="单边佣金(万分之几，默认3.0=万3)"),
-    min_fee_yuan: float = Query(default=5.0, ge=0.0, le=50.0, description="单笔最低起收佣金(元，默认5.0)"),
-    capital_wan: float = Query(default=10.0, ge=1.0, le=10000.0, description="模拟投入本金(万元，默认10.0)"),
-    rebalance_days: int = Query(default=1, ge=1, le=20, description="调仓检查间隔(交易日)"),
-    force: bool = Query(default=False, description="是否跳过缓存强制刷新实盘行情"),
-) -> dict[str, Any]:
-    from .services.etf_heat_service import get_etf_heat_workspace
-
-    try:
-        return get_etf_heat_workspace(
-            lookback_days=lookback_days,
-            window=window,
-            mode=mode,
-            fee_bps=fee_bps,
-            min_fee_yuan=min_fee_yuan,
-            capital_wan=capital_wan,
-            rebalance_days=rebalance_days,
-            force=force,
-        )
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"加载 ETF 资产热度表失败：{e}") from e
-
-
-@app.post("/api/etf-heat/backtest")
-def api_post_etf_heat_backtest(payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    from .services.etf_heat_service import get_etf_heat_workspace
-
-    p = payload or {}
-    try:
-        return get_etf_heat_workspace(
-            lookback_days=int(p.get("lookback_days", 20)),
-            window=str(p.get("window", "1y")),
-            mode=str(p.get("mode", "top2_defense")),
-            fee_bps=float(p.get("fee_bps", 3.0)),
-            min_fee_yuan=float(p.get("min_fee_yuan", 5.0)),
-            capital_wan=float(p.get("capital_wan", 10.0)),
-            rebalance_days=int(p.get("rebalance_days", 1)),
-            force=bool(p.get("force", False)),
-        )
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"ETF 资产热度回测计算失败：{e}") from e
 
 
 # ---------- 知行合一 · 公开模拟盘 ----------
@@ -1750,6 +2168,290 @@ def api_sim_portfolio_reset(payload: dict[str, Any] | None = None) -> dict[str, 
         return reset_sim_account(payload)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+# ---------- 统一研究底座 Phase 1 ----------
+def _research_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, research_base_service.ResearchValidationError):
+        return HTTPException(status_code=400, detail=str(exc))
+    return HTTPException(status_code=500, detail=f"研究底座操作失败：{exc}")
+
+
+@app.get("/api/research/overview")
+def api_research_overview() -> dict[str, Any]:
+    return research_base_service.get_overview()
+
+
+@app.get("/api/research/sources")
+def api_research_sources(
+    domain: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    return {"ok": True, "items": research_base_service.list_sources(domain=domain, status=status, limit=limit)}
+
+
+@app.post("/api/research/sources")
+def api_register_research_source(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "source": research_base_service.register_source(payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/sources/{source_id}")
+def api_get_research_source(source_id: int) -> dict[str, Any]:
+    try:
+        return {"ok": True, "source": research_base_service.get_source(source_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.patch("/api/research/sources/{source_id}")
+def api_update_research_source(source_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {
+            "ok": True,
+            "source": research_base_service.update_source_status(
+                source_id,
+                status=str((payload or {}).get("status") or ""),
+                error=str((payload or {}).get("error") or ""),
+            ),
+        }
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/documents")
+def api_research_documents(
+    source_id: int | None = Query(default=None, ge=1),
+    status: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    return {"ok": True, "items": research_base_service.list_documents(source_id=source_id, status=status, limit=limit)}
+
+
+@app.post("/api/research/documents")
+def api_save_research_document(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "document": research_base_service.save_document(payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/documents/{document_id}")
+def api_get_research_document(document_id: int) -> dict[str, Any]:
+    try:
+        return {"ok": True, "document": research_base_service.get_document(document_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/facts")
+def api_research_facts(
+    domain: str | None = Query(default=None),
+    indicator: str | None = Query(default=None),
+    fact_key: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "items": research_base_service.list_facts(
+            domain=domain,
+            indicator=indicator,
+            fact_key=fact_key,
+            status=status,
+            limit=limit,
+        ),
+    }
+
+
+@app.post("/api/research/facts")
+def api_record_research_fact(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "fact": research_base_service.record_fact(payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/facts/{fact_id}")
+def api_get_research_fact(fact_id: int) -> dict[str, Any]:
+    try:
+        return {"ok": True, "fact": research_base_service.get_fact(fact_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.post("/api/research/metrics")
+def api_record_research_metric(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "metric": research_base_service.record_metric(payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/events")
+def api_research_events(
+    event_type: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    return {"ok": True, "items": research_base_service.list_events(event_type=event_type, status=status, limit=limit)}
+
+
+@app.post("/api/research/events")
+def api_record_research_event(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "event": research_base_service.record_event(payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/events/{event_id}")
+def api_get_research_event(event_id: int) -> dict[str, Any]:
+    try:
+        return {"ok": True, "event": research_base_service.get_event(event_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/snapshots")
+def api_research_snapshots(
+    domain: str | None = Query(default=None),
+    sealed: bool | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    return {"ok": True, "items": research_base_service.list_snapshots(domain=domain, sealed=sealed, limit=limit)}
+
+
+@app.post("/api/research/snapshots")
+def api_create_research_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "snapshot": research_base_service.create_snapshot(payload or {}, seal=False)}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/snapshots/{snapshot_id}")
+def api_get_research_snapshot(snapshot_id: int) -> dict[str, Any]:
+    try:
+        return {"ok": True, "snapshot": research_base_service.get_snapshot(snapshot_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.post("/api/research/snapshots/{snapshot_id}/seal")
+def api_seal_research_snapshot(snapshot_id: int) -> dict[str, Any]:
+    try:
+        return {"ok": True, "snapshot": research_base_service.seal_snapshot(snapshot_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/tasks")
+def api_research_tasks(
+    report_type: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    return {"ok": True, "items": research_base_service.list_tasks(report_type=report_type, status=status, limit=limit)}
+
+
+@app.post("/api/research/tasks")
+def api_create_research_task(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "task": research_base_service.create_task(payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/tasks/{task_id}")
+def api_get_research_task(task_id: int) -> dict[str, Any]:
+    try:
+        return {"ok": True, "task": research_base_service.get_task(task_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.patch("/api/research/tasks/{task_id}")
+def api_update_research_task(task_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "task": research_base_service.update_task(task_id, payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/tasks/{task_id}/claims")
+def api_list_research_claims(task_id: int) -> dict[str, Any]:
+    try:
+        return {"ok": True, "items": research_base_service.list_claims(task_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.post("/api/research/tasks/{task_id}/claims")
+def api_create_research_claim(task_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "claim": research_base_service.create_claim(task_id, payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.get("/api/research/tasks/{task_id}/reports")
+def api_list_research_report_versions(task_id: int) -> dict[str, Any]:
+    try:
+        return {"ok": True, "items": research_base_service.list_report_versions(task_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.post("/api/research/tasks/{task_id}/reports")
+def api_create_research_report_version(task_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "report": research_base_service.create_report_version(task_id, payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.post("/api/research/reports/{report_id}/review")
+def api_review_research_report(report_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "report": research_base_service.review_report_version(report_id, payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.post("/api/research/reports/{report_id}/publish")
+def api_publish_research_report(report_id: int) -> dict[str, Any]:
+    try:
+        return {"ok": True, "report": research_base_service.publish_report_version(report_id)}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.post("/api/research/evidence")
+def api_link_research_evidence(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "evidence": research_base_service.link_evidence(payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.post("/api/research/ai-runs")
+def api_start_research_ai_run(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "run": research_base_service.start_ai_run(payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
+
+
+@app.post("/api/research/ai-runs/{run_id}/finish")
+def api_finish_research_ai_run(run_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "run": research_base_service.finish_ai_run(run_id, payload or {})}
+    except Exception as exc:  # noqa: BLE001
+        raise _research_error(exc) from exc
 
 
 # ---------- 前端静态产物托管（SPA 路由回退） ----------

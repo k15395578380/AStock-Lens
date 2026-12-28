@@ -424,7 +424,7 @@ def _collect_candidates(max_pool: int = 50) -> list[dict[str, Any]]:
 
 def _ai_curate_single_pass(candidates: list[dict[str, Any]], limit: int) -> list[dict[str, Any]] | None:
     """单次高精准 AI 精选+质检（替代旧版三岗串行），聚焦国内政策/美联储/增长与通胀指标。"""
-    if not candidates or not llm.available():
+    if not candidates or not llm.available("morning_news_editor"):
         return None
 
     pack = [
@@ -455,9 +455,9 @@ def _ai_curate_single_pass(candidates: list[dict[str, Any]], limit: int) -> list
             ],
             scene="morning_news_editor",
             temperature=0.1,
-            max_tokens=1400,
+            max_tokens=2000,
             expected_type=list,
-            read_timeout=40.0,
+            read_timeout=26.0,
         )
     except Exception as e:
         log.warning("盘前资讯 AI 精选降级至白盒规则排序: %s", e)
@@ -597,32 +597,16 @@ def get_curated_morning_news(limit: int = 30, force: bool = False) -> list[dict[
 
 
 def _batch_calibrate_sentiments(items: list[dict[str, Any]]) -> None:
-    """对未被主精选覆盖的候选项批量做上下文语义级 利好/中性/利空 校准。"""
-    if not items or not llm.available():
-        return
-    pack = [
-        {"id": it["id"], "title": it["headline"], "body": (it.get("raw_body") or it.get("detail") or "")[:160]}
-        for it in items[:25]
-    ]
-    sys_prompt = (
-        "你是A股宏观与产业分析师，请结合完整上下文（含否定词、宏观预期差、产业传导）判断每条资讯对A股相关板块或整体风险偏好的性质。\n"
-        "严格输出 JSON 数组：[{\"id\": 原整数id, \"sentiment\": \"利好\"|\"中性\"|\"利空\"}]，不要输出其他文字。"
-    )
-    try:
-        parsed, _ = llm.chat_json(
-            messages=[
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": json.dumps(pack, ensure_ascii=False, separators=(',', ':'))},
-            ],
-            scene="morning_sentiment_calibrate",
-            temperature=0.05,
-            expected_type=list,
-        )
-        if isinstance(parsed, list):
-            s_map = {int(x["id"]): str(x["sentiment"]).strip() for x in parsed if isinstance(x, dict) and x.get("id") is not None}
-            for it in items:
-                val = s_map.get(int(it["id"]))
-                if val in ("利好", "中性", "利空"):
-                    it["sentiment"] = val
-    except Exception as e:
-        log.debug("盘前补全资讯情绪校准跳过: %s", e)
+    """用本地确定性关键词白盒规则毫秒级校准情绪（0 Token、0 网络阻塞）。"""
+    from .news_service import NEG_KEYWORDS, POS_KEYWORDS
+
+    for it in items or []:
+        full = f"{it.get('headline') or ''} {it.get('raw_body') or it.get('detail') or ''}"
+        pos_n = sum(1 for w in POS_KEYWORDS if w in full)
+        neg_n = sum(1 for w in NEG_KEYWORDS if w in full)
+        if any(p in full for p in ("低于预期", "不及预期", "低于前值", "负增长")):
+            neg_n += 2
+        if any(p in full for p in ("风险解除", "消除风险", "未发现违规", "不减持", "终止减持")):
+            neg_n = max(0, neg_n - 1)
+            pos_n += 1
+        it["sentiment"] = "利好" if pos_n > neg_n else ("利空" if neg_n > pos_n else "中性")

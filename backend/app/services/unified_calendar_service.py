@@ -217,6 +217,15 @@ def _fetch_macro_baidu_events(days_ahead: int = 10) -> list[dict[str, Any]]:
         reg = str(ev.get("region") or "").strip()
         title = str(ev.get("event") or "").strip()
         is_cn = "中国" in reg
+        raw_imp = ev.get("importance")
+        if isinstance(raw_imp, int):
+            imp_int = raw_imp
+        elif str(raw_imp).strip() in ("高", "3", "★★★"):
+            imp_int = 3
+        elif str(raw_imp).strip() in ("低", "1", "★"):
+            imp_int = 1
+        else:
+            imp_int = 2
         out.append({
             "date": d_str,
             "weekday": wd,
@@ -224,7 +233,7 @@ def _fetch_macro_baidu_events(days_ahead: int = 10) -> list[dict[str, Any]]:
             "region": reg or "宏观",
             "category": "宏观数据",
             "event": title,
-            "importance": int(ev.get("importance") or 2),
+            "importance": imp_int,
             "relevance_score": score,
             "a_share_impact": (
                 "国内总量/金融数据直接影响内需、顺周期与宽基风险偏好"

@@ -177,7 +177,7 @@ export const MorningNewsPool: React.FC<MorningNewsPoolProps> = ({
                 <Input.TextArea
                   rows={4}
                   size="small"
-                  placeholder="直接粘贴整篇公众号早报（如老虎抢先报）、电话会纪要或研报长文，AI 自动去广告/个股代码/喊单口吻，智能拆分为多条合规资讯入池并提取盘前定调..."
+                  placeholder="直接粘贴整篇公众号早报、电话会纪要或研报长文，AI 自动去广告/个股代码/喊单口吻，智能拆分为多条合规资讯入池并提取盘前定调..."
                   value={longMemoText}
                   onChange={(e) => setLongMemoText(e.target.value)}
                 />

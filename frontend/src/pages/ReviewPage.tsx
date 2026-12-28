@@ -1,3 +1,4 @@
+import { ClientContinuityCard } from '../components/ClientContinuityCard';
 import React, { useEffect, useState } from 'react';
 import {
   Alert,
@@ -33,8 +34,10 @@ import { A_DOWN_COLOR, A_UP_COLOR, apiFetch, apiStreamPost, getCachedApi, pctCol
 import { EtfFlowPanel } from '../components/EtfFlowPanel';
 import { MultiChannelCopyDrawer } from '../components/MultiChannelCopyDrawer';
 import { StyleSampleActions } from '../components/StyleSampleActions';
+import { LedgerScorecardPanel } from '../components/LedgerScorecardPanel';
 import { VerificationLedgerPanel } from '../components/VerificationLedgerPanel';
 import { WatchdogBanner, WatchdogTag } from '../components/WatchdogBanner';
+import { useAccessMode } from '../utils/accessMode';
 import { copyTextWithComplianceCheck, exportCardElementToPng } from '../utils/cardExport';
 import { ReviewIndexPanel } from './review/ReviewIndexPanel';
 import { ReviewIndustryPanel } from './review/ReviewIndustryPanel';
@@ -48,6 +51,7 @@ import { FactTraceDrawer } from './review/FactTraceDrawer';
 const { Title, Text } = Typography;
 
 export const ReviewPage: React.FC = () => {
+  const { isClientView } = useAccessMode();
   const [loading, setLoading] = useState(true);
   const [aiLoading, setAiLoading] = useState(false);
   const [exportingImg, setExportingImg] = useState(false);
@@ -59,7 +63,7 @@ export const ReviewPage: React.FC = () => {
   const [rightSubTab, setRightSubTab] = useState<string>('card');
 
   const [cardTitle, setCardTitle] = useState<string>('盘后大盘复盘');
-  const [authorTag, setAuthorTag] = useState<string>('@dakang');
+  const [authorTag, setAuthorTag] = useState<string>('dakang');
   const [savingCardCfg, setSavingCardCfg] = useState<boolean>(false);
   const [wechatDraft, setWechatDraft] = useState<string>('');
   const [scenarioFocus, setScenarioFocus] = useState<string>('');
@@ -80,7 +84,12 @@ export const ReviewPage: React.FC = () => {
       .slice(0, 3);
   };
 
-  const applyReviewVerdictLocal = (verdict: string, vars: string, signalsInput: string | string[]) => {
+  const applyReviewVerdictLocal = (
+    verdict: string,
+    vars: string,
+    signalsInput: string | string[],
+    headline?: string,
+  ) => {
     const nextSigs = parseSignals(signalsInput);
     setData((prev: any) => {
       if (!prev?.client_card) return prev;
@@ -89,6 +98,7 @@ export const ReviewPage: React.FC = () => {
         ...prev,
         client_card: {
           ...cc,
+          headline: headline !== undefined ? headline : (cc.headline || ''),
           stage_verdict: verdict !== undefined ? verdict : (cc.stage_verdict || ''),
           key_variables: vars !== undefined ? vars : (cc.key_variables || ''),
           watch_signals: nextSigs.length > 0 ? nextSigs : (cc.watch_signals || []),
@@ -98,15 +108,16 @@ export const ReviewPage: React.FC = () => {
     setWechatDraft((prev) => {
       if (!prev) return prev;
       let next = prev;
-      if (verdict && /当前盘面定调：[^\n]*/.test(next)) {
+      if (headline !== undefined) next = next.replace(/^(【[^】]+】)[^\n]*/, (_, prefix) => prefix + headline);
+      if (verdict !== undefined && /当前盘面定调：[^\n]*/.test(next)) {
         next = next.replace(/当前盘面定调：[^\n]*/, `当前盘面定调：${verdict}`);
       }
-      if (vars && /核心变量：[^\n]*/.test(next)) {
+      if (vars !== undefined && /核心变量：[^\n]*/.test(next)) {
         next = next.replace(/核心变量：[^\n]*/, `核心变量：${vars}`);
       }
-      if (nextSigs.length > 0 && /次日关键观察与应对路标：\n[\s\S]*?(?=\n（以上基于)/.test(next)) {
+      if (nextSigs.length > 0 && /次日关键观察与应对路标：\n[\s\S]*?(?=\n(?!   •)|$)/.test(next)) {
         const formatted = nextSigs.map((s) => `   • ${s}`).join('\n');
-        next = next.replace(/(次日关键观察与应对路标：\n)[\s\S]*?(?=\n（以上基于)/, `$1${formatted}`);
+        next = next.replace(/(次日关键观察与应对路标：\n)[\s\S]*?(?=\n(?!   •)|$)/, `$1${formatted}`);
       }
       return next;
     });
@@ -130,7 +141,7 @@ export const ReviewPage: React.FC = () => {
     setData(res);
     if (!cfgLoadedRef.current && res?.card_config) {
       setCardTitle(res.card_config.card_title || '盘后大盘复盘');
-      setAuthorTag(res.card_config.author_tag || '@dakang');
+      setAuthorTag(res.card_config.author_tag || 'dakang');
       cfgLoadedRef.current = true;
     }
     const savedTitle = (!cfgLoadedRef.current && res?.card_config?.card_title) ? res.card_config.card_title : cardTitle;
@@ -245,7 +256,7 @@ export const ReviewPage: React.FC = () => {
         method: 'PUT',
         body: JSON.stringify({
           card_title: nextTitle.trim() || '盘后大盘复盘',
-          author_tag: nextAuthor.trim() || '@dakang',
+          author_tag: nextAuthor.trim() || 'dakang',
         }),
       });
       if (res?.config) {
@@ -269,23 +280,34 @@ export const ReviewPage: React.FC = () => {
     persistCardConfig(nextTitle, authorTag, false);
   };
 
-  const handleChangeReviewVerdict = (field: 'stage_verdict' | 'key_variables' | 'watch_signals', val: string) => {
+  const handleChangeReviewVerdict = (
+    field: 'headline' | 'stage_verdict' | 'key_variables' | 'watch_signals',
+    val: string,
+  ) => {
     const cc = data?.client_card || {};
+    const nextHeadline = field === 'headline' ? val : (cc.headline || '');
     const nextVerdict = field === 'stage_verdict' ? val : (cc.stage_verdict || '');
     const nextVars = field === 'key_variables' ? val : (cc.key_variables || '');
     const nextSigs = field === 'watch_signals' ? parseSignals(val) : (cc.watch_signals || []);
-    applyReviewVerdictLocal(nextVerdict, nextVars, nextSigs);
+    applyReviewVerdictLocal(nextVerdict, nextVars, nextSigs, nextHeadline);
     if (scenarioSaveTimerRef.current) window.clearTimeout(scenarioSaveTimerRef.current);
     scenarioSaveTimerRef.current = window.setTimeout(() => {
-      apiFetch('/api/review/scenarios', {
+      apiFetch<any>('/api/review/scenarios', {
         method: 'PUT',
         body: JSON.stringify({
           date: data?.date,
+          headline: nextHeadline,
           stage_verdict: nextVerdict,
           key_variables: nextVars,
           watch_signals: nextSigs,
         }),
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (res?.learned) {
+            message.info('已记录你的改稿思路到「看盘心法」学习记忆', 2);
+          }
+        })
+        .catch(() => message.error('改稿未保存，请重试'));
     }, 850);
   };
 
@@ -299,6 +321,7 @@ export const ReviewPage: React.FC = () => {
         body: JSON.stringify({
           date: data.date,
           custom_focus: scenarioFocus,
+          headline: cc.headline || '',
           stage_verdict: cc.stage_verdict || '',
           key_variables: cc.key_variables || '',
           watch_signals: cc.watch_signals || [],
@@ -308,8 +331,9 @@ export const ReviewPage: React.FC = () => {
         res.stage_verdict || '',
         res.key_variables || '',
         res.watch_signals || [],
+        res.headline || cc.headline || '',
       );
-      message.success(`已由 ${res.model || 'AI'} 生成阶段定调与次日观察信号并归档`);
+      message.success(`已由 ${res.model || 'AI'} 按你的看盘心法生成标题与盘面定调`);
     } catch (e: any) {
       message.warning(e.message || 'AI 生成盘后定调失败');
     } finally {
@@ -425,12 +449,12 @@ export const ReviewPage: React.FC = () => {
           <Col>
             <Space wrap align="center">
               <Title level={4} style={{ margin: 0 }}>
-                盘后大盘复盘与对客写作
+                {isClientView ? '盘后大盘复盘观察' : '盘后大盘复盘与对客写作'}
               </Title>
               <Tag color={data.market_status?.is_market_open ? 'processing' : 'default'}>
                 {data.market_status?.status_label || '收盘快照'}
               </Tag>
-              <WatchdogTag watchdog={data.watchdog} />
+              {!isClientView && <WatchdogTag watchdog={data.watchdog} />}
               <Text type="secondary" style={{ fontSize: 12.5 }}>
                 基准日：{data.date}（更新 {data.generated_at?.slice(11, 16) || '--'}）
               </Text>
@@ -449,41 +473,45 @@ export const ReviewPage: React.FC = () => {
                 }}
                 options={historyDates.map((d) => ({
                   value: d,
-                  label: `${d}${archivedMap[d] ? ' · 含AI' : ''}`,
+                  label: `${d}${!isClientView && archivedMap[d] ? ' · 含AI' : ''}`,
                 }))}
               />
               <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => loadReview(selectedDate, true)}>
                 刷新大盘数据
               </Button>
-              <FactTraceDrawer
-                factTrace={data.fact_trace || data.client_card?.fact_trace || []}
-                dateStr={data.date}
-                generatedAt={data.generated_at}
-                watchdog={data.watchdog}
-              />
-              <Button
-                size="small"
-                icon={<ThunderboltOutlined />}
-                disabled={!wechatDraft}
-                onClick={() => setMultiChannelOpen(true)}
-              >
-                三渠道去同质化改写
-              </Button>
-              <Button
-                size="small"
-                type="primary"
-                icon={<RobotOutlined />}
-                loading={aiLoading}
-                onClick={() => handleGenerateAI(true)}
-              >
-                {data.ai_report?.content ? '重新生成 AI 复盘' : '生成 AI 对客复盘'}
-              </Button>
+              {!isClientView && (
+                <>
+                  <FactTraceDrawer
+                    factTrace={data.fact_trace || data.client_card?.fact_trace || []}
+                    dateStr={data.date}
+                    generatedAt={data.generated_at}
+                    watchdog={data.watchdog}
+                  />
+                  <Button
+                    size="small"
+                    icon={<ThunderboltOutlined />}
+                    disabled={!wechatDraft}
+                    onClick={() => setMultiChannelOpen(true)}
+                  >
+                    三渠道去同质化改写
+                  </Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<RobotOutlined />}
+                    loading={aiLoading}
+                    onClick={() => handleGenerateAI(true)}
+                  >
+                    {data.ai_report?.content ? '重新生成 AI 复盘' : '生成 AI 对客复盘'}
+                  </Button>
+                </>
+              )}
             </Space>
           </Col>
         </Row>
       </Card>
 
-      {triggeredTheses.length > 0 && (
+      {!isClientView && triggeredTheses.length > 0 && (
         <Alert
           type="warning"
           showIcon
@@ -507,6 +535,8 @@ export const ReviewPage: React.FC = () => {
 
       <WatchdogBanner watchdog={data.watchdog} />
 
+      <ClientContinuityCard />
+
       {/* 二级导航 */}
       <Tabs
         activeKey={activeTab}
@@ -515,8 +545,143 @@ export const ReviewPage: React.FC = () => {
         items={[
           {
             key: 'main',
-            label: '📊 盘后大盘复盘 & 对客长卡',
-            children: (
+            label: isClientView ? '📊 盘后大盘全景观察' : '📊 盘后大盘复盘 & 对客长卡',
+            children: isClientView ? (
+              <Row gutter={[16, 16]} align="top">
+                <Col xs={24} lg={12}>
+                  <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                    <ReviewIndexPanel
+                      indices={data.indices || []}
+                      totalTurnoverYi={data.total_turnover_yi}
+                      prevTurnoverYi={data.prev_turnover_yi}
+                      diffYi={data.turnover_diff_yi}
+                      diffPct={data.turnover_diff_pct}
+                    />
+
+                    <Card size="small" title="② 市场情绪与涨跌停温度">
+                      <Row align="middle" gutter={8}>
+                        <Col span={10}>
+                          <ReactEChart option={gaugeOption} style={{ height: 155 }} />
+                        </Col>
+                        <Col span={14}>
+                          <Tag color="volcano" style={{ marginBottom: 6, whiteSpace: 'normal' }}>
+                            {sent.stage || '--'}
+                          </Tag>
+                          <div style={{ fontSize: 12.5, marginBottom: 4 }}>
+                            上涨 <b style={{ color: A_UP_COLOR }}>{breadth.up ?? 0}</b> 家 / 下跌{' '}
+                            <b style={{ color: A_DOWN_COLOR }}>{breadth.down ?? 0}</b> 家
+                          </div>
+                          <Progress
+                            percent={100}
+                            success={{ percent: upPct, strokeColor: A_UP_COLOR }}
+                            strokeColor={A_DOWN_COLOR}
+                            showInfo={false}
+                            size="small"
+                          />
+                          <Row gutter={[6, 6]} style={{ marginTop: 6 }}>
+                            <Col span={12}>
+                              <Statistic title="涨停 / 炸板 / 跌停" value={`${breadth.limit_up ?? 0} / ${breadth.broken ?? 0} / ${breadth.limit_down ?? 0}`} valueStyle={{ fontSize: 13.5 }} />
+                            </Col>
+                            <Col span={12}>
+                              <Statistic title="封板率 / 连板" value={`${breadth.seal_rate_pct ?? '--'}% / ${breadth.max_board ?? 1}板`} valueStyle={{ fontSize: 13.5 }} />
+                            </Col>
+                            <Col span={24}>
+                              <Statistic
+                                title="赚钱效应 · 昨涨停今溢价"
+                                value={breadth.prev_zt_premium_pct !== null && breadth.prev_zt_premium_pct !== undefined ? `${breadth.prev_zt_premium_pct > 0 ? '+' : ''}${breadth.prev_zt_premium_pct}%` : '--'}
+                                valueStyle={{ fontSize: 15, color: pctColor(breadth.prev_zt_premium_pct) }}
+                              />
+                            </Col>
+                          </Row>
+                        </Col>
+                      </Row>
+                      {data.signal_backtest?.available && (
+                        <div
+                          style={{
+                            marginTop: 10,
+                            padding: '8px 10px',
+                            borderRadius: 8,
+                            background: '#F8FAFC',
+                            border: '1px solid #E2E8F0',
+                            fontSize: 12,
+                            lineHeight: 1.6,
+                            color: '#334155',
+                          }}
+                        >
+                          <b style={{ color: '#0F172A' }}>
+                            📐 5年同温层真实胜率证据（{data.signal_backtest.bucket_label} · 历史 {data.signal_backtest.sample_days} 次）：
+                          </b>
+                          <div>
+                            沪指次日胜率 <b>{data.signal_backtest.sh_1d?.win_rate_pct ?? '--'}%</b>
+                            （较全样本基线 {data.signal_backtest.edge_1d_pct >= 0 ? `+${data.signal_backtest.edge_1d_pct}` : data.signal_backtest.edge_1d_pct}pct）｜
+                            3日胜率 <b>{data.signal_backtest.sh_3d?.win_rate_pct ?? '--'}%</b>（均值 {data.signal_backtest.sh_3d?.avg_return_pct > 0 ? `+${data.signal_backtest.sh_3d?.avg_return_pct}` : data.signal_backtest.sh_3d?.avg_return_pct}%）｜
+                            5日胜率 <b>{data.signal_backtest.sh_5d?.win_rate_pct ?? '--'}%</b>
+                          </div>
+                          {data.signal_backtest.vol_regime_note && (
+                            <div style={{ color: '#1D4ED8', marginTop: 2 }}>{data.signal_backtest.vol_regime_note}</div>
+                          )}
+                        </div>
+                      )}
+                    </Card>
+
+                    <ReviewIndustryPanel mainThemes={data.main_themes || []} topInds={data.industry_top || []} />
+                  </Space>
+                </Col>
+
+                <Col xs={24} lg={12}>
+                  <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                    {data.client_card?.stage_verdict && (
+                      <Card size="small" title="🎯 当日盘面核心观察摘要">
+                        <Space direction="vertical" size={8} style={{ width: '100%', fontSize: 13, lineHeight: 1.65 }}>
+                          <div><b>盘面定调：</b>{data.client_card.stage_verdict}</div>
+                          {data.client_card.key_variables && (
+                            <div><b>核心变量：</b>{data.client_card.key_variables}</div>
+                          )}
+                          {Array.isArray(data.client_card.watch_signals) && data.client_card.watch_signals.length > 0 && (
+                            <div>
+                              <b>次日观察路标：</b>
+                              <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                                {data.client_card.watch_signals.map((s: string, i: number) => (
+                                  <li key={i}>{s}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </Space>
+                      </Card>
+                    )}
+
+                    <Card
+                      size="small"
+                      title="④ 宽基 ETF 份额资金摘要"
+                      extra={
+                        <Button size="small" type="link" style={{ padding: 0 }} onClick={() => setActiveTab('etf')}>
+                          展开走势图 ↗
+                        </Button>
+                      }
+                    >
+                      {etfSum.available ? (
+                        <div style={{ fontSize: 12.5, lineHeight: 1.65 }}>
+                          <div>
+                            最新合计份额（{etfSum.latest_date}）：<b>{etfSum.latest_shares_yi} 亿份</b>
+                            {etfSum.latest_diff_yi !== null && etfSum.latest_diff_yi !== undefined && (
+                              <Tag color={etfSum.latest_diff_yi >= 0 ? 'red' : 'green'} style={{ marginLeft: 8 }}>
+                                较前日 {etfSum.latest_diff_yi >= 0 ? `+${etfSum.latest_diff_yi}` : etfSum.latest_diff_yi} 亿份
+                              </Tag>
+                            )}
+                          </div>
+                          <div style={{ color: '#475569', marginTop: 4 }}>{etfSum.summary_text}</div>
+                        </div>
+                      ) : (
+                        <Text type="secondary" style={{ fontSize: 12 }}>宽基 ETF 份额数据加载中或暂未更新</Text>
+                      )}
+                    </Card>
+
+                    <ReviewLadderPanel ladder={data.ladder || []} />
+                  </Space>
+                </Col>
+              </Row>
+            ) : (
               <Row gutter={[16, 16]} align="top">
                 <Col xs={24} lg={10}>
                   <Space direction="vertical" size={12} style={{ width: '100%' }}>
@@ -565,6 +730,33 @@ export const ReviewPage: React.FC = () => {
                           </Row>
                         </Col>
                       </Row>
+                      {data.signal_backtest?.available && (
+                        <div
+                          style={{
+                            marginTop: 10,
+                            padding: '8px 10px',
+                            borderRadius: 8,
+                            background: '#F8FAFC',
+                            border: '1px solid #E2E8F0',
+                            fontSize: 12,
+                            lineHeight: 1.6,
+                            color: '#334155',
+                          }}
+                        >
+                          <b style={{ color: '#0F172A' }}>
+                            📐 5年同温层真实胜率证据（{data.signal_backtest.bucket_label} · 历史 {data.signal_backtest.sample_days} 次）：
+                          </b>
+                          <div>
+                            沪指次日胜率 <b>{data.signal_backtest.sh_1d?.win_rate_pct ?? '--'}%</b>
+                            （较全样本基线 {data.signal_backtest.edge_1d_pct >= 0 ? `+${data.signal_backtest.edge_1d_pct}` : data.signal_backtest.edge_1d_pct}pct）｜
+                            3日胜率 <b>{data.signal_backtest.sh_3d?.win_rate_pct ?? '--'}%</b>（均值 {data.signal_backtest.sh_3d?.avg_return_pct > 0 ? `+${data.signal_backtest.sh_3d?.avg_return_pct}` : data.signal_backtest.sh_3d?.avg_return_pct}%）｜
+                            5日胜率 <b>{data.signal_backtest.sh_5d?.win_rate_pct ?? '--'}%</b>
+                          </div>
+                          {data.signal_backtest.vol_regime_note && (
+                            <div style={{ color: '#1D4ED8', marginTop: 2 }}>{data.signal_backtest.vol_regime_note}</div>
+                          )}
+                        </div>
+                      )}
                     </Card>
 
                     <ReviewIndustryPanel mainThemes={data.main_themes || []} topInds={data.industry_top || []} />
@@ -697,33 +889,44 @@ export const ReviewPage: React.FC = () => {
             label: '📊 宽基 ETF 资金观察',
             children: <EtfFlowPanel />,
           },
-          {
-            key: 'ledger',
-            label: (
-              <span>
-                <SafetyCertificateOutlined /> 投研印证台账
-              </span>
-            ),
-            children: <VerificationLedgerPanel />,
-          },
-          {
-            key: 'news',
-            label: (
-              <span>
-                <GlobalOutlined /> 多源催化资讯池
-              </span>
-            ),
-            children: <ReviewNewsPool />,
-          },
+          ...(!isClientView
+            ? [
+                {
+                  key: 'ledger',
+                  label: (
+                    <span>
+                      <SafetyCertificateOutlined /> 投研印证与胜率台账
+                    </span>
+                  ),
+                  children: (
+                    <Space direction="vertical" size={14} style={{ width: '100%' }}>
+                      <LedgerScorecardPanel days={30} />
+                      <VerificationLedgerPanel />
+                    </Space>
+                  ),
+                },
+                {
+                  key: 'news',
+                  label: (
+                    <span>
+                      <GlobalOutlined /> 多源催化资讯池
+                    </span>
+                  ),
+                  children: <ReviewNewsPool />,
+                },
+              ]
+            : []),
         ]}
       />
-      <MultiChannelCopyDrawer
-        open={multiChannelOpen}
-        onClose={() => setMultiChannelOpen(false)}
-        scene="review"
-        sourceText={wechatDraft}
-        dateStr={data.date}
-      />
+      {!isClientView && (
+        <MultiChannelCopyDrawer
+          open={multiChannelOpen}
+          onClose={() => setMultiChannelOpen(false)}
+          scene="review"
+          sourceText={wechatDraft}
+          dateStr={data.date}
+        />
+      )}
     </Space>
   );
 };

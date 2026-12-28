@@ -136,6 +136,57 @@ def poll_realtime_stream_job() -> None:
             _poll_lock.release()
 
 
+def pregen_morning_0800_job() -> None:
+    try:
+        from .snapshot_precompute_service import run_scheduled_pregeneration
+        res = run_scheduled_pregeneration("morning")
+        if res.get("ok") and not res.get("skipped"):
+            _log_instant("第一幕·盘前设锚预生成(08:00)", "success", f"已预制 {res.get('date')} 盘前设锚单卡（{res.get('elapsed_s')}s）")
+    except Exception as e:
+        log.warning("盘前08:00预生成异常: %s", e)
+
+
+def pregen_midday_1130_job() -> None:
+    try:
+        from .snapshot_precompute_service import run_scheduled_pregeneration
+        res = run_scheduled_pregeneration("midday")
+        if res.get("ok") and not res.get("skipped"):
+            _log_instant("第二幕·午盘验真预生成(11:30)", "success", f"已预制 {res.get('date')} 11:30 午盘验真单卡（{res.get('elapsed_s')}s）")
+    except Exception as e:
+        log.debug("午盘11:30预生成跳过: %s", e)
+
+
+def pregen_preclose_1430_job() -> None:
+    try:
+        from .snapshot_precompute_service import run_scheduled_pregeneration
+        res = run_scheduled_pregeneration("preclose")
+        if res.get("ok") and not res.get("skipped"):
+            _log_instant("第三幕·尾盘前哨预生成(14:30)", "success", f"已预制 {res.get('date')} 14:30 尾盘前哨单卡（{res.get('elapsed_s')}s）")
+    except Exception as e:
+        log.debug("尾盘14:30预生成跳过: %s", e)
+
+
+def pregen_intraday_30m_job() -> None:
+    """向后兼容别名：按当前时刻自动路由至午盘验真或尾盘前哨。"""
+    try:
+        from .snapshot_precompute_service import run_scheduled_pregeneration
+        res = run_scheduled_pregeneration("intraday")
+        if res.get("ok") and not res.get("skipped"):
+            _log_instant("盘中关键幕预生成", "success", f"已预制 {res.get('date')} {res.get('at')} 卡片（{res.get('elapsed_s')}s）")
+    except Exception as e:
+        log.debug("盘中预生成跳过: %s", e)
+
+
+def pregen_review_1530_job() -> None:
+    try:
+        from .snapshot_precompute_service import run_scheduled_pregeneration
+        res = run_scheduled_pregeneration("review")
+        if res.get("ok") and not res.get("skipped"):
+            _log_instant("第四幕·盘后落锚预生成(15:30)", "success", f"已预制 {res.get('date')} 盘后落锚单卡与周度快照（{res.get('elapsed_s')}s）")
+    except Exception as e:
+        log.warning("盘后15:30预生成异常: %s", e)
+
+
 def morning_brief_push_job() -> None:
     try:
         res = send_morning_brief_email(manual=False)
@@ -197,7 +248,7 @@ def periodic_monthly_auto_job() -> None:
 
 
 def sync_after_market_job(manual: bool = False, aux_timeout_sec: float = 25.0) -> dict[str, Any]:
-    """精简版盘后同步流水线：盘后复盘快照 -> 宏观/快讯/模拟盘并发非阻塞 -> 过期缓存清理。"""
+    """精简版盘后同步流水线：盘后复盘快照 -> 快讯并发非阻塞 -> 5年指数日度特征增量同步 -> 过期缓存清理（已冻结低频周期研报与模拟盘后台计算）。"""
     if not _sync_lock.acquire(blocking=False):
         return {"status": "running", "message": "已有同步任务正在运行中，请稍候查看日志"}
 
@@ -214,13 +265,9 @@ def sync_after_market_job(manual: bool = False, aux_timeout_sec: float = 25.0) -
         ref_date = latest_trade_date()
         steps_done: list[str] = []
 
-        def _run_macro():
-            from .periodic_data_ledger import sync_macro_and_erp_ledger
-            return sync_macro_and_erp_ledger(force=False)
-
-        def _run_sim_nav():
-            from .sim_portfolio_service import get_portfolio_dashboard
-            return get_portfolio_dashboard(persist_nav=True)
+        def _run_5y_facts():
+            from .signal_backtest_service import backfill_5y_market_history
+            return backfill_5y_market_history(years=5, force=False)
 
         def _timed(fn, *args, **kwargs):
             t0 = time.monotonic()
@@ -228,27 +275,62 @@ def sync_after_market_job(manual: bool = False, aux_timeout_sec: float = 25.0) -
 
         pool = ThreadPoolExecutor(max_workers=4)
         try:
+            def _close_research() -> dict[str, Any]:
+                from .tiger_research import capture_close
+                from .market_calendar import source as _cal_src
+                try:
+                    spot_df = _cal_src.spot_all(closing_tx=True)
+                    saved_bars = market_store.save_daily_bars_from_spot_all(spot_df, ref_date)
+                    if saved_bars:
+                        log.info("盘后全市场日线批量落库完成(%s): %d 只", ref_date, saved_bars)
+                    capture_close(spot_df, ref_date)
+                    return {"saved_bars": int(saved_bars or 0), "error": ""}
+                except Exception as exc:
+                    log.warning("腾讯收盘样本未归档，停止计算当日持有收益: %s", exc)
+                    return {"saved_bars": 0, "error": f"{type(exc).__name__}: {exc}"}
+
+            fut_close = (
+                pool.submit(_timed, _close_research)
+                if (datetime.now().strftime("%H:%M") >= "15:00" and ref_date == today_str)
+                else None
+            )
             fut_review = pool.submit(_timed, build_market_review_data, ref_date, True)
-            fut_macro = pool.submit(_timed, _run_macro)
+            fut_facts = pool.submit(_timed, _run_5y_facts)
             fut_news = pool.submit(_timed, poll_telegraph_news)
-            fut_sim = pool.submit(_timed, _run_sim_nav)
 
             review, rev_s = fut_review.result()
             steps_done.append(f"盘后复盘({ref_date}, 情绪{review['sentiment']['temperature']}℃, {rev_s:.1f}s)")
 
+            aux_futs = {fut_facts, fut_news}
+            if fut_close is not None:
+                aux_futs.add(fut_close)
             rem = max(0.2, float(aux_timeout_sec) - (time.monotonic() - t_job0))
-            done_aux, _ = futures_wait({fut_macro, fut_news, fut_sim}, timeout=rem)
+            done_aux, _ = futures_wait(aux_futs, timeout=rem)
 
-            if fut_macro in done_aux:
+            if fut_close is not None:
+                if fut_close in done_aux:
+                    try:
+                        c_res, c_s = fut_close.result()
+                        if c_res.get("error"):
+                            steps_done.append(f"全市场日线(失败:{c_res['error'][:60]})")
+                        else:
+                            steps_done.append(f"全市场日线({c_res.get('saved_bars', 0)}只, {c_s:.1f}s)")
+                    except Exception as e:
+                        steps_done.append(f"全市场日线(异常:{type(e).__name__})")
+                        log.warning("盘后全市场日线落库异常: %s", e)
+                else:
+                    fut_close.cancel()
+                    steps_done.append(f"全市场日线(超时跳过>{aux_timeout_sec:g}s)")
+                    log.warning("盘后全市场日线落库超时跳过 (>%gs)", aux_timeout_sec)
+
+            if fut_facts in done_aux:
                 try:
-                    m_res, m_s = fut_macro.result()
-                    steps_done.append(f"宏观与ERP台账({len(m_res.get('synced') or [])}项更新, {m_s:.1f}s)")
+                    f_res, f_s = fut_facts.result()
+                    steps_done.append(f"5年胜率底座({f_res.get('total_trading_days', 0)}日, {f_s:.1f}s)")
                 except Exception as e:
-                    log.warning("盘后宏观与ERP台账同步异常: %s", e)
+                    log.warning("盘后5年日度底座增量同步异常: %s", e)
             else:
-                fut_macro.cancel()
-                steps_done.append(f"宏观与ERP台账(超时跳过>{aux_timeout_sec:g}s)")
-                log.warning("盘后宏观与ERP台账同步超时跳过 (>%gs)", aux_timeout_sec)
+                fut_facts.cancel()
 
             if fut_news in done_aux:
                 try:
@@ -260,19 +342,6 @@ def sync_after_market_job(manual: bool = False, aux_timeout_sec: float = 25.0) -
                 fut_news.cancel()
                 steps_done.append(f"快讯(超时跳过>{aux_timeout_sec:g}s)")
                 log.warning("盘后快讯同步超时跳过 (>%gs)", aux_timeout_sec)
-
-            if fut_sim in done_aux:
-                try:
-                    sim_res, s_s = fut_sim.result()
-                    nav = sim_res.get("account", {}).get("nav")
-                    if nav is not None:
-                        steps_done.append(f"模拟盘净值({nav:.4f}, {s_s:.1f}s)")
-                except Exception as e:
-                    log.warning("盘后模拟盘净值快照异常: %s", e)
-            else:
-                fut_sim.cancel()
-                steps_done.append(f"模拟盘净值(超时跳过>{aux_timeout_sec:g}s)")
-                log.warning("盘后模拟盘净值快照超时跳过 (>%gs)", aux_timeout_sec)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
@@ -289,27 +358,32 @@ def sync_after_market_job(manual: bool = False, aux_timeout_sec: float = 25.0) -
             threading.Thread(target=_bg_review_ai, args=(ref_date,), daemon=True).start()
             steps_done.append("AI复盘(已转后台异步)")
 
-        # 顺带后台预热四维下周作战日历（6h 持久化）+ 事件驱动预计算周报/月报版本化事实快照
-        def _bg_cal_and_periodic_preheat() -> None:
-            try:
-                from .unified_calendar_service import get_unified_combat_calendar
-                get_unified_combat_calendar(days_ahead=10, force=False)
-            except Exception:
-                pass
-            try:
-                from .periodic_report_service import precompute_periodic_snapshots
-                precompute_periodic_snapshots(granularities=("weekly", "monthly"))
-            except Exception as exc:
-                log.debug("盘后周期事实快照预计算跳过: %s", exc)
-
-        threading.Thread(target=_bg_cal_and_periodic_preheat, daemon=True).start()
-
         try:
             d_res = flush_p2_alert_digest(slot_label="盘后15:35")
             if d_res.get("sent"):
                 steps_done.append(f"P2汇总({d_res.get('count')}条)")
         except Exception as e:
             log.debug("盘后 P2 汇总跳过: %s", e)
+
+        # 补齐当日 market_daily_facts 缺失的宏观 ERP / 10Y国债 / 融资余额锚（零额外阻塞，仅读本地台账）
+        try:
+            bonds, erp_obs = market_store.erp_observations(ref_date)
+            margin_rows = market_store.get_macro_series("margin_total", limit=2)
+            hs300_pe = erp_obs[-1].get("val1") if erp_obs else None
+            cn10y = (erp_obs[-1].get("yield_at_close") if erp_obs else None) or (bonds[-1].get("val1") if bonds else None)
+            erp_pct = round(100.0 / float(hs300_pe) - float(cn10y), 2) if (hs300_pe and float(hs300_pe) > 0 and cn10y is not None) else None
+            margin_yi = margin_rows[-1].get("val1") if margin_rows else None
+            existing_facts = market_store.get_market_daily_facts(ref_date, ref_date)
+            if existing_facts and any(v is not None for v in (hs300_pe, cn10y, erp_pct, margin_yi)):
+                row_f = dict(existing_facts[-1])
+                row_f["hs300_pe"] = row_f.get("hs300_pe") or hs300_pe
+                row_f["cn10y_yield"] = row_f.get("cn10y_yield") or cn10y
+                row_f["erp_pct"] = row_f.get("erp_pct") or erp_pct
+                row_f["margin_balance_yi"] = row_f.get("margin_balance_yi") or margin_yi
+                market_store.upsert_market_daily_fact(row_f)
+                steps_done.append("宏观ERP补齐")
+        except Exception as e:
+            log.debug("盘后宏观ERP补齐跳过: %s", e)
 
         cleaned = cache.cleanup(max_age_days=2, max_files=200)
         pruned = cache.prune_app_db_bloat()
@@ -337,6 +411,48 @@ def trigger_background_sync(manual: bool = True) -> dict[str, str]:
     return {"status": "started", "message": "已在后台启动盘后复盘与快讯同步"}
 
 
+_warm_lock = threading.Lock()
+_last_offhours_warm_ts = {"ts": 0.0}
+
+
+def prewarm_cold_watch_paths_job() -> None:
+    """后台静默预热看盘雷达与盘前工作台，仅在盘中交易窗口拉取实时盘口，非交易时段禁止反复锤击东财股池。"""
+    if not _warm_lock.acquire(blocking=False):
+        return
+    try:
+        now = datetime.now()
+        hm = now.hour * 100 + now.minute
+        if hm >= 2345 or hm <= 700:
+            return
+        today_str = now.strftime("%Y-%m-%d")
+        is_td = is_trade_date(today_str)
+        in_trading = is_td and ((915 <= hm <= 1135) or (1258 <= hm <= 1505))
+        now_ts = time.time()
+
+        if in_trading:
+            try:
+                from .tape_radar_service import get_tape_sentiment_radar
+                get_tape_sentiment_radar(force=False)
+            except Exception as e:
+                log.debug("看盘情绪雷达后台预热跳过: %s", e)
+            return
+
+        # 非交易时段仅在盘前窗口（07:00~09:25）每 10 分钟温热一次盘前工作台，收盘后彻底静默零轮询
+        if not (is_td and 700 <= hm <= 925):
+            return
+        if now_ts - _last_offhours_warm_ts["ts"] < 600:
+            return
+        _last_offhours_warm_ts["ts"] = now_ts
+
+        try:
+            from .morning_brief_service import get_morning_brief_workspace
+            get_morning_brief_workspace(force=False)
+        except Exception as e:
+            log.debug("盘前工作台后台预热跳过: %s", e)
+    finally:
+        _warm_lock.release()
+
+
 def _initial_warmup_worker() -> None:
     try:
         cache.cleanup(max_age_days=2, max_files=200)
@@ -348,6 +464,20 @@ def _initial_warmup_worker() -> None:
             poll_telegraph_news()
     except Exception as e:
         log.debug("启动预热跳过: %s", e)
+    # 服务启动后立即在后台静默预热高频冷路径接口
+    try:
+        prewarm_cold_watch_paths_job()
+    except Exception as e:
+        log.debug("启动冷路径预热跳过: %s", e)
+
+
+def weekly_learning_report_job() -> None:
+    try:
+        from .view_weekly_report_service import build_weekly_learning_report
+        rep = build_weekly_learning_report(persist=True)
+        log.info("周末学习周报已生成: %s (%s)", rep.get("week_id"), rep.get("statement"))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("周末学习周报生成跳过: %s", exc)
 
 
 def start_scheduler() -> None:
@@ -358,6 +488,45 @@ def start_scheduler() -> None:
         timezone="Asia/Shanghai",
         job_defaults={"coalesce": True, "misfire_grace_time": 28800},
     )
+    # 仅在用户显式启用时注册暗房四幕后台预生成任务，默认停用零收益空转以节省连接与 LLM 额度
+    from ..db import get_setting as _get_sched_setting
+    if bool(_get_sched_setting("enable_darkroom_pregen", False)):
+        _scheduler.add_job(
+            pregen_morning_0800_job,
+            trigger="cron",
+            day_of_week="mon-fri",
+            hour=8,
+            minute=0,
+            id="dakang_pregen_morning_0800",
+            replace_existing=True,
+        )
+        _scheduler.add_job(
+            pregen_midday_1130_job,
+            trigger="cron",
+            day_of_week="mon-fri",
+            hour=11,
+            minute=30,
+            id="dakang_pregen_midday_1130",
+            replace_existing=True,
+        )
+        _scheduler.add_job(
+            pregen_preclose_1430_job,
+            trigger="cron",
+            day_of_week="mon-fri",
+            hour=14,
+            minute=30,
+            id="dakang_pregen_preclose_1430",
+            replace_existing=True,
+        )
+        _scheduler.add_job(
+            pregen_review_1530_job,
+            trigger="cron",
+            day_of_week="mon-fri",
+            hour=15,
+            minute=30,
+            id="dakang_pregen_review_1530",
+            replace_existing=True,
+        )
     _scheduler.add_job(
         sync_after_market_job,
         trigger="cron",
@@ -372,6 +541,13 @@ def start_scheduler() -> None:
         trigger="interval",
         minutes=2,
         id="quasi_realtime_stream_2m",
+        replace_existing=True,
+    )
+    _scheduler.add_job(
+        prewarm_cold_watch_paths_job,
+        trigger="interval",
+        seconds=35,
+        id="cold_watch_paths_prewarm_35s",
         replace_existing=True,
     )
     _scheduler.add_job(
@@ -402,25 +578,6 @@ def start_scheduler() -> None:
         replace_existing=True,
     )
     _scheduler.add_job(
-        periodic_weekly_auto_job,
-        trigger="cron",
-        day_of_week="mon-fri",
-        hour=15,
-        minute=50,
-        id="periodic_weekly_fri_1550",
-        replace_existing=True,
-    )
-    _scheduler.add_job(
-        periodic_monthly_auto_job,
-        trigger="cron",
-        day_of_week="mon-fri",
-        day="25-31",
-        hour=16,
-        minute=0,
-        id="periodic_monthly_eom_1600",
-        replace_existing=True,
-    )
-    _scheduler.add_job(
         sync_lhb_daily_job,
         trigger="cron",
         day_of_week="mon-fri",
@@ -429,9 +586,10 @@ def start_scheduler() -> None:
         id="lhb_daily_sync_1715",
         replace_existing=True,
     )
+    # 注：低频模块后台定时任务（periodic_weekly_fri_1550 / periodic_monthly_eom_1600 / dakang_weekly_learning_sun_1900）已按聚焦架构彻底冻结
     _scheduler.start()
     threading.Thread(target=_initial_warmup_worker, daemon=True).start()
-    log.info("APScheduler 调度器已启动（盘前08:25 + 2分钟快讯 + 盘后15:35 + 周五15:50周报 + 月末16:00月报 + 17:15龙虎榜 + 周日20:00打新）")
+    log.info("APScheduler 调度器已启动（盘前08:25 + 2分钟快讯 + 盘后15:35 + 17:15龙虎榜 + 周日20:00打新；低频周月报/模拟盘任务已冻结）")
 
 
 def sync_lhb_daily_job() -> dict[str, Any]:

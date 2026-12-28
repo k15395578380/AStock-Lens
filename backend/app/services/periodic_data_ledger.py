@@ -147,6 +147,11 @@ def record_daily_facts_to_duckdb(
     dt = str(date_str or "")[:10]
     if not dt:
         return {"market": 0, "industries": 0}
+    now_dt = datetime.now()
+    today_s = now_dt.strftime("%Y-%m-%d")
+    if dt == today_s and is_trade_date(today_s) and (now_dt.hour * 100 + now_dt.minute) < 1505:
+        if not review_payload.get("is_closed"):
+            return {"market": 0, "industries": 0}
 
     written_market = 0
     written_ind = 0

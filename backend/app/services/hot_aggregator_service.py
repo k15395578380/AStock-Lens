@@ -33,6 +33,10 @@ HOT_SNAPSHOT_KEY = "multi_platform_hot_snapshots_v1"
 EM_HOT_CACHE_TTL = 600  # 东财热榜默认缓存 10 分钟
 EM_FORCE_MIN_INTERVAL = 60  # 手动强制刷新时，东财热榜至少间隔 1 分钟才重拉
 _LAST_EM_FETCH_TS = {"em_rank": 0.0, "em_up": 0.0}
+XQ_HOT_CACHE_TTL = 300  # 雪球热议默认缓存 5 分钟，降低 Token 触发风控概率
+XQ_FORCE_MIN_INTERVAL = 60  # 手动强制刷新时，雪球热议至少间隔 1 分钟才重拉
+_LAST_XQ_FETCH_TS = {"xq_tweet": 0.0}
+XQ_HOT_API_URL = "https://stock.xueqiu.com/v5/stock/hot_stock/list.json"
 
 EM_APPDATA_BASE = "https://emappdata.eastmoney.com/stockrank"
 EM_APPDATA_GLOBAL_ID = "786e4c21-70dc-435a-93bb-38"
@@ -166,32 +170,57 @@ def _fetch_em_hot_up() -> list[dict[str, Any]]:
     return _fetch_emappdata_list("getAllHisRcList", "hrcrk", "热股飙升榜(东财)")
 
 
+def _extract_xq_token_cookie(raw_cookie: str) -> str:
+    """从完整 Cookie 中提取干净的 xq_a_token，规避过期附属 Cookie 污染。"""
+    m = re.search(r"(?:^|;\s*)(xq_a_token=[^;]+)", raw_cookie or "")
+    return m.group(1).strip() if m else ""
+
+
 def _fetch_xq_hot_tweet() -> list[dict[str, Any]]:
+    """直连雪球行情 API 子域热股榜，绕开主站阿里云 WAF 安全验证页，并支持精简令牌自愈重试与非 JSON 风控识别。"""
     cookie = str(get_setting("xq_hot_cookie", "") or "").strip()
     if not cookie:
         raise CookieRequiredError("雪球热议 Cookie 未配置")
-    url = "https://xueqiu.com/service/v5/stock/screener/screen"
-    params = {
-        "category": "CN",
-        "size": "25",
-        "order": "desc",
-        "order_by": "tweet",
-        "only_count": "0",
-        "page": "1",
-    }
-    headers = {
-        "User-Agent": THS_UA,
-        "Accept": "application/json,text/plain,*/*",
-        "Referer": "https://xueqiu.com/hq",
-        "Cookie": cookie,
-    }
-    resp = get_http_client(follow_redirects=True).get(url, params=params, headers=headers, timeout=8.0)
-    if resp.status_code in (401, 403):
-        raise CookieRequiredError(f"雪球热议 Cookie 已失效（HTTP {resp.status_code}）")
-    resp.raise_for_status()
-    payload = resp.json()
 
-    lst = ((payload.get("data") or {}).get("list")) or []
+    params = {"size": "25", "_type": "12", "type": "12"}
+    client = get_http_client(follow_redirects=True)
+
+    def _request_once(ck: str):
+        headers = {
+            "User-Agent": THS_UA,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://xueqiu.com/hq",
+            "Cookie": ck,
+        }
+        return client.get(XQ_HOT_API_URL, params=params, headers=headers, timeout=8.0)
+
+    resp = _request_once(cookie)
+    if resp.status_code in (400, 401, 403):
+        clean_tok = _extract_xq_token_cookie(cookie)
+        if clean_tok and clean_tok != cookie:
+            resp = _request_once(clean_tok)
+
+    if resp.status_code in (400, 401, 403):
+        err_desc = ""
+        try:
+            err_desc = str((resp.json() or {}).get("error_description") or "")
+        except Exception:
+            pass
+        raise CookieRequiredError(f"雪球热议 Cookie 已失效（HTTP {resp.status_code}{('：' + err_desc) if err_desc else ''}）")
+
+    resp.raise_for_status()
+    ctype = str(resp.headers.get("content-type") or "").lower()
+    body_head = (resp.text or "").lstrip()[:120].lower()
+    if "text/html" in ctype or body_head.startswith("<!doctype html") or body_head.startswith("<html"):
+        raise CookieRequiredError("雪球接口触发安全验证，请更新雪球 Cookie（xq_a_token）")
+
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise CookieRequiredError(f"雪球返回非 JSON 响应（可能 Cookie 失效或风控）：{exc}") from exc
+
+    data_node = payload.get("data") or {}
+    lst = data_node.get("items") or data_node.get("list") or []
     if not isinstance(lst, list) or not lst:
         msg = str(payload.get("error_description") or "")
         if msg or payload.get("error_code"):
@@ -200,7 +229,7 @@ def _fetch_xq_hot_tweet() -> list[dict[str, Any]]:
 
     out: list[dict[str, Any]] = []
     for idx, it in enumerate(lst[:25], start=1):
-        code = _norm_code(it.get("symbol"))
+        code = _norm_code(it.get("symbol") or it.get("code"))
         if not code:
             continue
         out.append({
@@ -351,6 +380,19 @@ def _fetch_platform_with_guard(
             return items, None
         except Exception as e:
             return [], _classify_error_reason(key, e)[1]
+    if key == "xq_tweet":
+        now_ts = time.time()
+        cached_node = cache.get("hot_src:xq_tweet")
+        if cached_node is not None:
+            if not force:
+                return cached_node, "雪球5分钟缓存保护中"
+            if (now_ts - _LAST_XQ_FETCH_TS.get(key, 0.0)) < XQ_FORCE_MIN_INTERVAL:
+                return cached_node, "雪球1分钟防刷保护中"
+        items = tracked_call(label_map[key], fn, retries=0) or []
+        if items:
+            _LAST_XQ_FETCH_TS[key] = now_ts
+            cache.set("hot_src:xq_tweet", items, XQ_HOT_CACHE_TTL)
+        return items, None
     t_name = label_map.get(key)
     if t_name:
         items = tracked_call(t_name, fn, retries=0) or []
@@ -386,7 +428,7 @@ def get_hot_aggregation(limit: int = 10, force: bool = False) -> dict[str, Any]:
                 try:
                     items, guard_note = fut.result(timeout=8)
                     if guard_note and items:
-                        freshness = "缓存(10m)"
+                        freshness = "缓存(5m)" if key == "xq_tweet" else "缓存(10m)"
                         status_reason = guard_note
                     elif guard_note and not items:
                         status_reason = guard_note
@@ -494,7 +536,7 @@ def get_hot_aggregation(limit: int = 10, force: bool = False) -> dict[str, Any]:
             x["platform_count"] = len(x["platforms"])
             x["score"] = round(x["score"], 1)
 
-        live_cnt = sum(1 for v in platform_results.values() if v["freshness"] in ("实时", "缓存(10m)"))
+        live_cnt = sum(1 for v in platform_results.values() if v["freshness"] == "实时" or str(v["freshness"]).startswith("缓存"))
         return clean_json({
             "updated_at": now_str,
             "live_platforms": live_cnt,

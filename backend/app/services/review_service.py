@@ -21,6 +21,7 @@ from ..db import Report, SessionLocal, get_setting, set_setting
 from ..market_store import classify_board
 from . import cache
 from .data_watchdog import audit_market_review
+from .fact_gate import build_blocked_review_client_card, gate_market_review_facts
 from .intraday_snapshot_service import get_prev_day_turnover_fallback
 from .market_calendar import is_trade_date, latest_trade_date, market_phase_label, recent_trade_dates
 from .review_ai_service import (  # noqa: F401
@@ -45,16 +46,16 @@ from .utils import clean_json, safe_round
 
 _build_review_extras = build_review_extras
 
-REVIEW_TARGET_INDICES = ("sh000001", "sz399106", "sh000680", "sz399006", "sh000300", "sh000688")
+REVIEW_TARGET_INDICES = ("sh000001", "sz399106", "sh000680", "sz399006", "sh000300", "sh000688", "bj899050")
 REVIEW_CARD_CFG_KEY = "review_card_config"
 DEFAULT_REVIEW_CARD_CONFIG: dict[str, str] = {
     "card_title": "盘后大盘复盘",
-    "author_tag": "@dakang",
+    "author_tag": "dakang",
 }
 
 log = logging.getLogger(__name__)
 
-REVIEW_ARTIFACT_VERSION = 2
+REVIEW_ARTIFACT_VERSION = 3
 _IMMUTABLE_REVIEW_LOCK = threading.Lock()
 _IMMUTABLE_REVIEW_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 _IMMUTABLE_REVIEW_MAX = 16
@@ -100,7 +101,7 @@ def get_review_card_config() -> dict[str, str]:
         saved = {}
     return {
         "card_title": str(saved.get("card_title") or DEFAULT_REVIEW_CARD_CONFIG["card_title"]).strip() or "盘后大盘复盘",
-        "author_tag": str(saved.get("author_tag") or DEFAULT_REVIEW_CARD_CONFIG["author_tag"]).strip() or "@dakang",
+        "author_tag": str(saved.get("author_tag") or DEFAULT_REVIEW_CARD_CONFIG["author_tag"]).strip() or "dakang",
     }
 
 
@@ -109,7 +110,7 @@ def save_review_card_config(payload: dict[str, Any]) -> dict[str, str]:
     if "card_title" in payload and payload["card_title"] is not None:
         cur["card_title"] = str(payload["card_title"]).strip() or "盘后大盘复盘"
     if "author_tag" in payload and payload["author_tag"] is not None:
-        cur["author_tag"] = str(payload["author_tag"]).strip() or "@dakang"
+        cur["author_tag"] = str(payload["author_tag"]).strip() or "dakang"
     set_setting(REVIEW_CARD_CFG_KEY, cur)
     return cur
 
@@ -149,6 +150,164 @@ def _compute_ladder_structure(ladder_map: dict[int, list[dict[str, Any]]], max_b
         "missing_tiers": missing,
         "has_gap": len(missing) > 0,
         "structure_label": label,
+    }
+
+
+def _compute_sector_vane_and_extremes(
+    indices: list[dict[str, Any]],
+    total_turnover_yi: float | None,
+    ind_top=None, ind_bottom=None, ladder=None, zt_non_st=None,
+    limit_down_stocks=None, broken_stocks=None, *, breadth=None,
+    industry_top=None, industry_bottom=None, zt_industry_counter=None,
+    dt_industry_counter=None, zb_industry_counter=None,
+) -> dict[str, Any]:
+    """零额外网络请求计算板块风向标（成交额占比/涨停集中度/大小盘风格）与爆发/被砸板块分布。"""
+    ind_top = ind_top or industry_top or []
+    ind_bottom = ind_bottom or industry_bottom or []
+    if zt_non_st is None:
+        zt_non_st = (breadth or {}).get("limit_up") or 0
+    # 1. 涨停板块分布（优先用 ladder 实际个股行业聚合 + ind_top 交叉补齐）
+    zt_by_sec: dict[str, list[dict[str, Any]]] = {}
+    for tier in ladder or []:
+        for st in tier.get("stocks") or []:
+            ind = str(st.get("industry") or "").strip()
+            if ind and ind != "综合":
+                zt_by_sec.setdefault(ind, []).append(st)
+
+    ind_pct_map: dict[str, float | None] = {}
+    ind_leader_map: dict[str, str] = {}
+    for b in [*(ind_top or []), *(ind_bottom or [])]:
+        nm = str(b.get("name") or "").strip()
+        if nm:
+            ind_pct_map[nm] = b.get("pct")
+            if b.get("leader"):
+                ind_leader_map[nm] = str(b.get("leader"))
+
+    zt_sector_top: list[dict[str, Any]] = []
+    # 合并 ind_top 中自带 zt_count 与 ladder 聚合
+    sec_candidates: dict[str, dict[str, Any]] = {}
+    for b in (ind_top or [])[:10]:
+        nm = str(b.get("name") or "").strip()
+        if not nm:
+            continue
+        stocks_in = zt_by_sec.get(nm) or []
+        cnt = max(int(b.get("zt_count") or 0), len(stocks_in), (zt_industry_counter or {}).get(nm,0))
+        top_st = max(stocks_in, key=lambda x: (int(x.get("streak") or 1), float(x.get("seal_funds_wan") or 0)), default=None)
+        sec_candidates[nm] = {
+            "name": nm,
+            "zt_count": cnt,
+            "pct": b.get("pct"),
+            "leader": (top_st.get("name") if top_st else None) or str(b.get("leader") or ""),
+            "leader_streak": int(top_st.get("streak") or 1) if top_st else 0,
+            "persistence_tag": str(b.get("persistence_tag") or ""),
+        }
+    for ind, stocks_in in zt_by_sec.items():
+        if ind not in sec_candidates:
+            top_st = max(stocks_in, key=lambda x: (int(x.get("streak") or 1), float(x.get("seal_funds_wan") or 0)))
+            sec_candidates[ind] = {
+                "name": ind,
+                "zt_count": len(stocks_in),
+                "pct": ind_pct_map.get(ind),
+                "leader": str(top_st.get("name") or ind_leader_map.get(ind) or ""),
+                "leader_streak": int(top_st.get("streak") or 1),
+                "persistence_tag": "",
+            }
+    zt_sector_top = sorted(
+        sec_candidates.values(),
+        key=lambda x: (-(x.get("zt_count") or 0), -(x.get("pct") or -99.0)),
+    )[:4]
+
+    # 2. 被砸板块分布（跌停 + 炸板 + 领跌行业交叉排序）
+    dt_by_sec: dict[str, list[str]] = {}
+    for st in limit_down_stocks or []:
+        ind = str(st.get("industry") or "").strip()
+        if ind and ind != "综合":
+            dt_by_sec.setdefault(ind, []).append(str(st.get("name") or ""))
+    zb_by_sec: dict[str, list[str]] = {}
+    for st in broken_stocks or []:
+        ind = str(st.get("industry") or "").strip()
+        if ind and ind != "综合":
+            zb_by_sec.setdefault(ind, []).append(str(st.get("name") or ""))
+
+    smash_candidates: dict[str, dict[str, Any]] = {}
+    for b in (ind_bottom or [])[:6]:
+        nm = str(b.get("name") or "").strip()
+        if not nm:
+            continue
+        dt_names = dt_by_sec.get(nm) or []
+        zb_names = zb_by_sec.get(nm) or []
+        reps = (dt_names + [x for x in zb_names if x not in dt_names])[:3]
+
+        smash_candidates[nm] = {
+            "name": nm,
+            "dt_count": (dt_industry_counter or {}).get(nm,len(dt_names)),
+            "zb_count": (zb_industry_counter or {}).get(nm,len(zb_names)),
+            "pct": b.get("pct"),
+            "representative_stocks": reps,
+            "persistence_tag": str(b.get("persistence_tag") or ""),
+        }
+    for ind in sorted(dt_by_sec.keys() | zb_by_sec.keys()):
+        dt_names = dt_by_sec.get(ind, [])
+        if ind not in smash_candidates:
+            zb_names = zb_by_sec.get(ind) or []
+            smash_candidates[ind] = {
+                "name": ind,
+                "dt_count": len(dt_names),
+                "zb_count": len(zb_names),
+                "pct": ind_pct_map.get(ind),
+                "representative_stocks": (dt_names + zb_names)[:3],
+                "persistence_tag": "",
+            }
+    smash_sector_top = sorted(
+        (s for s in smash_candidates.values() if s["dt_count"] or s["zb_count"] or (s.get("pct") or 0)<0),
+        key=lambda x: (-(x.get("dt_count") or 0) * 3 - (x.get("zb_count") or 0), x.get("pct") if x.get("pct") is not None else 99.0),
+    )[:4]
+
+    # 3. 板块风向标 C 维度指标（成交额占比、涨停板块集中度、大小盘风格剪刀差）
+    top3_amt = sum(float(b.get("amount_yi") or 0.0) for b in (ind_top or [])[:3])
+    top3_amount_share_pct = (
+        safe_round(min(100.0, top3_amt / float(total_turnover_yi) * 100.0), 1)
+        if total_turnover_yi and float(total_turnover_yi) > 0 and top3_amt > 0
+        else None
+    )
+    top3_zt_sum = sum(int(x.get("zt_count") or 0) for x in zt_sector_top[:3])
+    zt_concentration_pct = (
+        safe_round(min(100.0, top3_zt_sum / float(zt_non_st) * 100.0), 1)
+        if zt_non_st > 0 and top3_zt_sum > 0
+        else None
+    )
+
+    hs300 = next((x for x in (indices or []) if "300" in str(x.get("name") or "") or x.get("symbol") == "sh000300"), {})
+    cy = next((x for x in (indices or []) if "创业板" in str(x.get("name") or "") or x.get("symbol") == "sz399006"), {})
+    kc = next((x for x in (indices or []) if "科创" in str(x.get("name") or "") or x.get("symbol") == "sh000688"), {})
+    hs_pct = hs300.get("pct")
+    cy_pct = cy.get("pct")
+    kc_pct = kc.get("pct")
+    growth_vals = [float(v) for v in (cy_pct, kc_pct) if v is not None]
+    growth_avg = sum(growth_vals) / len(growth_vals) if growth_vals else None
+    spread = safe_round(growth_avg - float(hs_pct), 2) if (hs_pct is not None and growth_avg is not None) else None
+    if spread is None:
+        style_label = ""
+    elif spread >= 0.45:
+        style_label = "中小盘成长占优"
+    elif spread <= -0.45:
+        style_label = "沪深300占优"
+    else:
+        style_label = "风格接近"
+
+    return {
+        "zt_sector_top": zt_sector_top,
+        "smash_sector_top": smash_sector_top,
+        "sector_vane": {
+            "top3_amount_share_pct": top3_amount_share_pct,
+            "zt_concentration_pct": zt_concentration_pct,
+            "top_focus_sector": zt_sector_top[0]["name"] if zt_sector_top else (ind_top[0]["name"] if ind_top else ""),
+            "style_label": style_label,
+            "style_spread_pct": spread,
+            "hs300_pct": hs_pct,
+            "cy_pct": cy_pct,
+            "kc_pct": kc_pct,
+        },
     }
 
 
@@ -237,7 +396,8 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
     latest_td = latest_trade_date()
     date_str = target_date or latest_td
     phase = market_phase_label()
-    is_immutable_day = (date_str < latest_td) or (not phase["is_market_open"])
+    status_lbl = str(phase.get("status_label") or "")
+    is_immutable_day = (date_str < latest_td) or (not phase.get("is_market_open") and status_lbl != "午间休市")
 
     # 无日期的行情只描述当前市场。休市日与历史日严格走不可变每日成品（0外部请求、0重复计算、0写库）。
     if (not force or date_str < latest_td) and is_immutable_day:
@@ -252,8 +412,8 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
             ).scalar_one_or_none()
             if saved and saved.data and saved.data.get("indices"):
                 out = dict(saved.data)
-                has_6_idx = any(str(x.get("symbol") or "") == "sh000680" for x in (out.get("indices") or []))
-                if has_6_idx or date_str < latest_td:
+                has_7_idx = any(str(x.get("symbol") or "") == "bj899050" for x in (out.get("indices") or []))
+                if has_7_idx or date_str < latest_td:
                     ai_rep_obj = {
                         "content": saved.ai_text or "",
                         "model": saved.ai_model or "",
@@ -264,6 +424,16 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                         and out.get("client_card")
                         and out.get("watchdog")
                     ):
+                        if not (out.get("signal_backtest") or {}).get("available"):
+                            try:
+                                from .signal_backtest_service import compute_sentiment_backtest_evidence
+                                out["signal_backtest"] = compute_sentiment_backtest_evidence(
+                                    as_of_date=date_str,
+                                    temperature=(out.get("sentiment") or {}).get("temperature"),
+                                    turnover_yi=out.get("total_turnover_yi"),
+                                )
+                            except Exception:
+                                pass
                         out["ai_report"] = ai_rep_obj
                         out["card_config"] = get_review_card_config()
                         _set_immutable_review_cached(date_str, out)
@@ -286,9 +456,32 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                                     st["zt_reason"] = str(st["zt_reason"]).replace(old_ind, full_ind, 1)
                     if out.get("industry_top") and not (out["industry_top"][0] or {}).get("days_5d"):
                         out["industry_top"] = enrich_industries_with_5d_persistence(out["industry_top"], date_str, max_boards=8)
-                    out.update(build_review_extras(out, force=False, persist=False))
-                    out["prior_verification"] = build_review_verification(out)
-                    out["watchdog"] = audit_market_review(out)
+                    if out.get("industry_bottom") and not (out["industry_bottom"][0] or {}).get("days_5d"):
+                        out["industry_bottom"] = enrich_industries_with_5d_persistence(out["industry_bottom"], date_str, max_boards=4, budget_sec=2.0)
+                    if not out.get("sector_vane") or not out.get("zt_sector_top"):
+                        vane_extra = _compute_sector_vane_and_extremes(
+                            indices=out.get("indices") or [],
+                            total_turnover_yi=out.get("total_turnover_yi"),
+                            ind_top=out.get("industry_top") or [],
+                            ind_bottom=out.get("industry_bottom") or [],
+                            ladder=out.get("ladder") or [],
+                            zt_non_st=int((out.get("breadth") or {}).get("limit_up") or 0),
+                            limit_down_stocks=out.get("limit_down_stocks") or [],
+                            broken_stocks=out.get("broken_stocks") or [],
+                        )
+                        out.update(vane_extra)
+                    pre_gate = gate_market_review_facts(out)
+                    out["fact_gate"] = pre_gate
+                    if pre_gate["conclusion_allowed"]:
+                        out.update(build_review_extras(out, force=False, persist=False))
+                        out["fact_gate"] = gate_market_review_facts(out)
+                        out["prior_verification"] = build_review_verification(out)
+                        out["watchdog"] = audit_market_review(out)
+                    else:
+                        out["etf_flow_summary"] = {"available": False, "quarantined": True}
+                        out["client_card"] = build_blocked_review_client_card(date_str, pre_gate)
+                        out["prior_verification"] = None
+                        out["watchdog"] = pre_gate["watchdog"]
                     out["_artifact_version"] = REVIEW_ARTIFACT_VERSION
                     materialized = clean_json(out)
                     try:
@@ -319,6 +512,8 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         f_act = pool.submit(lambda: cache.cached("review:activity", ttl=ttl_sec, fn=source.market_activity, force_refresh=use_force))
         f_hsgt = pool.submit(lambda: cache.cached("review:hsgt", ttl=600, fn=source.hsgt_summary, force_refresh=use_force))
         f_ff = pool.submit(lambda: cache.cached("review:ff_top", ttl=ttl_sec, fn=lambda: source.fund_flow_top(20), force_refresh=use_force))
+        from .intraday_cockpit_service import _build_breadth_distribution
+        f_full_breadth = pool.submit(_build_breadth_distribution, ttl_sec, use_force)
 
         def _res(fut: concurrent.futures.Future, name: str, fallback_key: str) -> pd.DataFrame:
             rem = max(0.05, _deadline - _time.monotonic())
@@ -345,11 +540,17 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         act_df = _res(f_act, "赚钱效应", "review:activity")
         hsgt_df = _res(f_hsgt, "沪深港通", "review:hsgt")
         ff_df = _res(f_ff, "个股资金流", "review:ff_top")
+        full_breadth: dict[str, Any] = {}
+        try:
+            rem_b = max(0.05, _deadline - _time.monotonic())
+            full_breadth = f_full_breadth.result(timeout=rem_b) or {}
+        except Exception:
+            full_breadth = {}
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
     raw_idx_map: dict[str, dict[str, Any]] = {}
-    sh_amt = sz_amt = 0.0
+    sh_amt = sz_amt = bj_amt = 0.0
     for _, r in idx_df.iterrows():
         nm = str(r.get("name") or "")
         sym = str(r.get("symbol") or "").lower()
@@ -358,24 +559,42 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
             sh_amt = amt
         elif "深证成指" in nm or sym == "sz399001":
             sz_amt = amt
+        elif "北证" in nm or sym == "bj899050":
+            bj_amt = amt
         item = {
             "symbol": sym,
             "code": str(r.get("code") or sym[-6:] or ""),
             "name": nm,
             "price": safe_round(r.get("price"), 2),
+            "high": safe_round(r.get("high"), 2),
+            "low": safe_round(r.get("low"), 2),
             "pct": safe_round(r.get("pct"), 2),
             "chg": safe_round(r.get("chg"), 2),
             "amount_yi": safe_round(amt / 1e8, 1) if amt else None,
         }
         if sym:
             raw_idx_map[sym] = item
+    if bj_amt <= 0 and isinstance(full_breadth.get("exchanges"), dict):
+        bj_ex_yi = ((full_breadth.get("exchanges") or {}).get("bj") or {}).get("amount_yi")
+        if bj_ex_yi:
+            bj_amt = float(bj_ex_yi) * 1e8
     indices: list[dict[str, Any]] = [raw_idx_map[s] for s in REVIEW_TARGET_INDICES if s in raw_idx_map]
     if not indices:
-        indices = list(raw_idx_map.values())[:6]
-    total_turnover_yi = safe_round((sh_amt + sz_amt) / 1e8, 1) if (sh_amt + sz_amt) > 0 else None
+        indices = list(raw_idx_map.values())[:7]
+    total_turnover_yi = safe_round((sh_amt + sz_amt + bj_amt) / 1e8, 1) if (sh_amt + sz_amt + bj_amt) > 0 else None
 
     up_cnt = down_cnt = flat_cnt = 0
-    if not act_df.empty and "item" in act_df.columns and "value" in act_df.columns:
+    median_pct = None
+    total_stocks_cnt = None
+    exchanges_breakdown = None
+    if full_breadth.get("available") and (full_breadth.get("up_total") or full_breadth.get("down_total")):
+        up_cnt = int(full_breadth.get("up_total") or 0)
+        down_cnt = int(full_breadth.get("down_total") or 0)
+        flat_cnt = int(full_breadth.get("flat_total") or 0)
+        median_pct = full_breadth.get("median_pct")
+        total_stocks_cnt = full_breadth.get("total_stocks")
+        exchanges_breakdown = full_breadth.get("exchanges")
+    elif not act_df.empty and "item" in act_df.columns and "value" in act_df.columns:
         act_map = {str(k).strip(): parse_cn_num(v) for k, v in zip(act_df["item"], act_df["value"])}
         up_cnt = int(act_map.get("上涨") or 0)
         down_cnt = int(act_map.get("下跌") or 0)
@@ -439,15 +658,68 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                 "zt_reason": " · ".join(reason_parts) if reason_parts else (ind_name or "板块联动涨停"),
             })
 
+    ths_ind_map_global = get_stock_industry_map()
     dt_non_st = 0
+    limit_down_stocks: list[dict[str, Any]] = []
+    dt_industry_counter: Counter[str] = Counter()
     if not dt_df.empty:
+        c_dc = next((c for c in dt_df.columns if "代码" in str(c)), "代码")
         c_dn = next((c for c in dt_df.columns if "名称" in str(c)), None)
-        if c_dn:
-            dt_non_st = int((~dt_df[c_dn].astype(str).str.upper().str.contains("ST")).sum())
-        else:
-            dt_non_st = len(dt_df)
+        c_dpct = next((c for c in dt_df.columns if "涨跌幅" in str(c)), None)
+        c_dind = next((c for c in dt_df.columns if "所属行业" in str(c)), None)
+        c_damt = next((c for c in dt_df.columns if "成交额" in str(c)), None)
+        for _, r in dt_df.iterrows():
+            nm = str(r.get(c_dn, "")).strip() if c_dn else ""
+            if nm and "ST" in nm.upper():
+                continue
+            dt_non_st += 1
+            code = str(r.get(c_dc, "")).zfill(6)
+            raw_ind = str(r.get(c_dind) or "").strip() if c_dind else ""
+            ind_nm = ths_ind_map_global.get(code) or (raw_ind if raw_ind and raw_ind != "nan" else "")
+            if ind_nm:
+                dt_industry_counter[ind_nm] += 1
+            amt_v = parse_cn_num(r.get(c_damt)) if c_damt else None
+            b_type = classify_board(code, nm)
+            limit_down_stocks.append({
+                "code": code,
+                "name": nm or code,
+                "industry": ind_nm or "综合",
+                "pct": safe_round(r.get(c_dpct), 2) if c_dpct else -10.0,
+                "amount_yi": safe_round(amt_v / 1e8, 2) if amt_v and amt_v > 1e5 else safe_round(amt_v, 2),
+                "board_tag": "20cm" if "20%" in b_type else ("30cm" if "30%" in b_type else "10cm"),
+            })
+        limit_down_stocks.sort(key=lambda x: -(x.get("amount_yi") or 0.0))
 
-    broken_cnt = len(zb_df) if not zb_df.empty else 0
+    broken_cnt = 0
+    broken_stocks: list[dict[str, Any]] = []
+    zb_industry_counter: Counter[str] = Counter()
+    if not zb_df.empty:
+        c_zc = next((c for c in zb_df.columns if "代码" in str(c)), "代码")
+        c_zn = next((c for c in zb_df.columns if "名称" in str(c)), None)
+        c_zpct = next((c for c in zb_df.columns if "涨跌幅" in str(c)), None)
+        c_zind = next((c for c in zb_df.columns if "所属行业" in str(c)), None)
+        c_zcnt = next((c for c in zb_df.columns if "炸板次数" in str(c)), None)
+        c_zamt = next((c for c in zb_df.columns if "成交额" in str(c)), None)
+        for _, r in zb_df.iterrows():
+            nm = str(r.get(c_zn, "")).strip() if c_zn else ""
+            if nm and "ST" in nm.upper():
+                continue
+            broken_cnt += 1
+            code = str(r.get(c_zc, "")).zfill(6)
+            raw_ind = str(r.get(c_zind) or "").strip() if c_zind else ""
+            ind_nm = ths_ind_map_global.get(code) or (raw_ind if raw_ind and raw_ind != "nan" else "")
+            if ind_nm:
+                zb_industry_counter[ind_nm] += 1
+            amt_v = parse_cn_num(r.get(c_zamt)) if c_zamt else None
+            broken_stocks.append({
+                "code": code,
+                "name": nm or code,
+                "industry": ind_nm or "综合",
+                "pct": safe_round(r.get(c_zpct), 2) if c_zpct else None,
+                "broken_count": int(parse_cn_num(r.get(c_zcnt)) or 1) if c_zcnt else 1,
+                "amount_yi": safe_round(amt_v / 1e8, 2) if amt_v and amt_v > 1e5 else safe_round(amt_v, 2),
+            })
+        broken_stocks.sort(key=lambda x: (x.get("pct") if x.get("pct") is not None else 99.0, -(x.get("amount_yi") or 0.0)))
     seal_rate = (zt_non_st / (zt_non_st + broken_cnt) * 100.0) if (zt_non_st + broken_cnt) > 0 else 70.0
 
     prev_zt_avg_pct = None
@@ -529,11 +801,14 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
                 "leader": str(r.get("leader") or ""),
                 "leader_pct": safe_round(r.get("leader_pct"), 2),
                 "zt_count": zt_industry_counter.get(nm, 0),
+                "dt_count": dt_industry_counter.get(nm, 0),
+                "zb_count": zb_industry_counter.get(nm, 0),
             }
 
         ind_top = [_fmt_board(r) for _, r in ind_sorted.head(12).iterrows()]
         ind_top = enrich_industries_with_5d_persistence(ind_top, date_str, max_boards=8)
         ind_bottom = [_fmt_board(r) for _, r in ind_sorted.tail(8).sort_values("pct").iterrows()]
+        ind_bottom = enrich_industries_with_5d_persistence(ind_bottom, date_str, max_boards=4, budget_sec=2.0)
         for _, r in ind_sorted.head(36).iterrows():
             amt_yi = safe_round((r.get("amount") or 1e9) / 1e8, 1) or 10.0
             treemap_data.append({
@@ -646,6 +921,16 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         else None
     )
     watchlist_digest = _build_watchlist_digest()
+    vane_extra = _compute_sector_vane_and_extremes(
+        indices=indices,
+        total_turnover_yi=total_turnover_yi,
+        ind_top=ind_top,
+        ind_bottom=ind_bottom,
+        ladder=ladder,
+        zt_non_st=zt_non_st,
+        limit_down_stocks=limit_down_stocks,
+        broken_stocks=broken_stocks,
+    )
 
     review_payload = clean_json({
         "date": date_str,
@@ -653,11 +938,19 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         "market_status": phase,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "indices": indices,
+        "market_scope": "沪深京全市场",
         "total_turnover_yi": total_turnover_yi,
+        "sh_turnover_yi": safe_round(sh_amt / 1e8, 1) if sh_amt > 0 else None,
+        "sz_turnover_yi": safe_round(sz_amt / 1e8, 1) if sz_amt > 0 else None,
+        "bj_turnover_yi": safe_round(bj_amt / 1e8, 1) if bj_amt > 0 else None,
         "prev_turnover_yi": prev_turnover_yi,
         "turnover_diff_yi": turnover_diff_yi,
         "turnover_diff_pct": turnover_diff_pct,
         "breadth": {
+            "market_scope": "沪深京全市场",
+            "total_stocks": total_stocks_cnt,
+            "median_pct": median_pct,
+            "exchanges": exchanges_breakdown,
             "up": up_cnt,
             "down": down_cnt,
             "flat": flat_cnt,
@@ -683,6 +976,11 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         "concept_bottom": con_bottom,
         "treemap": treemap_data,
         "ladder": ladder,
+        "limit_down_stocks": limit_down_stocks[:12],
+        "broken_stocks": broken_stocks[:10],
+        "zt_sector_top": vane_extra["zt_sector_top"],
+        "smash_sector_top": vane_extra["smash_sector_top"],
+        "sector_vane": vane_extra["sector_vane"],
         "capital": {
             "hsgt": hsgt_items,
             "hsgt_rule_note": "提示：根据沪深港通披露机制，盘中不披露北向实时净买入额，以盘后成交概况与主力资金流向为主。",
@@ -692,37 +990,55 @@ def build_market_review_data(target_date: str | None = None, force: bool = False
         },
         "watchlist_digest": watchlist_digest,
     })
-    review_payload.update(build_review_extras(review_payload, force=force, persist=True))
-    review_payload["prior_verification"] = build_review_verification(review_payload)
-    review_payload["watchdog"] = audit_market_review(review_payload)
-    if is_immutable_day:
+    pre_gate = gate_market_review_facts(review_payload)
+    review_payload["fact_gate"] = pre_gate
+    if pre_gate["conclusion_allowed"]:
+        review_payload.update(build_review_extras(review_payload, force=force, persist=True))
+        review_payload["fact_gate"] = gate_market_review_facts(review_payload)
+        review_payload["prior_verification"] = build_review_verification(review_payload)
+        review_payload["watchdog"] = audit_market_review(review_payload)
+    else:
+        log.warning("盘后复盘(%s)前置事实质检未通过，已拦截结论与台账落库: %s", date_str, pre_gate["blocked_reasons"])
+        review_payload["etf_flow_summary"] = {"available": False, "quarantined": True}
+        review_payload["client_card"] = build_blocked_review_client_card(date_str, pre_gate)
+        review_payload["prior_verification"] = None
+        review_payload["watchdog"] = pre_gate["watchdog"]
+
+    if is_immutable_day and pre_gate["conclusion_allowed"]:
         review_payload["_artifact_version"] = REVIEW_ARTIFACT_VERSION
     review_payload = clean_json(review_payload)
 
     ai_rep = None
-    if indices and date_str == latest_td:
-        with SessionLocal() as s:
-            row = s.execute(
-                select(Report).where(Report.kind == "market_review", Report.ref == "daily", Report.date == date_str)
-            ).scalar_one_or_none()
-            if row is None:
-                row = Report(kind="market_review", ref="daily", date=date_str, data=review_payload)
-                s.add(row)
-            else:
-                row.data = review_payload
-                if row.ai_text:
-                    ai_rep = {
-                        "content": row.ai_text,
-                        "model": row.ai_model or "",
-                        "updated_at": row.updated_at.strftime("%Y-%m-%d %H:%M:%S") if row.updated_at else "",
-                    }
-            s.commit()
+    if indices and date_str == latest_td and pre_gate["conclusion_allowed"]:
+        now_dt = datetime.now()
+        today_s = now_dt.strftime("%Y-%m-%d")
+        is_closed_final = (date_str < today_s) or (not is_trade_date(today_s)) or ((now_dt.hour * 100 + now_dt.minute) >= 1505)
+        review_payload["is_closed"] = bool(is_closed_final)
+        review_payload["snapshot_at"] = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-        try:
-            from .periodic_data_ledger import record_daily_facts_to_duckdb
-            record_daily_facts_to_duckdb(date_str, review_payload, ind_df=ind_df)
-        except Exception as e:
-            log.debug("盘后事实写入 DuckDB 台账跳过: %s", e)
+        if is_closed_final:
+            with SessionLocal() as s:
+                row = s.execute(
+                    select(Report).where(Report.kind == "market_review", Report.ref == "daily", Report.date == date_str)
+                ).scalar_one_or_none()
+                if row is None:
+                    row = Report(kind="market_review", ref="daily", date=date_str, data=review_payload)
+                    s.add(row)
+                else:
+                    row.data = review_payload
+                    if row.ai_text:
+                        ai_rep = {
+                            "content": row.ai_text,
+                            "model": row.ai_model or "",
+                            "updated_at": row.updated_at.strftime("%Y-%m-%d %H:%M:%S") if row.updated_at else "",
+                        }
+                s.commit()
+
+            try:
+                from .periodic_data_ledger import record_daily_facts_to_duckdb
+                record_daily_facts_to_duckdb(date_str, review_payload, ind_df=ind_df)
+            except Exception as e:
+                log.debug("盘后事实写入 DuckDB 台账跳过: %s", e)
 
     review_payload["ai_report"] = ai_rep
     review_payload["card_config"] = get_review_card_config()

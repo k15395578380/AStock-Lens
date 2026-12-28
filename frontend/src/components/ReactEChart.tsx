@@ -1,28 +1,48 @@
 import React, { useEffect, useRef } from 'react';
 import * as echarts from 'echarts/core';
-import { BarChart, GaugeChart, LineChart } from 'echarts/charts';
+import {
+  BarChart,
+  CandlestickChart,
+  GaugeChart,
+  LineChart,
+  PieChart,
+  RadarChart,
+  ScatterChart,
+} from 'echarts/charts';
 import {
   AxisPointerComponent,
   DataZoomComponent,
   GridComponent,
   LegendComponent,
+  MarkAreaComponent,
   MarkLineComponent,
   MarkPointComponent,
+  RadarComponent,
+  TitleComponent,
   TooltipComponent,
+  VisualMapComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 
 echarts.use([
   LineChart,
   BarChart,
+  CandlestickChart,
   GaugeChart,
+  RadarChart,
+  PieChart,
+  ScatterChart,
   GridComponent,
+  RadarComponent,
+  TitleComponent,
   TooltipComponent,
   LegendComponent,
   DataZoomComponent,
+  MarkAreaComponent,
   MarkLineComponent,
   MarkPointComponent,
   AxisPointerComponent,
+  VisualMapComponent,
   CanvasRenderer,
 ]);
 
@@ -51,20 +71,32 @@ const ReactEChart: React.FC<ReactEChartProps> = ({
     instanceRef.current = chart;
 
     const ro = new ResizeObserver(() => {
-      chart.resize();
+      if (!chart.isDisposed()) {
+        try {
+          chart.resize();
+        } catch {
+          // ignore transient resize errors during unmount
+        }
+      }
     });
     ro.observe(el);
 
     return () => {
       ro.disconnect();
-      chart.dispose();
+      if (!chart.isDisposed()) {
+        chart.dispose();
+      }
       instanceRef.current = null;
     };
   }, []);
 
   useEffect(() => {
-    if (instanceRef.current && option) {
-      instanceRef.current.setOption(option, { notMerge, lazyUpdate });
+    const chart = instanceRef.current;
+    if (!chart || chart.isDisposed() || !option) return;
+    try {
+      chart.setOption(option, { notMerge, lazyUpdate });
+    } catch (err) {
+      console.error('[ReactEChart] setOption failed:', err);
     }
   }, [option, notMerge, lazyUpdate]);
 

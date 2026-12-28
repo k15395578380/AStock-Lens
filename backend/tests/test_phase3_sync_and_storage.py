@@ -65,9 +65,9 @@ class TestPhase3SyncAndStorage(unittest.TestCase):
     def test_scheduler_sync_after_market_non_blocking_and_timed(self) -> None:
         release_evt = threading.Event()
 
-        def _hung_macro(force: bool = False) -> dict:
+        def _hung_5y_facts(years: int = 5, force: bool = False) -> dict:
             release_evt.wait(timeout=4.0)
-            return {"synced": {}, "errors": {}}
+            return {"ok": True, "total_trading_days": 1235}
 
         fake_review = {
             "date": "2026-12-11",
@@ -79,8 +79,7 @@ class TestPhase3SyncAndStorage(unittest.TestCase):
             patch.object(scheduler, "latest_trade_date", return_value="2026-12-11"),
             patch.object(scheduler, "build_market_review_data", return_value=fake_review),
             patch.object(scheduler, "poll_telegraph_news", return_value={"inserted": 3}),
-            patch.object(periodic_data_ledger, "sync_macro_and_erp_ledger", side_effect=_hung_macro),
-            patch("app.services.sim_portfolio_service.get_portfolio_dashboard", return_value={"account": {"nav": 1.0523}}),
+            patch("app.services.signal_backtest_service.backfill_5y_market_history", side_effect=_hung_5y_facts),
             patch.object(scheduler.llm, "get_llm_config", return_value={"auto_review_ai": False}),
             patch.object(scheduler, "flush_p2_alert_digest", return_value={"sent": False}),
             patch.object(scheduler.cache, "cleanup", return_value=0),
@@ -96,8 +95,7 @@ class TestPhase3SyncAndStorage(unittest.TestCase):
         msg = res["message"]
         self.assertIn("盘后复盘(2026-12-11, 情绪62℃", msg)
         self.assertIn("快讯+3(", msg)
-        self.assertIn("模拟盘净值(1.0523", msg)
-        self.assertIn("宏观与ERP台账(超时跳过>0.35s)", msg)
+        self.assertNotIn("模拟盘净值", msg)
         self.assertIn("总耗时", msg)
 
     def test_review_extras_parallel_execution_and_timeout(self) -> None:

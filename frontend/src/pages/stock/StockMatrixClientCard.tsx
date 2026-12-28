@@ -51,6 +51,9 @@ export const StockMatrixClientCard: React.FC<StockMatrixClientCardProps> = ({
   const pal = getClientCardPalette(template);
   const dk = pal.isDark;
 
+  const nonHistCount =
+    (summary.paradigm_shift ?? 0) + (summary.hk_px_only ?? 0) + (summary.data_gap ?? 0);
+
   const heroStats: CardHeroStat[] = [
     {
       label: '研究覆盖标的',
@@ -63,8 +66,8 @@ export const StockMatrixClientCard: React.FC<StockMatrixClientCardProps> = ({
       tone: (summary.low ?? 0) > 0 ? 'up' : 'neutral',
     },
     {
-      label: '中枢 / 高位 / 次新',
-      value: `${summary.mid ?? 0}中 · ${summary.high ?? 0}高 · ${summary.new_sample ?? 0}次新`,
+      label: '中枢 / 高位 / 特殊',
+      value: `${summary.mid ?? 0}中 · ${summary.high ?? 0}高 · ${summary.new_sample ?? 0}次新${nonHistCount > 0 ? ` · ${nonHistCount}范式/无分位` : ''}`,
       tone: 'neutral',
     },
   ];
@@ -120,12 +123,20 @@ export const StockMatrixClientCard: React.FC<StockMatrixClientCardProps> = ({
         const tSt = TREND_STYLE[tr.trend_code || 'insufficient'] || TREND_STYLE.insufficient;
         const up = (it.pct ?? 0) >= 0;
 
+        const noHistPrefix =
+          va.watermark_code === 'new_sample'
+            ? '次新样本不足'
+            : va.watermark_code === 'paradigm_shift'
+              ? '范式切换'
+              : va.watermark_code === 'hk_px_only'
+                ? '港股同业锚'
+                : '历史样本暂缺';
         const oneLiner =
           ua.custom_verdict ||
           ua.custom_catalyst ||
           ai.one_liner ||
           (!va.history_valid
-            ? `次新样本不足 · 盯${(it.manual_anchors || ['景气度与PEG'])[0]}`
+            ? `${noHistPrefix} · 盯${(it.manual_anchors || ['景气度与PEG'])[0]}`
             : (va.dividend_floors?.[0]
                 ? `${va.dividend_floors[0].target_yield_pct}%股息垫≈${it.currency_symbol}${va.dividend_floors[0].implied_price}`
                 : (it.manual_anchors || ['盯下季盈利兑现'])[0]));
@@ -188,9 +199,7 @@ export const StockMatrixClientCard: React.FC<StockMatrixClientCardProps> = ({
                 {va.quick_anchor || '--'}
               </div>
               <div style={{ fontSize: 10.1, color: pal.subText, whiteSpace: 'nowrap' }}>
-                {va.history_valid
-                  ? (va.watermark_label || '--')
-                  : '次新·历史分位熔断'}
+                {va.watermark_label || (va.history_valid ? '--' : '历史分位已隔离')}
               </div>
             </div>
 

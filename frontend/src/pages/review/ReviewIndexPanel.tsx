@@ -171,7 +171,7 @@ export const ReviewIndexPanel: React.FC<ReviewIndexPanelProps> = ({
         }}
       >
         <div>
-          <div style={{ fontSize: 12, color: '#94a3b8' }}>沪深两市全天成交额</div>
+          <div style={{ fontSize: 12, color: '#94a3b8' }}>沪深京全市场成交额</div>
           <div style={{ fontSize: 20, fontWeight: 800 }}>
             {totalTurnoverYi ? `${totalTurnoverYi.toLocaleString()} 亿` : '--'}
           </div>

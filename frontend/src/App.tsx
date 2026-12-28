@@ -6,7 +6,9 @@ import {
   CalendarOutlined,
   CompassOutlined,
   DashboardOutlined,
+  EyeOutlined,
   FireOutlined,
+  FontSizeOutlined,
   FundProjectionScreenOutlined,
   LineChartOutlined,
   LockOutlined,
@@ -16,7 +18,7 @@ import {
   SoundOutlined,
 } from '@ant-design/icons';
 import { BrowserRouter, useLocation, useNavigate } from 'react-router-dom';
-import { apiFetch, invalidateApiCache } from './api';
+import { apiFetch } from './api';
 import { DailyOpsBar } from './components/DailyOpsBar';
 import { PageErrorBoundary } from './components/PageErrorBoundary';
 import { AccessModeProvider, useAccessMode } from './utils/accessMode';
@@ -61,11 +63,11 @@ function createLazyPage(path: string): React.LazyExoticComponent<React.Component
 }
 
 const PAGE_COMPONENTS: Record<string, React.LazyExoticComponent<React.ComponentType<any>>> = Object.fromEntries(
-  Object.keys(PAGE_LOADERS).map((p) => [p, createLazyPage(p)]),
+  Object.keys(PAGE_LOADERS).map((p) => [p, createLazyPage(p)])
 );
 
 const PREFETCH_MAP: Record<string, () => Promise<any>> = Object.fromEntries(
-  Object.entries(PAGE_LOADERS).map(([p, loader]) => [p, () => loader().catch(() => {})]),
+  Object.entries(PAGE_LOADERS).map(([p, loader]) => [p, () => loader().catch(() => {})])
 );
 
 interface WorkbenchTab {
@@ -88,16 +90,16 @@ interface WorkbenchGroup {
 const ADVISOR_WORKBENCHES: WorkbenchGroup[] = [
   {
     key: 'daily',
-    label: '对客出稿',
-    icon: <SoundOutlined />,
-    defaultPath: getRecommendedDailyPath(),
+    label: '每日对客台',
+    icon: <DashboardOutlined />,
+    defaultPath: '/morning-brief',
     tabs: [
       {
         path: '/morning-brief',
         label: '盘前速递',
         icon: <SoundOutlined />,
-        title: '盘前对客工作台',
-        subtitle: '隔夜外盘 · 精选催化 · 微信长卡出稿',
+        title: '盘前对客速递',
+        subtitle: '隔夜外盘 · 精选催化 · 质检门控与对客晨报',
       },
       {
         path: '/intraday-cockpit',
@@ -109,31 +111,38 @@ const ADVISOR_WORKBENCHES: WorkbenchGroup[] = [
       {
         path: '/review',
         label: '盘后复盘',
-        icon: <CompassOutlined />,
-        title: '盘后复盘与辅助写作',
-        subtitle: '量能情绪 · 梯队催化 · 宽基ETF资金观察',
+        icon: <DashboardOutlined />,
+        title: '盘后大盘复盘与胜率台账',
+        subtitle: '量能情绪 · 梯队催化 · 宽基ETF · 5年同温层真实胜率',
       },
-    ],
-  },
-  {
-    key: 'research',
-    label: '深度投研',
-    icon: <FundProjectionScreenOutlined />,
-    defaultPath: '/stock-research',
-    tabs: [
       {
         path: '/ipo-radar',
         label: '打新雷达',
         icon: <CalendarOutlined />,
         title: '每周打新雷达',
-        subtitle: 'A股/北交所 · 可转债 · 港股IPO · 自动推送',
+        subtitle: 'A股/北交所 · 可转债 · 排雷算账与对客转化引擎',
       },
+      {
+        path: '/etf-heat',
+        label: 'ETF热度',
+        icon: <FireOutlined />,
+        title: 'ETF 资产热度表',
+        subtitle: '8大类资金温度 · 21只头部ETF · 扣费历史轮动测算与防凑巧体检',
+      },
+    ],
+  },
+  {
+    key: 'research',
+    label: '按需投研台',
+    icon: <FundProjectionScreenOutlined />,
+    defaultPath: '/stock-research',
+    tabs: [
       {
         path: '/stock-research',
         label: '个股估值',
         icon: <RadarChartOutlined />,
         title: '跨市场个股与估值透视',
-        subtitle: 'A+H 名单解析 · 分行业估值范式 · 历史分位水位',
+        subtitle: 'A+H 名单解析 · 分行业估值范式 · 历史分位与白盒证据链',
       },
       {
         path: '/sector-lens',
@@ -146,7 +155,7 @@ const ADVISOR_WORKBENCHES: WorkbenchGroup[] = [
   },
   {
     key: 'ops',
-    label: '系统与资产',
+    label: '系统设置',
     icon: <SettingOutlined />,
     defaultPath: '/settings',
     tabs: [
@@ -161,7 +170,7 @@ const ADVISOR_WORKBENCHES: WorkbenchGroup[] = [
   },
 ];
 
-// 客户看盘端（云端对客默认视图，免登录）：纯看盘与自助投研，无出稿与系统设置
+// 客户看盘端（极简聚焦版）：看盘大厅 + 盘口/复盘 + 打新测算 + 个股/行业透视（已隐藏模拟盘）
 const CLIENT_WORKBENCHES: WorkbenchGroup[] = [
   {
     key: 'daily',
@@ -261,6 +270,38 @@ const MainShell: React.FC = () => {
   const [feedbackListOpen, setFeedbackListOpen] = useState(false);
   const [feedbackItems, setFeedbackItems] = useState<any[]>([]);
 
+  const submitFeedback = async () => {
+    const text = feedbackText.trim();
+    if (!text) {
+      message.warning('请先填写体验建议');
+      return;
+    }
+    setFeedbackBusy(true);
+    try {
+      const res: any = await apiFetch('/api/client/feedback', {
+        method: 'POST',
+        body: JSON.stringify({ text, page: location.pathname }),
+      });
+      if (!res?.ok) throw new Error('提交失败');
+      message.success('感谢建议，主理人会尽快查看');
+      setFeedbackText('');
+      setFeedbackOpen(false);
+    } catch {
+      message.error('提交失败，请稍后再试');
+    } finally {
+      setFeedbackBusy(false);
+    }
+  };
+
+  const loadFeedback = async () => {
+    try {
+      const res: any = await apiFetch('/api/advisor/feedback');
+      setFeedbackItems(Array.isArray(res?.items) ? res.items : []);
+    } catch {
+      setFeedbackItems([]);
+    }
+  };
+
   const toggleLargeFont = () => {
     setLargeFont((prev) => {
       const next = !prev;
@@ -306,7 +347,7 @@ const MainShell: React.FC = () => {
     pullHealth();
     const timer = window.setInterval(pullHealth, 60_000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [serverRole]);
 
   const prefetchWorkbench = (wb: WorkbenchGroup) => {
     PREFETCH_MAP[wb.defaultPath]?.().catch(() => {});
@@ -320,60 +361,37 @@ const MainShell: React.FC = () => {
   };
 
   const handleAdvisorLogin = async () => {
-    const token = loginToken.trim();
-    if (!token) {
+    if (!loginToken.trim()) {
       message.warning('请输入主理人口令');
       return;
     }
     setLoginBusy(true);
     try {
-      await loginAdvisor(token);
-      message.success('已解锁主理人工作台');
+      await loginAdvisor(loginToken.trim());
       setLoginOpen(false);
       setLoginToken('');
-    } catch (err: any) {
-      message.error(err?.message || '主理人身份验证失败');
+      message.success('已切换为主理人完整工作台');
+    } catch (e: any) {
+      message.error(e?.message || '口令校验失败');
     } finally {
       setLoginBusy(false);
     }
   };
 
-  const submitFeedback = async () => {
-    const text = feedbackText.trim();
-    if (!text) {
-      message.warning('请先填写体验建议');
-      return;
-    }
-    setFeedbackBusy(true);
+  const handleAdvisorLogout = async () => {
     try {
-      const res: any = await apiFetch('/api/client/feedback', {
-        method: 'POST',
-        body: JSON.stringify({ text, page: location.pathname }),
-      });
-      if (!res?.ok) throw new Error('提交失败');
-      message.success('感谢建议，主理人会逐条查看');
-      setFeedbackText('');
-      setFeedbackOpen(false);
-    } catch {
-      message.error('提交失败，请稍后再试');
-    } finally {
-      setFeedbackBusy(false);
-    }
-  };
-
-  const loadFeedback = async () => {
-    try {
-      const res: any = await apiFetch('/api/advisor/feedback');
-      setFeedbackItems(Array.isArray(res?.items) ? res.items : []);
-    } catch {
-      setFeedbackItems([]);
+      await logoutAdvisor();
+      message.success('已切回客户看盘端');
+    } catch (e: any) {
+      message.error(e?.message || '退出失败');
     }
   };
 
   return (
-    <Layout style={{ minHeight: '100vh', background: '#F4F6FA' }} className={largeFont ? 'astock-large-font' : undefined}>
+    <Layout className={largeFont ? 'astock-large-font' : ''} style={{ minHeight: '100vh', background: '#EEF2F6' }}>
       <Sider
         className="astock-sider"
+        theme="light"
         collapsible
         collapsed={collapsed}
         onCollapse={setCollapsed}
@@ -386,29 +404,29 @@ const MainShell: React.FC = () => {
             alignItems: 'center',
             justifyContent: collapsed ? 'center' : 'flex-start',
             padding: collapsed ? 0 : '0 18px',
-            borderBottom: '1px solid rgba(255,255,255,0.07)',
+            borderBottom: '1px solid #E2E8F0',
             cursor: 'pointer',
             userSelect: 'none',
           }}
-          onClick={() => navigate(activeWorkbench.defaultPath)}
+          onClick={() => navigate(isClientView ? '/client-watch' : getRecommendedDailyPath())}
         >
           <span
             style={{
-              color: '#D4B46A',
+              color: '#1D4ED8',
               marginRight: collapsed ? 0 : 10,
-              fontSize: 21,
+              fontSize: 22,
               lineHeight: 1,
-              textShadow: '0 0 12px rgba(212, 180, 106, 0.35)',
+              fontWeight: 800,
             }}
           >
             ◈
           </span>
           {!collapsed && (
             <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.2 }}>
-              <span style={{ color: '#F8FAFC', fontWeight: 700, fontSize: 15.5, letterSpacing: 0.5 }}>
+              <span style={{ color: '#0F172A', fontWeight: 800, fontSize: 16, letterSpacing: 0.4 }}>
                 AStock Lens
               </span>
-              <span style={{ color: 'rgba(212, 180, 106, 0.8)', fontSize: 10.5, letterSpacing: 1.1, marginTop: 2 }}>
+              <span style={{ color: '#1D4ED8', fontSize: 11, fontWeight: 700, letterSpacing: 0.8, marginTop: 2 }}>
                 {isClientView ? '私享看盘端 · 护眼版' : '主理人工作台 · PRO'}
               </span>
             </div>
@@ -416,7 +434,7 @@ const MainShell: React.FC = () => {
         </div>
 
         <Menu
-          theme="dark"
+          theme="light"
           mode="inline"
           selectedKeys={[activeWorkbench.key]}
           onClick={({ key }) => {
@@ -433,8 +451,8 @@ const MainShell: React.FC = () => {
         />
 
         {!collapsed && (
-          <div style={{ padding: '14px 16px', marginTop: 'auto', opacity: 0.72 }}>
-            <div style={{ fontSize: 11, color: 'rgba(248,250,252,0.55)', marginBottom: 6 }}>
+          <div style={{ padding: '14px 14px', marginTop: 'auto', borderTop: '1px solid #E2E8F0' }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: '#475569', marginBottom: 8 }}>
               {isClientView ? '功能直达' : '当前工作台直达'}
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -446,13 +464,14 @@ const MainShell: React.FC = () => {
                     onMouseEnter={() => PREFETCH_MAP[t.path]?.().catch(() => {})}
                     onClick={() => navigate(t.path)}
                     style={{
-                      fontSize: 12.5,
-                      padding: '5px 10px',
+                      fontSize: 13.5,
+                      padding: '6px 10px',
                       borderRadius: 6,
                       cursor: 'pointer',
-                      color: isCur ? '#F8FAFC' : 'rgba(248,250,252,0.72)',
-                      background: isCur ? 'rgba(212,180,106,0.18)' : 'transparent',
-                      fontWeight: isCur ? 600 : 400,
+                      color: isCur ? '#1D4ED8' : '#334155',
+                      background: isCur ? '#EFF6FF' : 'transparent',
+                      borderLeft: isCur ? '3px solid #1D4ED8' : '3px solid transparent',
+                      fontWeight: isCur ? 700 : 500,
                     }}
                   >
                     {t.label}
@@ -464,19 +483,21 @@ const MainShell: React.FC = () => {
         )}
       </Sider>
 
-      <Layout style={{ background: '#F4F6FA' }}>
+      <Layout style={{ background: '#EEF2F6' }}>
         <Header
           className="astock-header"
           style={{
-            padding: '0 24px',
+            padding: '0 20px',
             height: 58,
+            lineHeight: 'normal',
+            overflow: 'hidden',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 12,
           }}
         >
-          <Space size={14} align="center" wrap={false}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, flex: 1, overflow: 'hidden' }}>
             <Segmented
               key={`${isClientView ? 'client' : 'advisor'}_${activeWorkbench.key}`}
               value={activeTab.path}
@@ -490,57 +511,119 @@ const MainShell: React.FC = () => {
                 ),
               }))}
             />
-            <Text type="secondary" style={{ fontSize: 12, color: '#64748B' }}>
+            <Text
+              type="secondary"
+              style={{
+                fontSize: 12,
+                color: '#64748B',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                minWidth: 0,
+              }}
+              title={activeTab.subtitle}
+            >
               {activeTab.subtitle}
             </Text>
-          </Space>
+          </div>
 
-          <Space size={10} wrap>
+          <Space size={8} style={{ flexShrink: 0 }}>
+            {health?.market && (
+              <>
+                <Tag
+                  bordered={false}
+                  style={{
+                    marginInlineEnd: 0,
+                    padding: '2px 10px',
+                    borderRadius: 999,
+                    fontWeight: 500,
+                    background: health.market.is_market_open ? 'rgba(16, 185, 129, 0.12)' : '#F1F5F9',
+                    color: health.market.is_market_open ? '#047857' : '#475569',
+                  }}
+                >
+                  {health.market.is_market_open && <span className="astock-live-dot" />}
+                  {health.market.status_label}
+                </Tag>
+                <Text
+                  className="financial-num"
+                  style={{
+                    fontSize: 12.5,
+                    color: '#475569',
+                    background: '#F8FAFC',
+                    border: '1px solid rgba(15, 23, 42, 0.07)',
+                    borderRadius: 999,
+                    padding: '2px 10px',
+                    lineHeight: '20px',
+                  }}
+                >
+                  基准日 {health.market.benchmark_date}
+                </Text>
+              </>
+            )}
+
+            <Button
+              size="small"
+              icon={<FontSizeOutlined />}
+              type={largeFont ? 'primary' : 'default'}
+              onClick={toggleLargeFont}
+            >
+              {largeFont ? '大字护眼·开' : '大字护眼'}
+            </Button>
+
             {canSwitchPreview && (
               <Button
                 size="small"
-                icon={isClientView ? <LockOutlined /> : <EyeOutlined2 />}
+                icon={<EyeOutlined />}
                 type={isClientView ? 'primary' : 'default'}
                 ghost={isClientView}
                 onClick={() => {
                   const next = !isClientView;
                   setPreviewClient(next);
-                  navigate(next ? '/client-watch' : getRecommendedDailyPath(), { replace: true });
+                  navigate(next ? '/client-watch' : getRecommendedDailyPath());
                 }}
               >
                 {isClientView ? '切回主理人台' : '客户看盘端'}
               </Button>
             )}
-            {deployMode === 'cloud' && serverRole === 'client' && (
-              <Button
-                size="small"
-                icon={<LockOutlined />}
-                type="primary"
-                onClick={() => setLoginOpen(true)}
-              >
-                主理人入口
-              </Button>
-            )}
+
             {deployMode === 'cloud' && serverRole === 'advisor' && (
-              <Button
-                size="small"
-                icon={<LogoutOutlined />}
-                onClick={() => logoutAdvisor()}
-              >
+              <Button size="small" icon={<LogoutOutlined />} onClick={handleAdvisorLogout}>
                 退出主理人
               </Button>
             )}
-            <Button
-              size="small"
-              onClick={toggleLargeFont}
-            >
-              {largeFont ? '标准字号' : '大字护眼'}
-            </Button>
-            {!isClientView && <DailyOpsBar />}
+
+            {!isClientView && (
+              <Tag
+                bordered={false}
+                style={{
+                  cursor: 'pointer',
+                  marginInlineEnd: 0,
+                  padding: '2px 10px',
+                  borderRadius: 999,
+                  fontWeight: 500,
+                  background:
+                    health === null
+                      ? '#F1F5F9'
+                      : health.ai_configured
+                        ? 'rgba(29, 78, 216, 0.1)'
+                        : 'rgba(217, 119, 6, 0.12)',
+                  color:
+                    health === null ? '#64748B' : health.ai_configured ? '#1D4ED8' : '#B45309',
+                }}
+                onClick={() => navigate('/settings')}
+              >
+                {health === null
+                  ? '状态检测中...'
+                  : health.ai_configured
+                    ? '● AI 引擎就绪'
+                    : '点击配置 AI Key'}
+              </Tag>
+            )}
           </Space>
         </Header>
 
         <Content style={{ margin: '18px 22px 0', minHeight: 360 }}>
+          {!isClientView && <DailyOpsBar />}
           {(() => {
             const path = activeTab.path;
             const PageComp = PAGE_COMPONENTS[path];
@@ -608,33 +691,6 @@ const MainShell: React.FC = () => {
       </Layout>
 
       <Modal
-        open={loginOpen}
-        title="主理人身份验证"
-        okText="解锁工作台"
-        cancelText="取消"
-        confirmLoading={loginBusy}
-        onOk={handleAdvisorLogin}
-        onCancel={() => {
-          setLoginOpen(false);
-          setLoginToken('');
-        }}
-        width={380}
-      >
-        <Space direction="vertical" size={10} style={{ width: '100%' }}>
-          <Text type="secondary" style={{ fontSize: 12.5 }}>
-            输入云端环境变量 <code>ASTOCK_ADVISOR_TOKEN</code> 即可解锁对客长文、话术库、运营闭环与系统设置。
-          </Text>
-          <Input.Password
-            placeholder="请输入主理人口令"
-            value={loginToken}
-            onChange={(e) => setLoginToken(e.target.value)}
-            onPressEnter={handleAdvisorLogin}
-            autoFocus
-          />
-        </Space>
-      </Modal>
-
-      <Modal
         open={feedbackOpen}
         title="体验建议"
         okText="提交"
@@ -684,13 +740,36 @@ const MainShell: React.FC = () => {
           </Space>
         )}
       </Modal>
+
+      <Modal
+        open={loginOpen}
+        title="主理人身份验证"
+        okText="解锁工作台"
+        cancelText="取消"
+        confirmLoading={loginBusy}
+        onOk={handleAdvisorLogin}
+        onCancel={() => {
+          setLoginOpen(false);
+          setLoginToken('');
+        }}
+        width={380}
+      >
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <Text type="secondary" style={{ fontSize: 12.5 }}>
+            输入云端环境变量 `ASTOCK_ADVISOR_TOKEN` 即可解锁对客长文、话术库、运营闭环与系统设置。
+          </Text>
+          <Input.Password
+            placeholder="请输入主理人口令"
+            value={loginToken}
+            onChange={(e) => setLoginToken(e.target.value)}
+            onPressEnter={handleAdvisorLogin}
+            autoFocus
+          />
+        </Space>
+      </Modal>
     </Layout>
   );
 };
-
-const EyeOutlined2 = () => {
-  return <span>👁</span>;
-}
 
 export const App: React.FC = () => {
   return (

@@ -303,7 +303,7 @@ def get_weekly_review_and_calendar(force: bool = False) -> dict[str, Any]:
         # 4. 宽基 ETF 近 5 次披露份额净变动 + 周度龙虎榜主力上卷 + 下周硬防线
         etf_week_note = "暂无近5日宽基ETF份额变动数据"
         try:
-            etf_ov = get_etf_flow_overview(window="3m", force=False)
+            etf_ov = get_etf_flow_overview(window="3m", force=False, include_spot=False)
             ser = etf_ov.get("series") or []
             if len(ser) >= 2:
                 s_end = ser[-1]

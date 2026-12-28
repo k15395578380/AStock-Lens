@@ -161,7 +161,10 @@ def compute_next_day_hard_defenses(
     sh_def = next((x for x in index_lines if x["symbol"] == "sh000001"), None)
     cy_def = next((x for x in index_lines if x["symbol"] == "sz399006"), None)
 
-    temp_v = int(sentiment_temp) if sentiment_temp is not None else 50
+    try:
+        temp_v = int(float(sentiment_temp)) if sentiment_temp not in (None, "") else 50
+    except (TypeError, ValueError):
+        temp_v = 50
     vol_atk = vol_def.get("p75_attack_yi") or 13500
     vol_def_yi = vol_def.get("p25_defense_yi") or 10000
     avg_5d = vol_def.get("avg_5d_yi") or 12000

@@ -289,11 +289,12 @@ def _ai_curate_single_pass(
     # Phase 1 紧凑行格式压缩候选电报上下文，输入 Token 直降 ~40% 且利于 Prefix Caching
     news_lines = [
         f"[{c['id']}] {c['time']} | {c['source']} | {c['level']} | {c['title']}"
-        + (f" — {c['raw_body'][:120]}" if c.get("raw_body") and c["raw_body"] != c["title"] else "")
-        for c in candidates[:18]
+        + (f" — {c['raw_body'][:80]}" if c.get("raw_body") and c["raw_body"] != c["title"] else "")
+        for c in candidates[:12]
     ]
 
-    sys_prompt = (
+    from .tiger_memory import phase_prompt
+    sys_prompt = phase_prompt(market_ctx["curve_date"], "intraday", at=market_ctx.get("snapshot_time")) + "\n" + (
         "你是 A 股【盘中快报总编兼风控定稿官】。请基于当前时刻真实盘面快照与候选电报，"
         f"一次性完成：1) 挑选最多 {limit} 条真正能解释今日 A 股大盘或领涨主线的核心催化；"
         "2) 校验定调徽章与四大指数正负方向及涨跌家数是否一致；"
@@ -306,12 +307,12 @@ def _ai_curate_single_pass(
         "   - `stage_verdict`（当前盘面定调）：1~2句（35~75字），明确钉死当前水温与基调；\n"
         "   - `key_variables`（盘中核心变量）：1句（30~65字），点出量能预估、大小盘剪刀差或主线分化中的最大矛盾；\n"
         "   - `watch_signals`（关键观察与应对路标）：数组（1~2条，每条28~58字，不带序号），只点明后半程/尾盘真正有博弈价值的量能/主线验证锚点与中性仓位纪律；单边普跌没行情的板块直接跳过，严禁机械写观察是否企稳或硬塞红利底仓；\n"
-        "   - `polished_headline`：10~24字纯客观盘面数据与事实凝练标题。\n"
+        "   - `polished_headline`：18~32字标题，前半用真实异动，后半给出观点，不用第一人称。\n"
         + ANTI_AI_SLOP_PROMPT_BLOCK
         + "严格仅输出一个 JSON 对象，不要附加任何解释文字：\n"
         '{"catalysts": [{"id": 123, "title": "完整客观一句话。"}], '
         '"badge_text": "不超过14字", "badge_bg": "#d97706", '
-        '"polished_headline": "10~24字客观事实标题", '
+        '"polished_headline": "事实，判断", '
         '"stage_verdict": "...", "key_variables": "...", "watch_signals": ["...", "..."]}'
     )
 
@@ -331,9 +332,9 @@ def _ai_curate_single_pass(
             ],
             scene="intraday_catalyst_editor",
             temperature=0.15,
-            max_tokens=1100,
+            max_tokens=900,
             expected_type=dict,
-            read_timeout=36.0,
+            read_timeout=28.0,
         )
     except Exception as e:
         log.warning("盘中单次采编降级至规则兜底: %s", e)
@@ -436,6 +437,7 @@ def _execute_curate_pipeline(
             }
             for c in final_catalysts[:limit]
         ],
+        "snapshot_time": snapshot_time,
         "polished_headline": polished_headline,
         "stage_verdict": ai_verdict,
         "key_variables": ai_vars,
@@ -473,15 +475,11 @@ def curate_intraday_flash_brief(
     candidates, _max_id, window = _collect_intraday_candidates(curve_date, snapshot_time, up_names, max_pool=20)
     rule_badge = build_rule_verdict_badge(indices_bar, me, vp, ss)
 
-    hh, mm = (snapshot_time or "15:00").split(":")[:2]
-    try:
-        bucket_30m = f"{hh}{int(mm) // 30 * 30:02d}"
-    except ValueError:
-        bucket_30m = "1500"
-    # 稳定 30 分钟桶指纹：普通 P2 电报不击穿缓存，仅在窗口内出现新 P1 重磅快讯时刷新归因
-    lead_sec = up_names[0] if up_names else "none"
+    hh = (snapshot_time or "15:00").split(":")[0].strip()
+    bucket_60m = f"{hh.zfill(2)}00" if hh.isdigit() else "1500"
+    # 稳定 60 分钟桶指纹：移除高频轮动的领涨第一板块，仅在盘面定调颜色切换或窗口内出现新 P1 重磅快讯时刷新归因
     max_p1_id = max((int(c["id"]) for c in candidates if c.get("level") == "P1"), default=0)
-    cache_key = f"intraday:curated_flash:v7:{curve_date}:{bucket_30m}:{lead_sec}:{rule_badge['bg']}:p1_{max_p1_id}"
+    cache_key = f"intraday:curated_flash:v8:{curve_date}:{bucket_60m}:{rule_badge['bg']}:p1_{max_p1_id}"
     if not force:
         cached_res = cache.get(cache_key)
         if isinstance(cached_res, dict) and "catalysts" in cached_res and "verdict_badge" in cached_res:

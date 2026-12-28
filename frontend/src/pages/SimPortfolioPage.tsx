@@ -27,6 +27,7 @@ import {
   SwapOutlined,
 } from '@ant-design/icons';
 import { apiFetch, fmtPct } from '../api';
+import { useAccessMode } from '../utils/accessMode';
 import { copyTextWithComplianceCheck, exportCardElementToPng } from '../utils/cardExport';
 
 const { Text } = Typography;
@@ -130,6 +131,7 @@ const NavCurveSvg: React.FC<{ curve: any[] }> = ({ curve }) => {
 };
 
 export const SimPortfolioPage: React.FC = () => {
+  const { isClientView } = useAccessMode();
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -320,7 +322,9 @@ export const SimPortfolioPage: React.FC = () => {
             <Space size={8} align="center">
               <Text strong style={{ fontSize: 16 }}>{acc.name || '知行合一 · 公开模拟盘'}</Text>
               <Tag color="blue" style={{ margin: 0 }}>基准：沪深300</Tag>
-              <Button size="small" icon={<EditOutlined />} onClick={() => setEditOpen(true)}>修改宣言</Button>
+              {!isClientView && (
+                <Button size="small" icon={<EditOutlined />} onClick={() => setEditOpen(true)}>修改宣言</Button>
+              )}
             </Space>
             <div style={{ fontSize: 12.5, color: '#64748B', marginTop: 4 }}>
               策略思路：{acc.philosophy || '--'}
@@ -328,23 +332,27 @@ export const SimPortfolioPage: React.FC = () => {
           </div>
           <Space size={8} wrap>
             <Button icon={<ReloadOutlined />} onClick={loadData} loading={loading}>刷新现价</Button>
-            <Button
-              icon={<CopyOutlined />}
-              onClick={() => copyTextWithComplianceCheck(data?.wechat_report || '', '模拟盘实盘汇报')}
-            >
-              复制对客汇报
-            </Button>
-            <Button type="primary" icon={<CameraOutlined />} loading={exporting} onClick={handleExportPng}>
-              导出实盘跟踪长卡
-            </Button>
-            <Popconfirm
-              title="确定清空持仓与交割记录，重置为 100 万初始资金吗？"
-              onConfirm={handleResetAccount}
-              okText="确认重置"
-              cancelText="取消"
-            >
-              <Button danger size="small">重置账户</Button>
-            </Popconfirm>
+            {!isClientView && (
+              <>
+                <Button
+                  icon={<CopyOutlined />}
+                  onClick={() => copyTextWithComplianceCheck(data?.wechat_report || '', '模拟盘实盘汇报')}
+                >
+                  复制对客汇报
+                </Button>
+                <Button type="primary" icon={<CameraOutlined />} loading={exporting} onClick={handleExportPng}>
+                  导出实盘跟踪长卡
+                </Button>
+                <Popconfirm
+                  title="确定清空持仓与交割记录，重置为 100 万初始资金吗？"
+                  onConfirm={handleResetAccount}
+                  okText="确认重置"
+                  cancelText="取消"
+                >
+                  <Button danger size="small">重置账户</Button>
+                </Popconfirm>
+              </>
+            )}
           </Space>
         </div>
       </Card>
@@ -401,8 +409,9 @@ export const SimPortfolioPage: React.FC = () => {
         </Col>
       </Row>
 
-      {/* 知行合一调仓下单面板 + 净值曲线长卡 */}
+      {/* 知行合一调仓下单面板（仅主理人可见）+ 净值曲线长卡 */}
       <Row gutter={14}>
+        {!isClientView && (
         <Col xs={24} lg={9}>
           <Card size="small" title={<Space><SwapOutlined /><span>模拟下单 / 调仓记账（A股 T+1 规则）</span></Space>}>
             <Space direction="vertical" size={10} style={{ width: '100%' }}>
@@ -528,8 +537,9 @@ export const SimPortfolioPage: React.FC = () => {
             </Space>
           </Card>
         </Col>
+        )}
 
-        <Col xs={24} lg={15}>
+        <Col xs={24} lg={isClientView ? 24 : 15}>
           {/* 可导出对客实盘长卡容器 */}
           <div
             id="sim-portfolio-client-card"
@@ -623,15 +633,19 @@ export const SimPortfolioPage: React.FC = () => {
                       </span>
                     ),
                   },
-                  {
-                    title: '快捷',
-                    render: (_: any, r: any) => (
-                      <Space size={4}>
-                        <Button size="small" onClick={() => handleQuickFill(r, 'BUY')}>加</Button>
-                        <Button size="small" danger disabled={r.available_shares <= 0} onClick={() => handleQuickFill(r, 'SELL')}>卖</Button>
-                      </Space>
-                    ),
-                  },
+                  ...(!isClientView
+                    ? [
+                        {
+                          title: '快捷',
+                          render: (_: any, r: any) => (
+                            <Space size={4}>
+                              <Button size="small" onClick={() => handleQuickFill(r, 'BUY')}>加</Button>
+                              <Button size="small" danger disabled={r.available_shares <= 0} onClick={() => handleQuickFill(r, 'SELL')}>卖</Button>
+                            </Space>
+                          ),
+                        },
+                      ]
+                    : []),
                 ]}
               />
             )}

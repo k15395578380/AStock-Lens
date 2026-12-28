@@ -296,6 +296,146 @@ class ChromiumCDPPool:
                 self._stop_locked()
                 raise
 
+    def render_png_via_ws(
+        self,
+        ws_url: str,
+        html: str,
+        *,
+        width: int = 1200,
+        height: int = 0,
+        scale: int = 3,
+        timeout_sec: float = 20.0,
+    ) -> bytes:
+        """通过已有 CDP 浏览器 WebSocket 渲染 HTML 为 3x 高清 PNG 字节流。"""
+        with _ws_connect(ws_url, timeout=min(10.0, timeout_sec)) as ws:
+            cdp = _CDPSession(ws)
+            target = cdp.send("Target.createTarget", {"url": "about:blank"}, timeout=timeout_sec)
+            target_id = str(target.get("targetId") or "")
+            if not target_id:
+                raise RuntimeError("CDP Target.createTarget 未返回 targetId")
+            try:
+                attached = cdp.send(
+                    "Target.attachToTarget",
+                    {"targetId": target_id, "flatten": True},
+                    timeout=timeout_sec,
+                )
+                session_id = str(attached.get("sessionId") or "")
+                if not session_id:
+                    raise RuntimeError("CDP Target.attachToTarget 未返回 sessionId")
+
+                cdp.send("Page.enable", session_id=session_id, timeout=timeout_sec)
+                init_h = max(320, int(height) if height and height > 0 else 800)
+                cdp.send(
+                    "Emulation.setDeviceMetricsOverride",
+                    {
+                        "width": int(width),
+                        "height": init_h,
+                        "deviceScaleFactor": max(1, min(4, int(scale))),
+                        "mobile": False,
+                    },
+                    session_id=session_id,
+                    timeout=timeout_sec,
+                )
+                tree = cdp.send("Page.getFrameTree", session_id=session_id, timeout=timeout_sec)
+                frame_id = str((tree.get("frameTree") or {}).get("frame", {}).get("id") or "")
+                cdp.send(
+                    "Page.setDocumentContent",
+                    {"frameId": frame_id, "html": html},
+                    session_id=session_id,
+                    timeout=timeout_sec,
+                )
+                try:
+                    eval_res = cdp.send(
+                        "Runtime.evaluate",
+                        {
+                            "expression": "(async () => { if (document.fonts && document.fonts.ready) { await document.fonts.ready; } const el = document.getElementById('export-root') || document.body; return Math.ceil(el.getBoundingClientRect().height); })()",
+                            "awaitPromise": True,
+                            "returnByValue": True,
+                        },
+                        session_id=session_id,
+                        timeout=min(3.0, timeout_sec),
+                    )
+                    measured_h = int(((eval_res.get("result") or {}).get("value")) or 0)
+                except Exception:
+                    measured_h = 0
+
+                final_h = int(height) if (height and height > 0) else max(300, measured_h or init_h)
+                cdp.send(
+                    "Emulation.setDeviceMetricsOverride",
+                    {
+                        "width": int(width),
+                        "height": final_h,
+                        "deviceScaleFactor": max(1, min(4, int(scale))),
+                        "mobile": False,
+                    },
+                    session_id=session_id,
+                    timeout=timeout_sec,
+                )
+                shot = cdp.send(
+                    "Page.captureScreenshot",
+                    {
+                        "format": "png",
+                        "captureBeyondViewport": True,
+                        "clip": {
+                            "x": 0,
+                            "y": 0,
+                            "width": int(width),
+                            "height": final_h,
+                            "scale": 1,
+                        },
+                    },
+                    session_id=session_id,
+                    timeout=timeout_sec,
+                )
+                b64_data = str(shot.get("data") or "")
+                if not b64_data:
+                    raise RuntimeError("CDP Page.captureScreenshot 返回空数据")
+                return base64.b64decode(b64_data)
+            finally:
+                try:
+                    cdp.send("Target.closeTarget", {"targetId": target_id}, timeout=5.0)
+                except Exception:
+                    pass
+
+    def render_png(
+        self,
+        html: str,
+        *,
+        width: int = 1200,
+        height: int = 0,
+        scale: int = 3,
+        browser_path: str | None = None,
+        timeout_sec: int = 20,
+    ) -> tuple[bytes, str]:
+        """复用常驻 Chromium CDP 渲染 HTML 为 3x 高清 PNG，返回 (png_bytes, engine_name)。"""
+        bpath = browser_path or (self._browser_finder() if self._browser_finder else None)
+        if not bpath:
+            from .pdf_export_service import find_headless_browser
+            bpath = find_headless_browser()
+        if not bpath:
+            raise RuntimeError("未找到可用的 Chromium 浏览器")
+
+        with self._lock:
+            ws_url = self._ensure_browser_locked(bpath, startup_timeout=min(10.0, float(timeout_sec)))
+            try:
+                png_bytes = self.render_png_via_ws(
+                    ws_url,
+                    html,
+                    width=width,
+                    height=height,
+                    scale=scale,
+                    timeout_sec=float(timeout_sec),
+                )
+                if not png_bytes or len(png_bytes) <= 256:
+                    raise RuntimeError("CDP 渲染生成的 PNG 字节过小")
+                self._jobs_done += 1
+                self._last_used_at = time.monotonic()
+                self._schedule_reaper()
+                return png_bytes, f"chrome_cdp_pool({self._browser_name or Path(bpath).name})"
+            except Exception:
+                self._stop_locked()
+                raise
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             alive = self._proc is not None and self._proc.poll() is None

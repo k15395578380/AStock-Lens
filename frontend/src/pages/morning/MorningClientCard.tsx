@@ -1,3 +1,5 @@
+import { Dakang } from '../../components/Dakang';
+import { MarketThread, priorRows, ResearchRows, intradayLines } from '../../components/MarketThread';
 import React, { useState } from 'react';
 import { Alert, Button, Card, Input, Segmented, Space, Tabs } from 'antd';
 import {
@@ -31,6 +33,8 @@ import {
 import { CardHeroSpec, CardHeroStat, checkHeadlineCompliance } from '../../utils/complianceGuard';
 import { StyleSampleActions } from '../../components/StyleSampleActions';
 import { copyTextWithComplianceCheck, exportCardElementToPng, printCardElement } from '../../utils/cardExport';
+import { SyncOutlined } from '@ant-design/icons';
+import { ActionStripNode } from './MorningActionStrip';
 import { HighlightedText, MiniIntradaySvg } from './MorningShared';
 
 interface MorningClientCardProps {
@@ -40,8 +44,11 @@ interface MorningClientCardProps {
   complianceFooter: string;
   pickedNewsItems: any[];
   aiCardNews: any[] | null;
+  todayActionStrip?: ActionStripNode[];
+  includeActionStrip?: boolean;
   wechatCopy: string;
   onChangeWechatCopy: (v: string) => void;
+  onSyncLocalWechat?: (overrideHeadline?: string) => void;
   dividendScript: string;
   onChangeDividendScript: (v: string) => void;
   growthScript: string;
@@ -84,8 +91,11 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
   complianceFooter,
   pickedNewsItems,
   aiCardNews,
+  todayActionStrip = [],
+  includeActionStrip = true,
   wechatCopy,
   onChangeWechatCopy,
+  onSyncLocalWechat,
   dividendScript,
   onChangeDividendScript,
   growthScript,
@@ -107,7 +117,6 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
   const anchors: any[] = ws?.global_anchors || [];
   const rateAnchors = anchors.filter((a) => a.category === 'fx' || a.category === 'rate');
   const newsList: any[] = ws?.overnight_news || [];
-  const keyPoints: any[] = ws?.key_points || [];
   const cardSpec = ws?.drafts?.card_spec || {};
   const snap = ws?.yesterday_snapshot || {};
   const topInds: any[] = snap.industry_rank?.top || [];
@@ -148,7 +157,11 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
     (intradayList[0]
       ? `隔夜${intradayList[0].name}${fmtPct(intradayList[0].pct)}，前日两市成交${snap.total_turnover_yi ?? '--'}亿`
       : cardSpec.subtitle || '隔夜全球映射与盘前核心观察');
-  const templateHeadline = deriveMorningThesis(resolvedVerdict, fallbackHeadline);
+  React.useEffect(()=>setCustomHeadline(''),[ws?.today_date, ws?.ai_headline]);
+  const aiTitle = String(ws?.ai_headline || '').trim();
+  const templateHeadline = aiTitle.includes('，') && !/我|咱/.test(aiTitle) && checkHeadlineCompliance(aiTitle).passed ? aiTitle : intradayList[0]?.pct != null
+    ? `隔夜${intradayList[0].name}${fmtPct(intradayList[0].pct)}，${intradayList[0].pct < 0 ? '开盘先看低位承接' : '开盘看强势能否延续'}`
+    : deriveMorningThesis(resolvedVerdict, fallbackHeadline);
   const effectiveHeadline = (customHeadline.trim() || templateHeadline).trim();
   const heroStats: CardHeroStat[] =
     backendHero?.hero_stats && backendHero.hero_stats.length > 0
@@ -201,354 +214,335 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
     resolvedSignals.length > 0 ? resolvedSignals : resolvedVerdict ? [resolvedVerdict] : [];
 
   const compactSubtitle = [
-    rateAnchors[0] ? `${rateAnchors[0].name.replace('收益率', '')} ${rateAnchors[0].value}` : '',
-    priorVerif?.available && priorVerif?.hit_label ? `前日定调印证：${priorVerif.hit_label}` : '',
-    ws?.ipo_today_banner?.has_events ? ws.ipo_today_banner.summary_line : '',
-  ]
-    .filter(Boolean)
+    snap.total_turnover_yi && '上个交易日成交 '+snap.total_turnover_yi+'亿',
+    topInds[0]?.name && '强势 '+topInds[0].name,
+    botInds[0]?.name && '弱势 '+botInds[0].name,
+  ].filter(Boolean)
     .join(' · ');
 
-  const renderOverseasGrid = (
-    items: any[],
-    pal: ReturnType<typeof getClientCardPalette>,
-    cols = 3,
-    svgHeight = 32,
-  ) => (
-    <div style={{ display: 'grid', gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gap: 8 }}>
-      {items.map((it: any) => {
-        const up = (it.pct ?? 0) >= 0;
-        return (
+
+  const renderActionNodesBox = (pal: ReturnType<typeof getClientCardPalette>, maxItems = 4) => {
+    if (!includeActionStrip || !todayActionStrip || todayActionStrip.length === 0) return null;
+    return (
+      <div
+        style={{
+          backgroundColor: pal.highlightBoxBg,
+          border: pal.highlightBoxBorder,
+          borderRadius: pal.isEditorial ? 4 : 8,
+          padding: '9px 12px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 5,
+        }}
+      >
+        <div style={{ fontSize: 11.5, fontWeight: 800, color: pal.highlightTitle }}>
+          📅 今日必做时间节点（打新 · 缴款 · 资金 · 宏观）
+        </div>
+        {todayActionStrip.slice(0, maxItems).map((nd) => (
           <div
-            key={it.code || it.name}
+            key={nd.id}
             style={{
-              backgroundColor: pal.panelBg,
-              border: pal.panelBorder,
-              borderTop: `2.5px solid ${up ? pal.upBarFill : pal.downBarFill}`,
-              borderRadius: pal.isEditorial ? 4 : 8,
-              padding: '8px 10px',
+              display: 'flex',
+              alignItems: 'baseline',
+              gap: 7,
+              fontSize: 11.8,
+              lineHeight: 1.45,
+              color: pal.cardText,
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
-              <b style={{ color: pal.cardText }}>{it.name}</b>
-              <span
-                style={{
-                  fontWeight: 800,
-                  fontSize: 11.5,
-                  color: up ? pal.upText : pal.downText,
-                  fontVariantNumeric: 'tabular-nums',
-                }}
-              >
-                {fmtPct(it.pct)}
-              </span>
-            </div>
-            <div
+            <span
               style={{
-                fontSize: 11.4,
-                color: pal.mutedText,
-                fontWeight: 600,
-                marginBottom: 3,
+                fontWeight: 800,
+                fontSize: 10.8,
+                color: pal.accentColor,
                 fontVariantNumeric: 'tabular-nums',
+                flexShrink: 0,
+                minWidth: 64,
               }}
             >
-              {it.last}
-            </div>
-            <MiniIntradaySvg points={it.points} prevClose={it.prev_close} pct={it.pct} height={svgHeight} />
+              {nd.time_window}
+            </span>
+            <span style={{ fontWeight: 700, color: pal.highlightTitle, flexShrink: 0 }}>[{nd.tag}]</span>
+            <span style={{ flex: 1, minWidth: 0 }}>
+              <b>{nd.title}</b>
+              {nd.detail ? <span style={{ color: pal.mutedText }}> · {nd.detail}</span> : null}
+            </span>
           </div>
-        );
-      })}
-    </div>
-  );
-
-  const renderThesisModeBody = (pal: ReturnType<typeof getClientCardPalette>) => {
-    if (template === 'blackgold') {
-      return (
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: '1fr 1px 1.05fr',
-            gap: 18,
-            alignItems: 'start',
-          }}
-        >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {intradayList.length > 0 && (
-              <div>
-                <CardSectionHeader template={template} index="01" title="隔夜外盘映射" />
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                  {intradayList.slice(0, 4).map((it: any) => {
-                    const up = (it.pct ?? 0) >= 0;
-                    return (
-                      <div
-                        key={it.code || it.name}
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          paddingBottom: 6,
-                          borderBottom: `1px solid ${pal.hairline}`,
-                          fontSize: 12.2,
-                        }}
-                      >
-                        <span style={{ fontWeight: 700, color: pal.cardText }}>{it.name}</span>
-                        <span style={{ display: 'flex', alignItems: 'center', gap: 8, fontVariantNumeric: 'tabular-nums' }}>
-                          <span style={{ color: pal.mutedText, fontSize: 11.5 }}>{it.last}</span>
-                          <b style={{ color: up ? pal.upText : pal.downText }}>{fmtPct(it.pct)}</b>
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {rateAnchors.length > 0 && (
-              <div
-                style={{
-                  backgroundColor: pal.subtleBg,
-                  borderRadius: 4,
-                  padding: '9px 11px',
-                  fontSize: 11.8,
-                }}
-              >
-                <div style={{ fontWeight: 800, color: pal.sectionTitle, marginBottom: 5 }}>汇率与长债锚</div>
-                {rateAnchors.slice(0, 3).map((r: any, idx: number) => (
-                  <div
-                    key={idx}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      marginTop: idx > 0 ? 4 : 0,
-                      fontVariantNumeric: 'tabular-nums',
-                    }}
-                  >
-                    <span style={{ color: pal.mutedText }}>{r.name.replace('收益率', '')}</span>
-                    <b style={{ color: pal.cardText }}>{r.value}</b>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {topInds.length > 0 && (
-              <div style={{ fontSize: 11.6, color: pal.subText, lineHeight: 1.6 }}>
-                <b style={{ color: pal.upText }}>前日主线：</b>
-                {topInds.slice(0, 3).map((it: any) => `${it.name}(${fmtPct(it.pct)})`).join('、')}
-              </div>
-            )}
-          </div>
-
-          <div style={{ width: 1, height: '100%', backgroundColor: pal.hairline }} />
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <CardDefenseLines
-              template={template}
-              variant="editorial"
-              title="今日开盘防线与观察"
-              items={defenseItems}
-              renderText={(txt) => <HighlightedText text={txt} />}
-            />
-
-            {displayNews.length > 0 && (
-              <div>
-                <CardSectionHeader template={template} title="昨夜核心要闻" />
-                {displayNews.slice(0, 2).map((n: any, i: number, arr: any[]) => {
-                  const tagTxt = n.tag || '要闻';
-                  const tone = ['利好', '偏暖'].includes(tagTxt)
-                    ? 'warm'
-                    : ['利空', '审慎'].includes(tagTxt)
-                      ? 'cold'
-                      : tagTxt === '重点'
-                        ? 'key'
-                        : 'neutral';
-                  return (
-                    <CardNewsRow
-                      key={i}
-                      template={template}
-                      tag={tagTxt}
-                      tone={tone}
-                      title={<HighlightedText text={n.title} />}
-                      hint={n.watchpoint ? <>↳ {n.watchpoint}</> : undefined}
-                      isLast={i === arr.length - 1}
-                    />
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-      );
-    }
-
-    if (template === 'wechat') {
-      return (
-        <>
-          {intradayList.length > 0 && renderOverseasGrid(intradayList.slice(0, 3), pal, 3, 26)}
-
-          {displayNews.length > 0 && (
-            <div
-              style={{
-                backgroundColor: '#FFFFFF',
-                border: pal.panelBorder,
-                borderRadius: 9,
-                padding: '10px 13px',
-              }}
-            >
-              <CardSectionHeader template={template} index="01" title="昨夜核心要闻" />
-              {displayNews.slice(0, 2).map((n: any, i: number, arr: any[]) => (
-                <CardNewsRow
-                  key={i}
-                  template={template}
-                  tag={n.tag || '要闻'}
-                  tone={n.tag === '重点' ? 'key' : 'neutral'}
-                  title={<HighlightedText text={n.title} />}
-                  hint={n.watchpoint ? <>↳ {n.watchpoint}</> : undefined}
-                  isLast={i === arr.length - 1}
-                />
-              ))}
-            </div>
-          )}
-
-          <CardDefenseLines
-            template={template}
-            title="今日开盘硬防线"
-            items={defenseItems.slice(0, 2)}
-            renderText={(txt) => <HighlightedText text={txt} />}
-          />
-        </>
-      );
-    }
-
-    return (
-      <>
-        {intradayList.length > 0 && (
-          <div>
-            <CardSectionHeader
-              template={template}
-              index="01"
-              title="隔夜全球核心分时映射"
-              rightMeta={
-                rateAnchors.length > 0
-                  ? rateAnchors
-                      .slice(0, 2)
-                      .map((r: any) => `${r.name.replace('收益率', '')} ${r.value}`)
-                      .join(' · ')
-                  : undefined
-              }
-            />
-            {renderOverseasGrid(intradayList.slice(0, 3), pal, 3, 32)}
-          </div>
-        )}
-
-        {displayNews.length > 0 && (
-          <div>
-            <CardSectionHeader template={template} index="02" title="昨夜今晨核心要闻" rightMeta="去噪精选" />
-            <div
-              style={{
-                backgroundColor: pal.panelBg,
-                border: pal.panelBorder,
-                borderRadius: 9,
-                padding: '11px 14px',
-              }}
-            >
-              {displayNews.slice(0, 3).map((n: any, i: number, arr: any[]) => {
-                const tagTxt = n.tag || '资讯';
-                const tone = ['利好', '偏暖'].includes(tagTxt)
-                  ? 'warm'
-                  : ['利空', '审慎'].includes(tagTxt)
-                    ? 'cold'
-                    : tagTxt === '重点'
-                      ? 'key'
-                      : 'neutral';
-                return (
-                  <CardNewsRow
-                    key={i}
-                    template={template}
-                    tag={tagTxt}
-                    tone={tone}
-                    title={<HighlightedText text={n.title} />}
-                    hint={n.watchpoint ? <>↳ {n.watchpoint}</> : undefined}
-                    metaLeft={n.sector ? <span>方向：<b>{n.sector}</b></span> : undefined}
-                    isLast={i === arr.length - 1}
-                  />
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        <CardDefenseLines
-          template={template}
-          title="今日开盘硬防线与应对路标"
-          items={defenseItems}
-          renderText={(txt) => <HighlightedText text={txt} />}
-        />
-      </>
+        ))}
+      </div>
     );
   };
 
+  const renderCompactPriorBadge = (pal: ReturnType<typeof getClientCardPalette>) => {
+    if (priorVerif?.available) {
+      return (
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 11.2,
+            color: pal.mutedText,
+            backgroundColor: pal.subtleBg,
+            borderRadius: pal.isEditorial ? 3 : 6,
+            padding: '5px 10px',
+          }}
+        >
+          <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            昨日路标回溯：{priorVerif.hit_summary || priorVerif.actual_summary || '已印证'}
+          </span>
+          <b style={{ color: priorVerif.hit_color || pal.accentColor, flexShrink: 0, whiteSpace: 'nowrap' }}>
+            {priorVerif.hit_label}
+          </b>
+        </div>
+      );
+    }
+    const prev = ws?.yesterday_handoff;
+    if (prev?.verdict) {
+      return (
+        <div
+          style={{
+            fontSize: 11.2,
+            color: pal.mutedText,
+            backgroundColor: pal.subtleBg,
+            borderRadius: pal.isEditorial ? 3 : 6,
+            padding: '5px 10px',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          承接 {prev.date} 定调：{prev.verdict}
+        </div>
+      );
+    }
+    return null;
+  };
+
+  const renderCompactDataStrip = (pal: ReturnType<typeof getClientCardPalette>) => {
+    const pickedOverseas = intradayList.slice(0, 2);
+    const firstRate = rateAnchors[0];
+    const tiles: { label: string; value: string; sub?: string; tone?: 'up' | 'down' | 'neutral' }[] = [
+      ...pickedOverseas.map((it: any) => ({
+        label: it.name,
+        value: fmtPct(it.pct),
+        sub: it.last != null ? String(it.last) : undefined,
+        tone: ((it.pct ?? 0) > 0 ? 'up' : (it.pct ?? 0) < 0 ? 'down' : 'neutral') as 'up' | 'down' | 'neutral',
+      })),
+      ...(firstRate
+        ? [
+            {
+              label: String(firstRate.name || '汇率/长债').replace('收益率', ''),
+              value: String(firstRate.value ?? '--'),
+              sub: rateAnchors[1] ? `${String(rateAnchors[1].name || '').replace('收益率', '')} ${rateAnchors[1].value}` : undefined,
+              tone: 'neutral' as const,
+            },
+          ]
+        : []),
+      {
+        label: '昨日A股成交',
+        value: snap.total_turnover_yi ? `${snap.total_turnover_yi}亿` : '--',
+        sub:
+          snap.breadth?.up != null && snap.breadth?.down != null
+            ? `涨${snap.breadth.up} / 跌${snap.breadth.down}`
+            : undefined,
+        tone: 'neutral' as const,
+      },
+    ].slice(0, 4);
+
+    return (
+      <div
+        style={{
+          backgroundColor: pal.panelBg,
+          border: pal.panelBorder,
+          borderRadius: pal.isEditorial ? 4 : 8,
+          padding: '9px 11px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 7,
+        }}
+      >
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: `repeat(${tiles.length}, minmax(0, 1fr))`,
+            gap: 8,
+          }}
+        >
+          {tiles.map((t, idx) => (
+            <div
+              key={idx}
+              style={{
+                borderLeft: idx > 0 ? `1px solid ${pal.hairline}` : 'none',
+                paddingLeft: idx > 0 ? 8 : 0,
+                minWidth: 0,
+              }}
+            >
+              <div style={{ fontSize: 10.8, color: pal.mutedText, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {t.label}
+              </div>
+              <div
+                style={{
+                  fontSize: 13.5,
+                  fontWeight: 800,
+                  fontVariantNumeric: 'tabular-nums',
+                  color: t.tone === 'up' ? pal.upText : t.tone === 'down' ? pal.downText : pal.cardText,
+                  marginTop: 1,
+                }}
+              >
+                {t.value}
+              </div>
+              {t.sub && (
+                <div style={{ fontSize: 10.4, color: pal.mutedText, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {t.sub}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+        {(topInds.length > 0 || botInds.length > 0) && (
+          <div
+            style={{
+              borderTop: `1px dashed ${pal.hairline}`,
+              paddingTop: 6,
+              display: 'flex',
+              flexWrap: 'wrap',
+              justifyContent: 'space-between',
+              gap: 6,
+              fontSize: 11.2,
+              color: pal.subText,
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
+            {topInds.length > 0 && (
+              <span>
+                <b style={{ color: pal.upText }}>昨日领涨：</b>
+                {topInds
+                  .slice(0, 2)
+                  .map((it: any) => `${it.name} ${fmtPct(it.pct)}`)
+                  .join(' · ')}
+              </span>
+            )}
+            {botInds.length > 0 && (
+              <span>
+                <b style={{ color: pal.downText }}>昨日领跌：</b>
+                {botInds
+                  .slice(0, 2)
+                  .map((it: any) => `${it.name} ${fmtPct(it.pct)}`)
+                  .join(' · ')}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderCompactNewsList = (pal: ReturnType<typeof getClientCardPalette>, maxItems = 3) => {
+    if (displayNews.length === 0) return null;
+    return (
+      <div>
+        <CardSectionHeader template={template} index="03" title="昨夜精选要闻" rightMeta="严控3条 · 2行速读" />
+        <div
+          style={{
+            backgroundColor: template === 'wechat' ? '#FFFFFF' : pal.panelBg,
+            border: pal.panelBorder,
+            borderRadius: pal.isEditorial ? 4 : 8,
+            padding: '10px 13px',
+          }}
+        >
+          {displayNews.slice(0, maxItems).map((n: any, i: number, arr: any[]) => {
+            const tagTxt = n.tag || '资讯';
+            const tone = ['利好', '偏暖'].includes(tagTxt)
+              ? 'warm'
+              : ['利空', '审慎'].includes(tagTxt)
+                ? 'cold'
+                : tagTxt === '重点'
+                  ? 'key'
+                  : 'neutral';
+            const secShort = String(n.sector || '').split('；')[0].split('/')[0].trim();
+            const rawHint = String(n.watchpoint || '').trim() || String(n.detail || '').trim();
+            const shortHint = rawHint.length > 52 ? `${rawHint.slice(0, 52)}…` : rawHint;
+            return (
+              <CardNewsRow
+                key={i}
+                template={template}
+                tag={secShort && secShort !== '宏观与市场综合' ? secShort : tagTxt}
+                tone={tone}
+                title={<HighlightedText text={n.title} />}
+                hint={shortHint ? <>↳ {shortHint}</> : undefined}
+                isLast={i === arr.length - 1}
+              />
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  const renderThesisModeBody = (pal: ReturnType<typeof getClientCardPalette>) => (
+    <>
+      {/* 块 1：定调与路标 + 昨日印证一行灰字徽标 */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {renderCompactPriorBadge(pal)}
+        {resolvedVerdict && template !== 'blackgold' && (
+          <div
+            style={{
+              backgroundColor: pal.panelBg,
+              border: pal.panelBorder,
+              borderLeft: `3.5px solid ${pal.accentColor}`,
+              borderRadius: pal.isEditorial ? 4 : 8,
+              padding: '9px 12px',
+              fontSize: 12.6,
+              lineHeight: 1.55,
+              color: pal.cardText,
+            }}
+          >
+            <div style={{ fontSize: 11, fontWeight: 800, color: pal.accentColor, marginBottom: 3 }}>01 · 今日盘面定调</div>
+            <HighlightedText text={resolvedVerdict} />
+          </div>
+        )}
+        <CardDefenseLines
+          template={template}
+          variant={template === 'blackgold' ? 'editorial' : undefined}
+          title="今日开盘观察与应对路标"
+          items={defenseItems.slice(0, 2)}
+          renderText={(txt) => <HighlightedText text={txt} />}
+        />
+      </div>
+
+      {/* 块 2：跨市场与 A 股紧凑速览条（单行数字磁贴 + 领涨/领跌 Top2） */}
+      <div>
+        <CardSectionHeader template={template} index="02" title="隔夜与昨日量价速览" rightMeta="零重复硬数据" />
+        {renderCompactDataStrip(pal)}
+      </div>
+
+      {/* 块 3：今日必做时间节点（有事高亮，无事自动隐藏，三套模板全覆盖） */}
+      {renderActionNodesBox(pal, 4)}
+
+      {/* 块 4：昨夜精选要闻（严控 3 条，每条 2 行） */}
+      {renderCompactNewsList(pal, 3)}
+    </>
+  );
+
   const renderDetailModeBody = (pal: ReturnType<typeof getClientCardPalette>) => (
     <>
-      {ws?.ipo_today_banner?.has_events && (
-        <div
-          style={{
-            backgroundColor: pal.highlightBoxBg,
-            border: pal.highlightBoxBorder,
-            borderRadius: pal.isEditorial ? 4 : 8,
-            padding: '8px 13px',
-            fontSize: 12,
-            color: pal.highlightTitle,
-            fontWeight: 600,
-            lineHeight: 1.5,
-          }}
-        >
-          📅 {ws.ipo_today_banner.summary_line}
-        </div>
-      )}
-
-      {keyPoints.length > 0 && (
-        <div
-          style={{
-            backgroundColor: pal.highlightBoxBg,
-            border: pal.highlightBoxBorder,
-            borderRadius: pal.isEditorial ? 4 : 9,
-            padding: '12px 14px',
-          }}
-        >
-          <CardSectionHeader template={template} title="今日 30 秒核心看点速读" rightMeta="重点标注" />
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {keyPoints.map((kp: any, idx: number) => (
-              <div
-                key={idx}
-                style={{ display: 'flex', alignItems: 'flex-start', gap: 9, fontSize: 12.5, lineHeight: 1.55 }}
-              >
-                <span
-                  style={{
-                    display: 'inline-block',
-                    backgroundColor: pal.accentColor,
-                    color: '#FFFFFF',
-                    fontWeight: 800,
-                    fontSize: 11,
-                    padding: '2px 7px',
-                    borderRadius: 4,
-                    flexShrink: 0,
-                    marginTop: 1,
-                    fontVariantNumeric: 'tabular-nums',
-                  }}
-                >
-                  看点{idx + 1}·{kp.tag}
-                </span>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <b style={{ color: pal.cardText }}>
-                    <HighlightedText text={kp.title} />
-                  </b>
-                  {kp.hint && (
-                    <div style={{ fontSize: 11.5, color: pal.highlightHint, marginTop: 2 }}>↳ {kp.hint}</div>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      <div>
+        <CardSectionHeader template={template} title="盘前判断与开盘计划" />
+        <CardVerdictPanel
+          template={template}
+          verdictLabel="当前盘面定调"
+          stageVerdict={resolvedVerdict}
+          varsLabel="今日核心变量"
+          keyVariables={resolvedVars}
+          watchLabel="关键观察与应对路标"
+          watchSignals={resolvedSignals}
+          renderText={(txt) => <HighlightedText text={txt} />}
+        />
+      </div>
+      <MarketThread pal={pal} title="此前判断" rows={priorRows(ws?.previous_views)} />
+      {renderActionNodesBox(pal, 5)}
 
       {priorVerif?.available && (
         <div
@@ -773,25 +767,12 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
         </div>
       </div>
 
-      <div>
-        <CardSectionHeader template={template} index="04" title="今日盘面阶段定调与关键观察路标" />
-        <CardVerdictPanel
-          template={template}
-          verdictLabel="当前盘面定调"
-          stageVerdict={resolvedVerdict}
-          varsLabel="今日核心变量"
-          keyVariables={resolvedVars}
-          watchLabel="关键观察与应对路标"
-          watchSignals={resolvedSignals}
-          renderText={(txt) => <HighlightedText text={txt} />}
-        />
-      </div>
     </>
   );
 
   const renderMorningVisualCard = () => {
     const eyebrowText = columnTitle;
-    const metaRight = `${ws?.today_date || ''} · ${authorTag}`;
+    const metaRight = `${ws?.today_date || ''} · dakang`;
     const pal = getClientCardPalette(template);
 
     return (
@@ -824,6 +805,7 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
   };
 
   return (
+    <Dakang phase="morning" title={effectiveHeadline} day={ws?.today_date} data={ws} id="clean-morning-card" view={resolvedVerdict} reason={resolvedVars} watch={resolvedSignals} footer={resolvedFooter}>
     <Card bodyStyle={{ padding: '8px 20px 20px' }}>
       <Tabs
         defaultActiveKey="visual_card"
@@ -857,8 +839,8 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
                       value={densityMode}
                       onChange={(v) => setDensityMode(v as MorningDensityMode)}
                       options={[
-                        { label: '极简观点', value: 'thesis' },
-                        { label: '完整明细', value: 'detail' },
+                        { label: '一屏精简(黄金4块)', value: 'thesis' },
+                        { label: '完整深度', value: 'detail' },
                       ]}
                     />
                     <CardViewModeSegmented value={viewMode} onChange={setViewMode} />
@@ -960,14 +942,19 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
                 <Alert
                   type="success"
                   showIcon
-                  message="已加入 🔴30秒核心看点 与 重点符号标注，适合直接复制粘贴到客户微信群"
+                  message="已按「黄金 4 块」去重排版（定调路标 · 隔夜量价 · 今日必做 · 精选 3 条要闻），适合直接发高净值客户群"
                   action={
                     <Space wrap>
+                      {onSyncLocalWechat && (
+                        <Button size="small" icon={<SyncOutlined />} onClick={() => onSyncLocalWechat(effectiveHeadline)}>
+                          同步勾选与定调(零Token)
+                        </Button>
+                      )}
                       <StyleSampleActions sceneType="盘前早报" currentContent={wechatCopy} />
                       <Button
                         type="primary"
                         icon={<CopyOutlined />}
-                        onClick={() => copyText(wechatCopy, `${columnTitle}微信早报`)}
+                        onClick={() => copyText(wechatCopy.replace(/^【[^】]+】/, () => '【'+effectiveHeadline+'】'), `${columnTitle}微信早报`)}
                       >
                         一键复制发微信
                       </Button>
@@ -991,22 +978,22 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
             key: 'tiered',
             label: (
               <span>
-                <SoundOutlined /> ③ 分层客户 1对1 口径（稳健 vs 成长）
+                <SoundOutlined /> ③ 高净值 1对1 口径（现金底仓 vs 权益主线）
               </span>
             ),
             children: (
               <Space direction="vertical" size={14} style={{ width: '100%' }}>
                 <Card
                   size="small"
-                  style={{ borderLeft: '4px solid #1677ff' }}
-                  title="🛡️ 面向【稳健 / 红利收息型客户】沟通口径（持有银行、水电、高股息、固收+）"
+                  style={{ borderLeft: '4px solid #b45309' }}
+                  title="🏦 高净值 · 现金效率与稳健底仓口径（≥50万 · 逆回购 / 北交冻资 / 红利固收压舱石）"
                   extra={
                     <Button
                       size="small"
                       type="primary"
                       ghost
                       icon={<CopyOutlined />}
-                      onClick={() => copyText(dividendScript, '稳健型客户沟通口径')}
+                      onClick={() => copyText(dividendScript, '高净值现金底仓沟通口径')}
                     >
                       复制话术
                     </Button>
@@ -1022,15 +1009,15 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
 
                 <Card
                   size="small"
-                  style={{ borderLeft: '4px solid #7c3aed' }}
-                  title="🚀 面向【进取 / 硬科技成长型客户】沟通口径（持有半导体、AI算力、新能源、宽基）"
+                  style={{ borderLeft: '4px solid #1677ff' }}
+                  title="📈 高净值 · 权益主线与仓位纪律口径（≥50万 · 景气主线 / 宽基 / 开盘量能节奏）"
                   extra={
                     <Button
                       size="small"
                       type="primary"
                       ghost
                       icon={<CopyOutlined />}
-                      onClick={() => copyText(growthScript, '进取型客户沟通口径')}
+                      onClick={() => copyText(growthScript, '高净值权益主线沟通口径')}
                     >
                       复制话术
                     </Button>
@@ -1049,5 +1036,6 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
         ]}
       />
     </Card>
+    </Dakang>
   );
 };

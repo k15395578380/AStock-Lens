@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Tooltip, message } from 'antd';
 import { apiFetch } from '../../api';
 import { PeriodicMaterialBox } from './PeriodicMaterialBox';
+import { ResearchBriefGate } from './ResearchBriefGate';
 
 export interface FrozenFactItem {
   id: string;
@@ -10,6 +11,11 @@ export interface FrozenFactItem {
   sub: string;
   fullText?: string;
   dir: 'up' | 'down' | 'neutral';
+  formula?: string;
+  source?: string;
+  period?: string;
+  fresh?: boolean;
+  category?: string;
 }
 
 export function fmtPct(v: any): string {
@@ -26,6 +32,26 @@ export function fmtTurnover(yi: any): string {
 }
 
 export function buildFrozenFacts(data: any): FrozenFactItem[] {
+  const graphNodes: any[] = Array.isArray(data?.fact_graph?.nodes) ? data.fact_graph.nodes : [];
+  if (graphNodes.length > 0) {
+    return graphNodes.map((n) => {
+      const d = n.direction ?? n.dir;
+      return {
+        id: String(n.id || ''),
+        name: String(n.entity || n.label || ''),
+        val: String(n.display_val ?? n.display ?? '--'),
+        sub: String(n.display_sub ?? n.sub ?? ''),
+        fullText: String(n.formula || n.display_val || n.display || ''),
+        dir: d === 'up' || d === 'down' ? d : 'neutral',
+        formula: String(n.formula || ''),
+        source: String(n.source || ''),
+        period: String(n.period || ''),
+        fresh: n.fresh !== false,
+        category: String(n.category || ''),
+      };
+    });
+  }
+
   const items: FrozenFactItem[] = [];
   const indices: any[] = Array.isArray(data?.indices) ? data.indices : [];
   indices.slice(0, 6).forEach((idx, i) => {
@@ -96,6 +122,7 @@ interface Props {
   onAdvisorThesisChange: (v: string) => void;
   onReportUpdated: (nextReport: any) => void;
   onMaterialsUpdated: (nextMaterials: any) => void;
+  onGenerateWithBrief?: (brief: any) => void;
   aiLoading?: boolean;
   aiStageLabel?: string;
   aiElapsedSec?: number;
@@ -110,6 +137,13 @@ const REWRITE_PRESETS: Record<SectionKey, string[]> = {
   triggers: ['精简为 2 个最硬信号', '写得更适合高净值客户', '补充具体触发阈值'],
 };
 
+const CITE_TOKEN_RE = /(\[(?:E|M)\d{2}\])/g;
+
+function blockCitesFact(text: string | undefined | null, factId: string | null): boolean {
+  if (!factId || !text) return false;
+  return text.includes(`[${factId}]`);
+}
+
 export const JianweiV3DraftRoom: React.FC<Props> = ({
   data,
   granularity,
@@ -117,6 +151,7 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
   onAdvisorThesisChange,
   onReportUpdated,
   onMaterialsUpdated,
+  onGenerateWithBrief,
   aiLoading = false,
   aiStageLabel = '',
   aiElapsedSec = 0,
@@ -129,9 +164,18 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
   const adv = report.advice || {};
   const grounding = report.grounding || { passed: true };
   const compliance = report.compliance || { passed: true, hits: [] };
+  const factGraph = data?.fact_graph || {};
 
   const facts = useMemo(() => buildFrozenFacts(data), [data]);
+  const materialNodes: any[] = useMemo(
+    () => (Array.isArray(factGraph?.material_nodes) ? factGraph.material_nodes : []),
+    [factGraph?.material_nodes],
+  );
+  const strategyLabel = String(factGraph?.strategy_label || '').trim();
+  const omittedReason = String(factGraph?.omitted_reason || '').trim();
+
   const [highlightedFact, setHighlightedFact] = useState<string | null>(null);
+  const [diagOpen, setDiagOpen] = useState(false);
   const [savingThesis, setSavingThesis] = useState(false);
   const [materialsOpen, setMaterialsOpen] = useState(false);
 
@@ -151,6 +195,46 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
 
   const periodKey = String(data?.period_key_date || data?.period_end || 'latest');
   const materialCount = Array.isArray(data?.materials?.items) ? data.materials.items.length : 0;
+
+  const focusFactNode = (id: string) => {
+    setHighlightedFact((prev) => {
+      const next = prev === id ? null : id;
+      if (next) {
+        window.setTimeout(() => {
+          const el = document.getElementById(`jw3-fact-node-${next}`);
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }, 20);
+      }
+      return next;
+    });
+  };
+
+  const renderCitedText = (raw: any) => {
+    const text = String(raw || '');
+    if (!text) return null;
+    const parts = text.split(CITE_TOKEN_RE);
+    if (parts.length === 1) return text;
+    return parts.map((part, idx) => {
+      const m = part.match(/^\[((?:E|M)\d{2})\]$/);
+      if (!m) return <React.Fragment key={idx}>{part}</React.Fragment>;
+      const id = m[1];
+      const active = highlightedFact === id;
+      return (
+        <button
+          key={`${id}-${idx}`}
+          type="button"
+          className={`jw3-cite-pill ${active ? 'active' : ''}`}
+          title={`点击定位左侧证据 ${id}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            focusFactNode(id);
+          }}
+        >
+          {id}
+        </button>
+      );
+    });
+  };
 
   const handleSaveThesis = async () => {
     setSavingThesis(true);
@@ -276,6 +360,8 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
           advice: nextAdv,
           wechat_outreach: report.wechat_outreach,
           reasoning_brief: report.reasoning_brief,
+          deep_sections: report.deep_sections,
+          period_schema_id: report.period_schema_id,
         }),
       });
 
@@ -294,7 +380,7 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
         source_mode: 'custom',
       });
       setEditingSec(null);
-      message.success('手动修订已保存并完成合规与数字复核');
+      message.success('手动修订已保存并完成合规与句级数字复核');
     } catch (e: any) {
       message.error(e.message || '保存修订失败');
     } finally {
@@ -317,7 +403,24 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
     }));
   }, [adv.focus_directions, data?.upcoming_calendar]);
 
-  const unverifiedNums: string[] = Array.isArray(grounding.unverified) ? grounding.unverified : [];
+  const ungroundedNums: string[] = Array.isArray(grounding.ungrounded_numbers)
+    ? grounding.ungrounded_numbers
+    : Array.isArray(grounding.unverified)
+      ? grounding.unverified
+      : [];
+  const flaggedSentences: any[] = Array.isArray(grounding.flagged_sentences)
+    ? grounding.flagged_sentences
+    : [];
+  const checkedCount = typeof grounding.checked_count === 'number' ? grounding.checked_count : 0;
+  const verifiedCount = typeof grounding.verified_count === 'number' ? grounding.verified_count : 0;
+  const issueCount =
+    flaggedSentences.length ||
+    ungroundedNums.length ||
+    (Array.isArray(grounding.entity_mismatches) ? grounding.entity_mismatches.length : 0) +
+      (Array.isArray(grounding.sign_mismatches) ? grounding.sign_mismatches.length : 0) +
+      (Array.isArray(grounding.unit_mismatches) ? grounding.unit_mismatches.length : 0) +
+      (Array.isArray(grounding.invalid_citations) ? grounding.invalid_citations.length : 0);
+
   const complianceHits: string[] = Array.isArray(compliance.hits) ? compliance.hits : [];
   const modeLabel =
     report.source_mode === 'custom'
@@ -328,40 +431,82 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
 
   return (
     <div className="jw3-workspace-grid">
-      {/* 左侧 350px：冻结事实包 + 投顾定调 + 折叠外挂素材 */}
+      {/* 左侧 350px：冻结证据账本（E01..En / M01..Mn）+ 投顾定调 + 折叠外挂素材 */}
       <div>
         <div className="jw3-panel">
           <div className="jw3-panel-head">
-            <div className="jw3-panel-title">冻结事实包</div>
-            <span className="jw3-tag-lock">程序算 · 已核对</span>
+            <div className="jw3-panel-title">冻结证据账本</div>
+            <span className="jw3-tag-lock">程序算 · {facts.length} 项</span>
           </div>
+          {strategyLabel && (
+            <div className="jw3-strategy-tag">
+              <span>口径：</span>
+              <strong>{strategyLabel}</strong>
+            </div>
+          )}
           <div className="jw3-fact-list">
             {facts.length === 0 ? (
               <div style={{ padding: '12px 6px', fontSize: 12.5, color: 'var(--jw-ink-3)' }}>
                 暂无区间行情快照，可在右上角点击“刷新事实基线”。
               </div>
             ) : (
-              facts.map((f) => (
-                <div
-                  key={f.id}
-                  className={`jw3-fact-row ${highlightedFact === f.id ? 'highlighted' : ''}`}
-                  onClick={() => setHighlightedFact((prev) => (prev === f.id ? null : f.id))}
-                >
-                  <div className="jw3-fact-left">
-                    <span className="jw3-fact-id">{f.id}</span>
-                    <span className="jw3-fact-name">{f.name}</span>
-                  </div>
-                  <div
-                    className={`jw3-fact-val ${f.dir}`}
-                    title={f.fullText ? `${f.fullText}${f.sub ? ` (${f.sub})` : ''}` : `${f.val}${f.sub ? ` ${f.sub}` : ''}`}
-                  >
-                    {f.val}
-                    {f.sub && <span className="jw3-fact-sub">{f.sub}</span>}
-                  </div>
-                </div>
-              ))
+              facts.map((f) => {
+                const tooltipLines = [
+                  f.formula || f.fullText,
+                  f.period ? `时点：${f.period}` : '',
+                  f.source ? `来源：${f.source}` : '',
+                  f.fresh === false ? '⚠ 滞后指标：解读时请注意口径时效' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+                return (
+                  <Tooltip key={f.id} title={tooltipLines || `${f.name} ${f.val}`} placement="right">
+                    <div
+                      id={`jw3-fact-node-${f.id}`}
+                      className={`jw3-fact-row ${highlightedFact === f.id ? 'highlighted' : ''} ${
+                        f.fresh === false ? 'jw3-fact-stale' : ''
+                      }`}
+                      onClick={() => setHighlightedFact((prev) => (prev === f.id ? null : f.id))}
+                    >
+                      <div className="jw3-fact-left">
+                        <span className="jw3-fact-id">{f.id}</span>
+                        <span className="jw3-fact-name">
+                          {f.name}
+                          {f.fresh === false && <span className="jw3-stale-dot" title="滞后指标">滞</span>}
+                        </span>
+                      </div>
+                      <div className={`jw3-fact-val ${f.dir}`}>
+                        {f.val}
+                        {f.sub && <span className="jw3-fact-sub">{f.sub}</span>}
+                      </div>
+                    </div>
+                  </Tooltip>
+                );
+              })
+            )}
+
+            {materialNodes.length > 0 && (
+              <>
+                <div className="jw3-fact-mat-divider">外挂研报 / 纪要证据（M01..）</div>
+                {materialNodes.map((m) => (
+                  <Tooltip key={m.id} title={m.digest || m.title} placement="right">
+                    <div
+                      id={`jw3-fact-node-${m.id}`}
+                      className={`jw3-fact-row ${highlightedFact === m.id ? 'highlighted' : ''}`}
+                      onClick={() => setHighlightedFact((prev) => (prev === m.id ? null : m.id))}
+                    >
+                      <div className="jw3-fact-left">
+                        <span className="jw3-fact-id">{m.id}</span>
+                        <span className="jw3-fact-name">{String(m.title || '外部素材').slice(0, 14)}</span>
+                      </div>
+                      <div className="jw3-fact-val neutral">{m.source_type || m.source || '外部研报'}</div>
+                    </div>
+                  </Tooltip>
+                ))}
+              </>
             )}
           </div>
+          {omittedReason && <div className="jw3-omitted-note">{omittedReason}</div>}
         </div>
 
         <div className="jw3-panel jw3-thesis-box">
@@ -415,7 +560,7 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
         )}
       </div>
 
-      {/* 右侧主栏：流式进度条 + 核验条 + 核心矛盾条 + 三段克制卡片 */}
+      {/* 右侧主栏：流式进度条 + 核验条 + 核验诊断明细 + 核心矛盾条 + 三段克制卡片 */}
       <div>
         {aiLoading && (
           <div className="jw3-stream-banner">
@@ -430,19 +575,20 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
         <div className="jw3-audit-bar">
           <div className="jw3-audit-badges">
             {grounding.passed !== false ? (
-              <span className="jw3-badge-ok">✓ {facts.length}/{facts.length} 项核心数字已核对一致</span>
+              <span className="jw3-badge-ok">
+                {checkedCount > 0
+                  ? `✓ ${verifiedCount}/${checkedCount} 处句级数字与证据一致`
+                  : '✓ 句级证据核验通过'}
+              </span>
             ) : (
-              <Tooltip
-                title={
-                  unverifiedNums.length > 0
-                    ? `未在事实包中直接匹配的数字：${unverifiedNums.slice(0, 6).join('、')}`
-                    : '存在待复核的数字表述，建议发给客户前人工确认'
-                }
+              <button
+                type="button"
+                className="jw3-badge-warn jw3-badge-btn"
+                onClick={() => setDiagOpen((v) => !v)}
+                title="点击展开句级核验诊断明细"
               >
-                <span className="jw3-badge-warn">
-                  ⚠ {unverifiedNums.length || 1} 处数字待人工复核（悬停查看）
-                </span>
-              </Tooltip>
+                ⚠ {issueCount || 1} 处句级事实待复核（{diagOpen ? '收起' : '查看明细'}）
+              </button>
             )}
 
             {compliance.passed !== false ? (
@@ -452,11 +598,60 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
                 <span className="jw3-badge-warn">⚠ 合规提示（{complianceHits.length} 处）</span>
               </Tooltip>
             )}
+
+            {highlightedFact && (
+              <button
+                type="button"
+                className="jw3-cite-pill active"
+                onClick={() => setHighlightedFact(null)}
+                title="点击取消证据高亮"
+              >
+                已锁定 {highlightedFact} ×
+              </button>
+            )}
           </div>
           <span className="jw3-badge-meta">
             {modeLabel} · {report.updated_at || ''}
           </span>
         </div>
+
+        {grounding.passed === false && diagOpen && (
+          <div className="jw3-audit-diag">
+            <div className="jw3-audit-diag-head">
+              <strong>句级事实核验诊断</strong>
+              <span>发给客户前建议修正或手动微调以下表述</span>
+            </div>
+            {flaggedSentences.length > 0 ? (
+              <div className="jw3-audit-diag-list">
+                {flaggedSentences.slice(0, 8).map((item: any, idx: number) => (
+                  <div key={idx} className="jw3-audit-diag-item">
+                    <div className="jw3-audit-diag-reason">
+                      {Array.isArray(item.reasons) ? item.reasons.join(' · ') : String(item.reason || '待复核')}
+                    </div>
+                    <div className="jw3-audit-diag-sent">{item.sentence}</div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="jw3-audit-diag-item">
+                未在证据账本中直接匹配的数字：{ungroundedNums.slice(0, 8).join('、') || '请人工复核正文'}
+              </div>
+            )}
+          </div>
+        )}
+
+        {onGenerateWithBrief && (
+          <ResearchBriefGate
+            granularity={granularity}
+            periodKey={periodKey}
+            advisorThesis={advisorThesis}
+            aiAvailable={Boolean(data?.ai_available)}
+            aiLoading={aiLoading}
+            schemaTitle={data?.research_profile?.title}
+            initialBrief={report.reasoning_brief}
+            onGenerateWithBrief={(brief) => onGenerateWithBrief(brief)}
+          />
+        )}
 
         {(report.reasoning_brief?.core_contradiction || report.reasoning_brief?.non_consensus_insight) && (
           <div className="jw3-reasoning-card">
@@ -465,17 +660,84 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
               {report.reasoning_brief?.core_contradiction && (
                 <div>
                   <span className="jw3-reasoning-label">核心矛盾</span>
-                  <span>{report.reasoning_brief.core_contradiction}</span>
+                  <span>{renderCitedText(report.reasoning_brief.core_contradiction)}</span>
                 </div>
               )}
               {report.reasoning_brief?.non_consensus_insight && (
                 <div>
                   <span className="jw3-reasoning-label">预期差 / 反方证据</span>
-                  <span>{report.reasoning_brief.non_consensus_insight}</span>
+                  <span>{renderCitedText(report.reasoning_brief.non_consensus_insight)}</span>
                 </div>
               )}
             </div>
           </div>
+        )}
+
+        {Array.isArray(report.deep_sections) && report.deep_sections.length > 0 && (
+          <section className="jw3-deep-wrap">
+            <div className="jw3-deep-banner">
+              <div>
+                <div className="jw3-deep-banner-kicker">
+                  分周期深度投研正文 · {data?.research_profile?.title || '专属深度框架'}
+                </div>
+                <div className="jw3-deep-banner-sub">
+                  以下章节按{granularity === 'weekly' ? '周度交易决策' : granularity === 'monthly' ? '月度宏观与轮动' : '年度大类资产白皮书'}专属结构展开，所有引用编号可点击定位左侧证据
+                </div>
+              </div>
+              <span className="jw3-tag-lock">{report.deep_sections.length} 章深度展开</span>
+            </div>
+            <div className="jw3-deep-list">
+              {report.deep_sections.map((sec: any, idx: number) => {
+                const secBody = String(sec.body || '');
+                const secBullets: string[] = Array.isArray(sec.bullets) ? sec.bullets : [];
+                const secKeyMetric = String(sec.key_metric || '').trim();
+                return (
+                  <article key={sec.id || idx} className="jw3-deep-card">
+                    <div className="jw3-deep-card-head">
+                      <div>
+                        <div className="jw3-sec-kicker">
+                          {sec.kicker || `0${idx + 1} · 深度专题`}
+                        </div>
+                        <h3 className="jw3-deep-title">
+                          {renderCitedText(sec.title || `第 ${idx + 1} 章`)}
+                        </h3>
+                      </div>
+                      {secKeyMetric && (
+                        <span className="jw3-deep-metric">{renderCitedText(secKeyMetric)}</span>
+                      )}
+                    </div>
+                    {secBody && (
+                      <div className="jw3-sec-body">
+                        {secBody
+                          .split(/\n+/)
+                          .filter((p) => p.trim())
+                          .map((para, pIdx) => (
+                            <p
+                              key={pIdx}
+                              className={blockCitesFact(para, highlightedFact) ? 'jw3-cite-block-active' : ''}
+                            >
+                              {renderCitedText(para)}
+                            </p>
+                          ))}
+                      </div>
+                    )}
+                    {secBullets.length > 0 && (
+                      <ul className="jw3-deep-bullets">
+                        {secBullets.map((b, bIdx) => (
+                          <li
+                            key={bIdx}
+                            className={blockCitesFact(b, highlightedFact) ? 'jw3-cite-block-active' : ''}
+                          >
+                            {renderCitedText(b)}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          </section>
         )}
 
         {/* 01 · 主线变了没有 */}
@@ -493,7 +755,7 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
                 )}
               </div>
               <h2 className="jw3-sec-title">
-                {rev.headline || report.executive_summary?.slice(0, 26) || '核心定价主线'}
+                {renderCitedText(rev.headline || report.executive_summary?.slice(0, 26) || '核心定价主线')}
               </h2>
             </div>
             <div className="jw3-sec-actions">
@@ -564,13 +826,26 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
           ) : (
             <div className="jw3-sec-body">
               {report.executive_summary && (
-                <div className="jw3-summary-callout">{report.executive_summary}</div>
+                <div
+                  className={`jw3-summary-callout ${
+                    blockCitesFact(report.executive_summary, highlightedFact) ? 'jw3-cite-block-active' : ''
+                  }`}
+                >
+                  {renderCitedText(report.executive_summary)}
+                </div>
               )}
-              <p>{rev.recap || '点击右上角“AI 生成底稿”以生成本期深度判断。'}</p>
+              <p className={blockCitesFact(rev.recap, highlightedFact) ? 'jw3-cite-block-active' : ''}>
+                {renderCitedText(rev.recap || '点击右上角“AI 生成底稿”以生成本期深度判断。')}
+              </p>
               {Array.isArray(rev.anomalies) && rev.anomalies.length > 0 && (
                 <ul className="jw3-anomaly-list">
                   {rev.anomalies.slice(0, 3).map((an: string, i: number) => (
-                    <li key={i}>{an}</li>
+                    <li
+                      key={i}
+                      className={blockCitesFact(an, highlightedFact) ? 'jw3-cite-block-active' : ''}
+                    >
+                      {renderCitedText(an)}
+                    </li>
                   ))}
                 </ul>
               )}
@@ -628,7 +903,7 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
                   <span className="jw3-sec-streaming-tag">推演中...</span>
                 )}
               </div>
-              <h2 className="jw3-sec-title">{mac.headline || '当前市场最大的多空分歧'}</h2>
+              <h2 className="jw3-sec-title">{renderCitedText(mac.headline || '当前市场最大的多空分歧')}</h2>
             </div>
             <div className="jw3-sec-actions">
               <button
@@ -710,17 +985,35 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
             <>
               {mac.analysis && (
                 <div className="jw3-sec-body" style={{ marginBottom: 10 }}>
-                  <p>{mac.analysis}</p>
+                  <p className={blockCitesFact(mac.analysis, highlightedFact) ? 'jw3-cite-block-active' : ''}>
+                    {renderCitedText(mac.analysis)}
+                  </p>
                 </div>
               )}
               <div className="jw3-debate-grid">
-                <div className="jw3-debate-box jw3-debate-bull">
+                <div
+                  className={`jw3-debate-box jw3-debate-bull ${
+                    blockCitesFact(out.upside_catalyst || (mac.transmission_points || [])[0], highlightedFact)
+                      ? 'jw3-cite-block-active'
+                      : ''
+                  }`}
+                >
                   <div className="jw3-debate-label">▲ 多头 / 走强逻辑</div>
-                  <div>{out.upside_catalyst || (mac.transmission_points || [])[0] || '暂无多头催化记录'}</div>
+                  <div>
+                    {renderCitedText(
+                      out.upside_catalyst || (mac.transmission_points || [])[0] || '暂无多头催化记录',
+                    )}
+                  </div>
                 </div>
-                <div className="jw3-debate-box jw3-debate-bear">
+                <div
+                  className={`jw3-debate-box jw3-debate-bear ${
+                    blockCitesFact(out.pressure_scenario || adv.wrong_if, highlightedFact)
+                      ? 'jw3-cite-block-active'
+                      : ''
+                  }`}
+                >
                   <div className="jw3-debate-label">▼ 反面与证伪底线</div>
-                  <div>{out.pressure_scenario || adv.wrong_if || '暂无反面证伪记录'}</div>
+                  <div>{renderCitedText(out.pressure_scenario || adv.wrong_if || '暂无反面证伪记录')}</div>
                 </div>
               </div>
             </>
@@ -778,7 +1071,7 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
                 )}
               </div>
               <h2 className="jw3-sec-title">
-                {adv.stance_headline || out.headline || '下期只盯这几个可验证信号'}
+                {renderCitedText(adv.stance_headline || out.headline || '下期只盯这几个可验证信号')}
               </h2>
             </div>
             <div className="jw3-sec-actions">
@@ -861,15 +1154,28 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
             <>
               {(adv.primary_playbook || out.base_case) && (
                 <div className="jw3-sec-body" style={{ marginBottom: 10 }}>
-                  <p>{adv.primary_playbook || out.base_case}</p>
+                  <p
+                    className={
+                      blockCitesFact(adv.primary_playbook || out.base_case, highlightedFact)
+                        ? 'jw3-cite-block-active'
+                        : ''
+                    }
+                  >
+                    {renderCitedText(adv.primary_playbook || out.base_case)}
+                  </p>
                 </div>
               )}
               {triggerRows.length > 0 && (
                 <div className="jw3-trigger-list">
                   {triggerRows.map((t, i) => (
-                    <div className="jw3-trigger-item" key={i}>
+                    <div
+                      className={`jw3-trigger-item ${
+                        blockCitesFact(t.v, highlightedFact) ? 'jw3-cite-block-active' : ''
+                      }`}
+                      key={i}
+                    >
                       <div className="jw3-trigger-key">{t.k}</div>
-                      <div>{t.v}</div>
+                      <div>{renderCitedText(t.v)}</div>
                     </div>
                   ))}
                 </div>
@@ -879,13 +1185,13 @@ export const JianweiV3DraftRoom: React.FC<Props> = ({
                   {adv.trap_to_avoid && (
                     <div>
                       <strong style={{ color: 'var(--jw-warn)' }}>避坑提醒：</strong>
-                      {adv.trap_to_avoid}
+                      {renderCitedText(adv.trap_to_avoid)}
                     </div>
                   )}
                   {adv.wrong_if && (
                     <div>
                       <strong style={{ color: 'var(--jw-up)' }}>证伪修正线：</strong>
-                      {adv.wrong_if}
+                      {renderCitedText(adv.wrong_if)}
                     </div>
                   )}
                 </div>

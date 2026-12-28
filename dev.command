@@ -2,6 +2,7 @@
 # AStock Lens 开发调试脚本（开启后端代码热重载 --reload）
 
 cd "$(dirname "$0")" || exit 1
+ulimit -n 65536 2>/dev/null || ulimit -n 16384 2>/dev/null || true
 
 PORT="${ASTOCK_PORT:-8686}"
 HOST="${ASTOCK_HOST:-127.0.0.1}"

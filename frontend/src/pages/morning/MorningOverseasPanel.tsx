@@ -10,11 +10,13 @@ const { Text } = Typography;
 interface MorningOverseasPanelProps {
   intradayList: any[];
   rateAnchors: any[];
+  fallbackAnchors?: any[];
 }
 
 export const MorningOverseasPanel: React.FC<MorningOverseasPanelProps> = ({
   intradayList,
   rateAnchors,
+  fallbackAnchors = [],
 }) => {
   const [activeIntraIdx, setActiveIntraIdx] = useState<number>(0);
 
@@ -119,8 +121,32 @@ export const MorningOverseasPanel: React.FC<MorningOverseasPanelProps> = ({
             </div>
           )}
         </Space>
+      ) : fallbackAnchors.length > 0 || rateAnchors.length > 0 ? (
+        <Row gutter={[8, 8]}>
+          {fallbackAnchors.map((a: any, idx: number) => (
+            <Col xs={12} sm={8} key={`fb-${idx}`}>
+              <div style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid #e2e8f0', background: '#fff' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                  <b>{a.name}</b>
+                  {a.pct !== null && a.pct !== undefined && (
+                    <span style={{ color: pctColor(a.pct), fontWeight: 700 }}>{fmtPct(a.pct)}</span>
+                  )}
+                </div>
+                <div style={{ fontSize: 14, fontWeight: 700, color: '#0f172a', marginTop: 4 }}>{a.value ?? '--'}</div>
+              </div>
+            </Col>
+          ))}
+          {rateAnchors.map((ra: any, idx: number) => (
+            <Col xs={12} sm={8} key={`rate-fb-${idx}`}>
+              <div style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid #f1f5f9', background: '#f8fafc' }}>
+                <div style={{ fontSize: 12, color: '#64748b' }}>{ra.name}</div>
+                <div style={{ fontSize: 15, fontWeight: 800, color: '#0f172a', marginTop: 6 }}>{ra.value}</div>
+              </div>
+            </Col>
+          ))}
+        </Row>
       ) : (
-        <Text type="secondary">正在加载外盘分时数据...</Text>
+        <Text type="secondary">外盘分时通道暂未返回，请点击右上角「刷新外盘与要闻」重试</Text>
       )}
     </Card>
   );

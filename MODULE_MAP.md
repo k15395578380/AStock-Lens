@@ -5,6 +5,50 @@
 ## 0. 项目硬性开发规则
 - 规则文件：[PROJECT_RULES.md](./PROJECT_RULES.md)（数据源专一自洽、遇故障先上报、禁止死板代码锁死新闻、模块化拆分）
 
+## 0.6 统一研究底座 Phase 1
+
+产品基准：[产品.md](./产品.md)。本阶段增加统一研究数据层，保留现有 `reports`、盘前、盘中、盘后、周期研报和 dakang 旧接口。
+
+| 功能块 | 后端文件 | API |
+| --- | --- | --- |
+| 研究数据模型与数据库表（数据源、原始资料、事实、指标、事件、快照、任务、观点、报告版本、证据、AI运行） | `backend/app/db.py` | 由 `init_db()` 自动建表 |
+| 研究底座状态管理与版本规则 | `backend/app/services/research_base_service.py` | — |
+| 数据源登记与健康状态 | `research_base_service.py`、`main.py` | `/api/research/sources` |
+| 原始资料和事实登记 | `research_base_service.py`、`main.py` | `/api/research/documents`、`/api/research/facts` |
+| 确定性指标和研究事件登记 | `research_base_service.py`、`main.py` | `/api/research/metrics`、`/api/research/events` |
+| 事实快照与封账 | `research_base_service.py`、`main.py` | `/api/research/snapshots` |
+| 研究任务、观点和报告版本 | `research_base_service.py`、`main.py` | `/api/research/tasks`、`/api/research/reports` |
+| 证据关联与 AI 运行审计 | `research_base_service.py`、`main.py` | `/api/research/evidence`、`/api/research/ai-runs` |
+| 回归测试 | `backend/tests/test_research_foundation.py` | 临时 `ASTOCK_DATA_DIR` 中运行 |
+
+新底座默认使用当前租户上下文。单机模式使用 `tenant_id=default`，云端多租户模式沿用 `TenantContextMiddleware` 的租户隔离。
+
+## 0.5 dakang 主权暗房 2.0：市场光学实验室（四幕分槽锁帧防倒灌 + 四维撕裂棱镜 + 跨幕因果验真 + 冷血历史法官 + 三焦段光圈裂变 + Human-Delta 认知心电图）
+| 功能块 | 前端文件 | 后端文件 |
+| --- | --- | --- |
+| 四幕分槽不可变冻结帧（`{YYYY-MM-DD}/{slot}.json`、`is_frozen` 防倒灌保护、单幕独立 SSE 刷新、隐身状态呼吸灯胶囊） | `frontend/src/pages/StoryTimelinePage.tsx`、`frontend/src/pages/timeline/TopStatusCapsule.tsx`、`frontend/src/pages/timeline/timelineUtils.ts` | `backend/app/services/timeline_snapshot_store.py`、`backend/app/db.py`（`TimelineSlotFrame` / `TimelineBetVerdict` / `HumanDeltaLedger`） |
+| 模块01 四维撕裂棱镜（沪深京全市场 L1~L4 同轴标尺、`divergence_score` 断层警报、常驻 CDP 16:9 / 9:16 3x 高清出图） | `frontend/src/pages/timeline/MarketPrismPanel.tsx` | `backend/app/services/timeline_prism_service.py`、`backend/app/services/chromium_cdp_pool.py` |
+| 模块02 盘中因果胶片（盘前可机审双分支赌注、盘中自动盖章、同步杀跌分钟与同花顺行业 Δpct 罪魁锚定、Shift X光透视溯源） | `frontend/src/pages/timeline/CausalFilmstripRail.tsx`、`frontend/src/pages/timeline/DarkroomStageCard.tsx` | `backend/app/services/timeline_prism_service.py`、`backend/app/services/intraday_markers_service.py` |
+| 模块03 冷血历史法官 + 模块04 三焦段光圈裂变（交易员/客户经理合规滤镜/创作者母版） + 模块05 Human-Delta 幽灵防手滑与认知心电图 | `frontend/src/pages/timeline/AmmoAndRedPenRail.tsx`、`frontend/src/pages/timeline/LeicaConsoleDock.tsx` | `backend/app/services/timeline_redteam_service.py`、`backend/app/services/timeline_fission_service.py`、`backend/app/services/compliance_guard.py` |
+| 台账真实命中率计分卡 + 误判盲区自动诊断 + AI 提示词自校准闭环（`/api/ledger/scorecard`） | `frontend/src/pages/timeline/LedgerScorecardPanel.tsx`、`frontend/src/pages/StoryTimelinePage.tsx` | `backend/app/services/ledger_scorecard_service.py`、`backend/app/services/scenario_tracker_service.py`、`backend/app/services/review_ai_service.py`、`backend/app/services/morning_brief_service.py` |
+
+## 三时段对客长卡
+
+| 功能 | 实现 |
+| --- | --- |
+| 作者案例、长期与阶段笔记、跨时段观点 | `backend/app/services/tiger_memory.py`、`advisor_playbook_service.py`、`frontend/src/pages/review/MemoryCenter.tsx` |
+| 收盘快照、持有表现、指数位置和行业延续 | `backend/app/services/tiger_research.py`、`scheduler.py` |
+| 收盘展示与文字稿、可验证的观察条件 | `backend/app/services/tiger_card.py`、`tiger_checks.py` |
+| 盘前与盘中 | `morning_brief_service.py`、`intraday_brief_curator.py`、`intraday_snapshot_service.py` |
+| 三卡展示 | `frontend/src/components/MarketThread.tsx`、`pages/morning/MorningClientCard.tsx`、`pages/intraday/IntradayFlashCard.tsx`、`pages/review/ReviewClientCard.tsx` |
+| 离线检查 | `backend/tools/replay_tiger.py`、`backend/tests/test_tiger_thread.py`、`frontend/tests/market-thread.cjs` |
+
+盘后复盘页的「看盘心法」打开个人投研记忆中心。笔记和案例选择从下次生成起生效。作者文章仅保留判断方法。改稿按日期和时段区分，生成时只引用此前日期的改稿。盘前读前一交易日收盘，盘中读当日盘前，盘后结合当日盘前和最新盘中记录。当前笔记用于新生成，不作历史回测依据。
+
+定时收盘任务按腾讯行情时间戳留存当日 15:00 后的有效成交样本，并冻结当日同花顺行业分类。以每只股票连续交易日涨跌幅复合计算 3/5/10/20 日持有表现，未扣成本。市场样本至少 3500 只且覆盖当日涨跌家数的 90%，行业最少 10 只且覆盖 90%。缺日或样本不足不展示该周期。收盘点位中点仅为前次沪指收涨超过 1%、两市成交增加超过 10% 时前后收盘点位的均值，不是成交成本或真实持仓。
+
+在项目根目录运行 `.venv/bin/python backend/tools/replay_tiger.py` 核对归档数据投影。legacy 表示旧数据用规则重建展示。它不回填数据库、不调用模型，也不检验投资收益。前端可在 frontend 中运行 `node tests/market-thread.cjs`。
+
 ## 1. 盘后复盘与写作（Review）
 | 功能块 | 前端文件 | 后端文件 |
 | --- | --- | --- |
@@ -12,18 +56,18 @@
 | 六大核心指数 + 点击展开分时图 + 两市量能 | `frontend/src/pages/review/ReviewIndexPanel.tsx` | `backend/app/services/intraday_mini_chart_service.py` |
 | 领涨主线 + 近5日持续性热力 + 展开成分股 | `frontend/src/pages/review/ReviewIndustryPanel.tsx` | `backend/app/services/ths_industry_service.py`、`review_service.py` |
 | 涨停阶梯（板块/原因/悬停分时） | `frontend/src/pages/review/ReviewLadderPanel.tsx` | `backend/app/services/review_service.py` |
-| 对客长图汇报卡（3 模板切换） + 前序路标验真 + 因果归因 | `frontend/src/pages/review/ReviewClientCard.tsx` | `backend/app/services/review_catalyst_service.py`、`scenario_tracker_service.py` |
+| 对客长图汇报卡（定调置顶/30秒速读/风向标/涨跌停全景/看盘心法学习闭环） + 前序路标验真 + 因果归因 | `frontend/src/pages/review/ReviewClientCard.tsx`、`frontend/src/pages/review/AdvisorPlaybookModal.tsx` | `backend/app/services/review_extras_service.py`、`review_ai_service.py`、`review_catalyst_service.py`、`advisor_playbook_service.py`、`scenario_tracker_service.py` |
 | AI 多场景流式对客写作 + 满意范文库 | `frontend/src/pages/review/ReviewAiWriter.tsx`、`components/StyleSampleActions.tsx` | `backend/app/services/client_writer_service.py`、`style_memory_service.py` |
 | 周度复盘汇总 + 下周重磅财经日历 | `frontend/src/pages/review/ReviewWeeklyPanel.tsx` | `backend/app/services/weekly_review_service.py` |
 | 宽基 ETF 资金观察（含沪深核心实时矩阵） | `frontend/src/components/EtfFlowPanel.tsx` | `backend/app/services/etf_flow_service.py` |
 | 多源催化资讯池 | `frontend/src/pages/review/ReviewNewsPool.tsx` | `backend/app/services/news_service.py` |
 
-## 1.5 周期战略研报（见微 2.0：周报 / 月报 / 年报 · 读写分离 + 版本化快照 + 两阶段推理 + 研报投喂 + 三轨对客交付）
+## 1.5 周期战略研报（见微 3.0：周报 / 月报 / 年报 · 读写分离 + 版本化快照 + 证据图谱句级核验 + 分周期深度 Schema + 假说确认门 + 三轨对客交付）
 | 功能块 | 前端文件 | 后端文件 |
 | --- | --- | --- |
-| 周期战略研报主页面（周/月/年切换、主笔定调与外部素材箱、后台异步刷新 `/refresh`、SSE 两阶段流式 AI `/ai/stream`） | `frontend/src/pages/PeriodicReportPage.tsx`、`frontend/src/pages/periodic/PeriodicMaterialBox.tsx` | `backend/app/services/periodic_report_service.py`、`backend/app/services/periodic_materials_service.py`、`backend/app/main.py` |
-| 批量 SQL 单遍聚合 + 历史 `as_of` 隔离 + 宏观滞后检测 + 90 行业五档覆盖率分级 + 逻辑库跟踪主线 | `frontend/src/pages/periodic/PeriodicMetricsPanel.tsx` | `backend/app/services/periodic_data_ledger.py`、`backend/app/market_store.py` |
-| 三轨对客发布台（微信破冰短文 1v1/群发 + 手机轻简报 PNG + 私行杂志版 A4 PDF 与独立数据附录 + VIP 专页） | `frontend/src/pages/periodic/PeriodicFiveLensCard.tsx`、`PeriodicWechatOutreachBox.tsx`、`periodicPdfBuilder.ts` | `backend/app/services/pdf_export_service.py`、`backend/app/db.py`（`PeriodicFactSnapshot`） |
+| 周期战略研报主页面与工作台（周/月/年专属深度 Schema、冻结证据账本 `E01..En`/`M01..Mn` 双向定位、核心矛盾与假说确认门 `/propose-brief`、句级核验诊断、局部重写、SSE 流式 AI `/ai/stream`） | `frontend/src/pages/PeriodicReportPage.tsx`、`frontend/src/pages/periodic/JianweiV3DraftRoom.tsx`、`frontend/src/pages/periodic/ResearchBriefGate.tsx`、`frontend/src/pages/periodic/PeriodicMaterialBox.tsx` | `backend/app/services/periodic_report_service.py`、`backend/app/services/periodic_fact_graph.py`、`backend/app/services/periodic_research_schema.py`、`backend/app/services/periodic_materials_service.py`、`backend/app/main.py` |
+| 批量 SQL 单遍聚合 + 历史 `as_of` 隔离 + 宏观滞后检测 + 分级口径降级 + 逻辑库跟踪主线 + 单元测试 | `frontend/src/pages/periodic/PeriodicMetricsPanel.tsx` | `backend/app/services/periodic_data_ledger.py`、`backend/app/market_store.py`、`backend/tests/test_periodic_claim_guard.py`、`backend/tests/test_periodic_phase2_schema.py` |
+| 三轨对客发布台（微信破冰短文 1v1/群发 + 手机轻简报 PNG + 私行杂志版 A4 PDF 与独立数据附录 + VIP 专页） | `frontend/src/pages/periodic/JianweiV3DeliveryDesk.tsx`、`PeriodicFiveLensCard.tsx`、`PeriodicWechatOutreachBox.tsx`、`periodicPdfBuilder.ts` | `backend/app/services/pdf_export_service.py`、`backend/app/db.py`（`PeriodicFactSnapshot`） |
 
 ## 2. 盘中看盘驾驶舱（Intraday，已完成拆分至 `frontend/src/pages/intraday/`）
 | 功能块 | 前端文件 | 后端文件 |
@@ -71,7 +115,7 @@
 | 功能块 | 前端文件 | 后端文件 |
 | --- | --- | --- |
 | AI 模型、预算、Cookie 与系统状态 | `frontend/src/pages/SettingsPage.tsx` | `backend/app/services/llm.py`、`scheduler.py` |
-| 全站运行时数据质检哨兵（晨报/盘中/复盘） | `frontend/src/components/WatchdogBanner.tsx` | `backend/app/services/data_watchdog.py` |
+| 全站运行时数据质检哨兵与前置强熔断门控（结论要在质检后：晨报/盘中/复盘） | `frontend/src/components/WatchdogBanner.tsx` | `backend/app/services/fact_gate.py`、`backend/app/services/data_watchdog.py` |
 | 页面级错误隔离（防单页异常/ChunkLoadError 导致全站白屏）与标签保活 | `frontend/src/components/PageErrorBoundary.tsx`、`frontend/src/App.tsx` | — |
 | 对客高清长图导出、3 套视觉模板主题底座与合规敏感词自检 | `frontend/src/utils/cardExport.ts`、`frontend/src/components/ClientCardTheme.tsx` | — |
 | 后端路由总入口 | — | `backend/app/main.py` |
@@ -117,3 +161,31 @@
 - [复测、数据源与回退说明](JIANWEI.md)。离线脚本位于 `backend/tools`，测试见 `backend/tests/test_jianwei.py` 和 `frontend/tests/jianwei.cjs`。
 
 - `backend/app/services/research_metrics.py` — 可选 HTTP 连接池和周期生成服务进程统计，由 http_pool、periodic_report_service 与系统状态接口复用。测试见 `backend/tests/test_research_metrics.py`。
+
+## dakang 三时段对客卡 V2
+
+- 默认版、编辑预览、微信短文及 390px 导出见 [Dakang.tsx](frontend/src/components/Dakang.tsx)。证据、篇幅、指标与短文组合见 [dakangDraft.ts](frontend/src/components/dakangDraft.ts)。原三张卡保留在「研究详情与原稿」。
+- [dakang.py](backend/app/services/dakang.py) 管理确认版本、时点筛选、修改对照与模型编辑。main.py 提供 GET /api/dakang 及 POST /api/dakang/confirm、/api/dakang/edit。按用户设置隔离，独立于原报告。tiger_memory.phase_prompt 读取前序确认稿，tiger_checks 复核数值条件。
+- 验证见 [后端测试](backend/tests/test_dakang.py)、[三卡渲染](frontend/tests/market-thread.cjs)、[同日对照](frontend/tests/dakang-replay.cjs)。日常操作见 [工作流](工作流.md)。
+
+## AI 双通道管理中心
+
+- [设置页](frontend/src/components/AIChannels.tsx) 对应 [接口](backend/app/services/ai_settings.py) 的 /api/settings/channels、status、summary、test。任务规则写入 lens_router_v1，原 API 配置保持独立。
+- [调度](backend/app/services/ai_router.py) 处理任务、额度保护、复用、双模型研究与显式备用。 [本机适配](backend/app/services/agy_provider.py) 负责 agy 探测、沙箱进程和用量。llm.chat、chat_json、chat_stream 保持原有接口。多租户禁用共享本机订阅。
+- [回归测试](backend/tests/test_ai_router.py) 覆盖纯 API、订阅、配额、双研、JSON、单次手选及 SSE。
+
+- Monk 保护见 ai_router.defaults 的个人智能模式初始规则、llm.is_monk 与两条 API 请求路径。回归用例见 backend/tests/test_monk_routing.py，使用模拟网关，无外网请求。
+
+## Magpie 本机订阅
+
+[适配器](backend/app/services/magpie_provider.py) 负责回环发现、订阅渠道校验、SSE 拼装与审计。ai_settings.py 提供 /api/settings/channels/magpie，AIChannels.tsx 配置每项首选，ai_router.py 调度。 [测试](backend/tests/test_magpie.py) 无外部调用。[评测脚本](backend/tools/magpie_check.py) 仅显式指定模型时发送历史市场汇总，使用隔离的 ASTOCK_DATA_DIR 记录测试。
+
+## 客户看盘大厅依赖度与体验增强（6步闭环）
+
+| 功能块 | 前端文件 | 后端文件 |
+| --- | --- | --- |
+| 自选股高/低价格预警判定、同日去重、系统通知/标题闪烁、后台30s低频盯盘 | `frontend/src/utils/watchAlerts.ts`、`frontend/src/pages/ClientWatchPage.tsx` | `backend/app/services/client_watch_service.py` |
+| 自选股与持仓成本服务端 SQLite 持久化、首次 localStorage 无缝迁移、本地零外传依赖度埋点 | `frontend/src/pages/ClientWatchPage.tsx` | `backend/app/services/client_watch_service.py`、`backend/app/main.py`（`/api/client/watchlist`、`/api/client/telemetry`） |
+| 自选股秒级 SSE 增量推送（首帧 snapshot + 变动 delta，失败自动回退轮询） | `frontend/src/pages/ClientWatchPage.tsx` | `backend/app/services/client_watch_service.py`、`backend/app/main.py`（`/api/client/quotes/stream`） |
+| 首屏「今日先看 + 重点关注三只」摘要条 & 冷路径后台预热（35s 守护） | `frontend/src/components/WatchTodayFocusStrip.tsx` | `backend/app/services/scheduler.py`、`morning_brief_service.py`、`snapshot_precompute_service.py` |
+| **100倍效能与投研-看盘贯通升级**：有界 SQLite WAL 读池（`LifoQueue(8)` 根除 FD 泄漏）、盘后全市场日线批量沉淀与本地优先 K 线（叠加安全垫/龙虎榜/解禁）、连板晋级率与大面率、四路聪明钱共振聚合、ROIC 与好坏轴×价值轴双轴评分及一键安全垫预警 | `frontend/src/components/TerminalMainChart.tsx`、`frontend/src/pages/ClientWatchPage.tsx`、`frontend/src/pages/stock/SingleStockTearSheetCard.tsx` | `backend/app/services/cache.py`、`backend/app/market_store.py`、`backend/app/services/http_pool.py`、`backend/app/services/scheduler.py`、`backend/app/services/client_kline_service.py`、`backend/app/services/tape_radar_service.py`、`backend/app/services/stock_deep_fundamentals.py`、`backend/app/services/client_watch_service.py`、`backend/app/main.py`（`/api/client/watchlist/enrichment`、`/api/client/watchlist/apply-alert`、`/api/client/smart-money`）、`backend/tests/test_100x_upgrade.py` |

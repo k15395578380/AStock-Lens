@@ -1,3 +1,4 @@
+import AIChannels from "../components/AIChannels";
 import React, { useEffect, useState } from 'react';
 import {
   Alert,
@@ -38,7 +39,9 @@ const { Title, Text } = Typography;
 
 const MODEL_PRESETS: Record<string, { value: string; label: string; price_in?: number; price_out?: number }[]> = {
   deepseek: [
-    { value: 'deepseek-flash', label: 'deepseek-flash（高速高性价比 · 推荐）', price_in: 2.1, price_out: 8.5 },
+    { value: 'workbuddy/deepseek-v4.1-flash', label: 'WorkBuddy · DeepSeek V4.1 Flash（Magpie）', price_in: 0, price_out: 0 },
+    { value: 'workbuddy/deepseek-v4-pro', label: 'WorkBuddy · DeepSeek V4 Pro（Magpie）', price_in: 0, price_out: 0 },
+    { value: 'deepseek-flash', label: 'deepseek-flash（官方 API）', price_in: 2.1, price_out: 8.5 },
     { value: 'deepseek-v4-pro', label: 'deepseek-v4-pro（V4 Pro 旗舰深度推理）', price_in: 9.5, price_out: 28.5 },
   ],
   claude: [
@@ -270,6 +273,7 @@ export const SettingsPage: React.FC = () => {
   }));
 
   const renderProviderCard = ([key, prov]: [string, any]) => {
+    const wb = key === "deepseek" && prov.model?.startsWith("workbuddy/");
     const cbInfo = usage?.circuit_breakers?.[key];
     return (
     <Col xs={24} lg={12} key={key}>
@@ -278,7 +282,7 @@ export const SettingsPage: React.FC = () => {
         title={
           <Space wrap size={6}>
             <b>{prov.label}</b>
-            {prov.has_key ? <Badge status="success" text="已配密钥" /> : <Badge status="default" text="未填密钥" />}
+            {wb ? <Tag color="green">WorkBuddy 订阅</Tag> : prov.has_key ? <Badge status="success" text="已配密钥" /> : <Badge status="default" text="未填密钥" />}
             {llmConfig.default_provider === key && <Tag color="blue">全局默认</Tag>}
             {prov.prefer_stream && <Tag color="cyan">流式拼装</Tag>}
             {cbInfo && (
@@ -329,12 +333,13 @@ export const SettingsPage: React.FC = () => {
             </Col>
             <Col span={6}>
               <div style={{ fontSize: 12, color: '#64748b', marginBottom: 3 }}>
-                <Tooltip title="开启后底层使用 SSE 流式请求并在后端自动拼装完整正文，可有效防止部分中转站将非流式请求误判为脚本批量线而降级至免费弱模型。">
-                  <span>流式防降级：</span>
+                <Tooltip title="Monk 默认强制流式。中转站仍可分入批量线，检测到已知免费或批量模型时拒绝该结果。">
+                  <span>流式请求</span>
                 </Tooltip>
               </div>
               <Switch
-                checked={Boolean(prov.prefer_stream)}
+                disabled={/(^|\/)monk(?!-batch)(-|$)/i.test(prov.model || '')}
+                checked={Boolean(prov.prefer_stream) || /(^|\/)monk(?!-batch)(-|$)/i.test(prov.model || '')}
                 onChange={(v) => updateProviderField(key, 'prefer_stream', v)}
                 checkedChildren="开启"
                 unCheckedChildren="关闭"
@@ -345,8 +350,9 @@ export const SettingsPage: React.FC = () => {
           <div>
             <div style={{ fontSize: 12, color: '#64748b', marginBottom: 3 }}>API Key（保存后自动脱敏展示）：</div>
             <Input.Password
-              placeholder={`粘贴 ${prov.label} 的 API Key`}
-              value={prov.api_key}
+              placeholder={wb ? "使用本机订阅，无需密钥" : `粘贴 ${prov.label} 的 API Key`}
+              disabled={wb}
+              value={wb ? "" : prov.api_key}
               onChange={(e) => updateProviderField(key, 'api_key', e.target.value)}
             />
           </div>
@@ -355,7 +361,8 @@ export const SettingsPage: React.FC = () => {
             <Col span={13}>
               <div style={{ fontSize: 12, color: '#64748b', marginBottom: 3 }}>接口地址 (Base URL)：</div>
               <Input
-                value={prov.base_url}
+                disabled={wb}
+                value={wb ? "本机 Magpie 自动发现" : prov.base_url}
                 onChange={(e) => updateProviderField(key, 'base_url', e.target.value)}
               />
             </Col>
@@ -454,6 +461,10 @@ export const SettingsPage: React.FC = () => {
             ),
             children: llmConfig && (
               <Space direction="vertical" size={16} style={{ width: '100%' }}>
+                {/(^|\/)monk(?!-batch)(-|$)/i.test(llmConfig.providers?.custom?.model || '') && (
+                  <div style={{padding:12,background:'#fff8e7',color:'#714500'}}>Monk 中转站可能将自动任务分到批量线。智能模式下，未单独保存规则的盘中催化、晨间资讯等轻任务优先走本机 Gemini 订阅。已保存的任务规则仍生效，请以调度表为准。</div>
+                )}
+                <AIChannels providers={llmConfig.providers} />
                 {/* 卡片 1：全局模型策略与月度预算保护 */}
                 <Card
                   title="全局模型策略与月度费用保护"

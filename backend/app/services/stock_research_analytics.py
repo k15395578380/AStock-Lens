@@ -402,13 +402,14 @@ def compute_whitebox_valuation(
         history_valid = False
         px_hint = f"（当前股价位于近3~5年 {px_pos}% 位置，非PE分位）" if px_pos is not None else ""
         history_warning = f"港股暂无公开历史PE-TTM序列{px_hint}，已自动隔离防误判，切换至同业稳态锚与反向隐含预期"
+    elif sample_days == 0:
+        history_valid = False
+        history_warning = "缺少历史估值序列（接口暂未返回），已屏蔽历史分位，切换至同业横截面锚与反向预期求解"
     elif sample_days < MIN_HISTORY_SAMPLE_DAYS:
         history_valid = False
         paradigm_shift_triggered = True
         history_warning = (
             f"历史样本仅 {sample_days} 个交易日（不足 3 年/750 日完整周期），历史分位易受上市初期泡沫扭曲，已熔断屏蔽并切换至同业横截面锚与反向预期求解"
-            if sample_days > 0
-            else "缺少足够历史估值序列，已屏蔽历史分位，切换至同业横截面锚与反向预期求解"
         )
     elif sharp_decel or high_variance:
         history_valid = False
@@ -430,10 +431,12 @@ def compute_whitebox_valuation(
 
     if is_price_position_only:
         w_code, w_label = "hk_px_only", "港股·看同业锚/反向预期"
+    elif sample_days == 0:
+        w_code, w_label = "data_gap", "历史样本暂缺"
+    elif sample_days < MIN_HISTORY_SAMPLE_DAYS:
+        w_code, w_label = "new_sample", "次新样本不足·看同业锚"
     elif paradigm_shift_triggered:
         w_code, w_label = "paradigm_shift", "范式切换·看反向预期"
-    elif not history_valid:
-        w_code, w_label = "new_sample", "样本不足·看同业锚"
     elif pct_val is None:
         w_code, w_label = "unknown", "分位数据待补充"
     elif pct_val <= 30.0:

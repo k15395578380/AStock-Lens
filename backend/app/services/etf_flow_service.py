@@ -40,10 +40,14 @@ SZSE_CORE_BROAD_ETFS: dict[str, str] = {
 }
 
 ETF_SCALE_STORE_KEY = "macro_sse_broad_etf_shares_v1"
+ETF_MAX_DAILY_CHANGE_PCT = 10.0
 
 
 def _parse_sse_scale_total_yi(df: pd.DataFrame) -> float | None:
-    """从上交所 ETF 规模表提取 8 只宽基 ETF 合计份额（统一转为亿份）。"""
+    """从上交所 ETF 规模表提取 8 只宽基 ETF 合计份额（统一转为亿份）。
+
+    强熔断规则：必须集齐全部 8 只沪市核心宽基 ETF 且份额均为正数，缺任何一只即返回 None。
+    """
     if df is None or df.empty:
         return None
     code_col = next((c for c in df.columns if "代码" in str(c)), None)
@@ -51,18 +55,95 @@ def _parse_sse_scale_total_yi(df: pd.DataFrame) -> float | None:
     if not code_col or not share_col:
         return None
 
-    sub = df[df[code_col].astype(str).str.zfill(6).isin(SSE_BROAD_ETFS.keys())].copy()
+    sub = df.copy()
+    sub["_etf_code"] = sub[code_col].astype(str).str.strip().str.zfill(6)
+    sub = sub[sub["_etf_code"].isin(SSE_BROAD_ETFS.keys())].copy()
     if sub.empty:
         return None
-    vals = pd.to_numeric(sub[share_col], errors="coerce").dropna()
-    if vals.empty:
+    sub["_shares"] = pd.to_numeric(sub[share_col], errors="coerce")
+    sub = sub[sub["_shares"].notna() & (sub["_shares"] > 0)].drop_duplicates(subset=["_etf_code"], keep="last")
+
+    present_codes = set(sub["_etf_code"].tolist())
+    if len(present_codes) < len(SSE_BROAD_ETFS):
+        missing = sorted(set(SSE_BROAD_ETFS.keys()) - present_codes)
+        log.warning("上交所宽基ETF规模缺只熔断：仅匹配 %d/%d 只，缺失 %s", len(present_codes), len(SSE_BROAD_ETFS), missing)
         return None
-    raw_sum = float(vals.sum())
+
+    raw_sum = float(sub["_shares"].sum())
+    if raw_sum <= 0:
+        return None
     if raw_sum > 1e9:
         return round(raw_sum / 1e8, 2)
     if "万" in str(share_col) or raw_sum > 1e5:
         return round(raw_sum / 1e4, 2)
     return round(raw_sum, 2)
+
+
+def sanitize_etf_shares_series(
+    shares_map: dict[str, Any],
+    max_daily_change_pct: float = ETF_MAX_DAILY_CHANGE_PCT,
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    """对历史/新增宽基 ETF 份额序列执行单日突变强熔断（相邻日 >10% 剔除隔离）。"""
+    if not isinstance(shares_map, dict) or not shares_map:
+        return {}, []
+
+    parsed: list[tuple[str, float]] = []
+    quarantined: list[dict[str, Any]] = []
+    for d_key in sorted(shares_map.keys()):
+        try:
+            fv = float(shares_map[d_key])
+        except (TypeError, ValueError):
+            quarantined.append({"date": str(d_key), "value": shares_map[d_key], "reason": "非数值异常"})
+            continue
+        if fv <= 100:
+            quarantined.append({"date": str(d_key), "value": fv, "reason": "合计份额异常偏低(<=100亿份)"})
+            continue
+        parsed.append((str(d_key), round(fv, 2)))
+
+    if not parsed:
+        return {}, quarantined
+
+    start_idx = 0
+    if len(parsed) >= 3:
+        first_three_med = sorted(v for _, v in parsed[:3])[1]
+        if first_three_med > 0 and abs(parsed[0][1] - first_three_med) / first_three_med * 100.0 > 15.0:
+            d0, v0 = parsed[0]
+            chg0 = round((v0 - first_three_med) / first_three_med * 100.0, 2)
+            quarantined.append({
+                "date": d0,
+                "value": v0,
+                "prev_date": None,
+                "prev_value": round(first_three_med, 2),
+                "change_pct": chg0,
+                "reason": f"首日基线偏离前3节点中位数 {chg0:+.2f}%",
+            })
+            start_idx = 1
+
+    clean: dict[str, float] = {}
+    prev_d: str | None = None
+    prev_v: float | None = None
+    for d_str, val in parsed[start_idx:]:
+        if prev_v is not None and prev_d is not None and prev_v > 0:
+            chg_pct = (val - prev_v) / prev_v * 100.0
+            try:
+                day_gap = (datetime.strptime(d_str, "%Y-%m-%d") - datetime.strptime(prev_d, "%Y-%m-%d")).days
+            except ValueError:
+                day_gap = 1
+            limit_pct = max_daily_change_pct if day_gap <= 5 else min(25.0, max_daily_change_pct * 2.5)
+            if abs(chg_pct) > limit_pct:
+                quarantined.append({
+                    "date": d_str,
+                    "value": val,
+                    "prev_date": prev_d,
+                    "prev_value": prev_v,
+                    "change_pct": round(chg_pct, 2),
+                    "reason": f"相对 {prev_d} 变动 {chg_pct:+.2f}% 超过熔断阈值 ±{limit_pct:.0f}%",
+                })
+                continue
+        clean[d_str] = val
+        prev_d, prev_v = d_str, val
+
+    return clean, quarantined
 
 
 def _fetch_single_sse_date(d_str: str) -> tuple[str, float | None]:
@@ -78,7 +159,7 @@ def _fetch_single_sse_date(d_str: str) -> tuple[str, float | None]:
 
 
 def _sync_sse_etf_history(force: bool = False) -> dict[str, float]:
-    """增量沉淀近 1 年沪市 8 只宽基 ETF 合计份额（冷启动抽样约 28 个节点，日常仅补最新日）。"""
+    """增量沉淀近 1 年沪市 8 只宽基 ETF 合计份额（冷启动抽样约 28 个节点，日常仅补最新日，自动清洗异常脏点）。"""
     stored: dict[str, float] = get_setting(ETF_SCALE_STORE_KEY, {}) or {}
     if not isinstance(stored, dict):
         stored = {}
@@ -92,8 +173,14 @@ def _sync_sse_etf_history(force: bool = False) -> dict[str, float]:
                 migrated = True
         except Exception:
             pass
+
+    clean_stored, hist_quarantined = sanitize_etf_shares_series(stored)
+    if hist_quarantined:
+        log.warning("宽基ETF历史台账自动清洗 %d 个异常份额节点: %s", len(hist_quarantined), hist_quarantined[:5])
+        migrated = True
     if migrated:
-        set_setting(ETF_SCALE_STORE_KEY, stored)
+        set_setting(ETF_SCALE_STORE_KEY, clean_stored)
+    stored = clean_stored
 
     all_td = get_all_trade_dates()
     ref_closed = latest_trade_date(require_closed=True)
@@ -123,8 +210,11 @@ def _sync_sse_etf_history(force: bool = False) -> dict[str, float]:
                 except Exception:
                     pass
             if changed:
+                clean_after, new_quarantined = sanitize_etf_shares_series(stored)
+                if new_quarantined:
+                    log.warning("宽基ETF新拉取节点触发突变熔断已拦截: %s", new_quarantined)
                 cutoff = (datetime.now() - timedelta(days=420)).strftime("%Y-%m-%d")
-                trimmed = {k: v for k, v in sorted(stored.items()) if k >= cutoff}
+                trimmed = {k: v for k, v in sorted(clean_after.items()) if k >= cutoff}
                 set_setting(ETF_SCALE_STORE_KEY, trimmed)
                 stored = trimmed
 
@@ -136,10 +226,12 @@ def _fetch_etf_nav(fund_code: str = "510300") -> pd.DataFrame:
     code = str(fund_code or "510300").strip().zfill(6)
     if code not in SSE_BROAD_ETFS:
         code = "510300"
+    start_ymd = (datetime.now() - timedelta(days=430)).strftime("%Y%m%d")
+    end_ymd = datetime.now().strftime("%Y%m%d")
     try:
         df = tracked_call(
             "ETF单位净值(东财)",
-            lambda: ak.fund_etf_fund_info_em(fund=code),
+            lambda: ak.fund_etf_fund_info_em(fund=code, start_date=start_ymd, end_date=end_ymd),
             retries=0,
         )
         if df is not None and not df.empty:
@@ -185,10 +277,22 @@ def get_etf_flow_overview(
         else pd.DataFrame(columns=["date", "nav"])
     )
 
-    if not shares_map:
+    raw_shares_map = shares_map if isinstance(shares_map, dict) else {}
+    latest_raw_date = max(raw_shares_map.keys()) if raw_shares_map else None
+    shares_map, quarantined_dates = sanitize_etf_shares_series(raw_shares_map)
+    latest_quarantined = bool(latest_raw_date and any(q.get("date") == latest_raw_date for q in quarantined_dates))
+
+    if not shares_map or latest_quarantined:
+        msg = (
+            f"宽基 ETF 份额触发强熔断（{latest_raw_date} 单日变动异常，已隔离屏蔽）"
+            if latest_quarantined
+            else "暂未获取到上交所宽基 ETF 份额数据（可能受接口限流或缺只熔断影响）。"
+        )
         return clean_json({
             "available": False,
-            "message": "暂未获取到上交所宽基 ETF 份额数据（可能受接口限流或网络影响）。",
+            "quarantined": latest_quarantined,
+            "quarantined_dates": quarantined_dates,
+            "message": msg,
             "etf_list": [{"code": k, "name": v} for k, v in SSE_BROAD_ETFS.items()],
         })
 
@@ -277,6 +381,8 @@ def get_etf_flow_overview(
 
     return clean_json({
         "available": True,
+        "quarantined": False,
+        "quarantined_dates": quarantined_dates,
         "window": window,
         "nav_code": target_nav_code,
         "nav_name": target_nav_name,

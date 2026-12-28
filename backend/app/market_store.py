@@ -104,11 +104,14 @@ def _apply_sqlite_pragmas(con: sqlite3.Connection) -> None:
 
 class MarketStore:
     def __init__(self, db_path: Path = MARKET_DB_PATH) -> None:
+        import queue
+
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
         self._write_con: sqlite3.Connection | None = None
-        self._local = threading.local()
+        self._read_pool_size = 8
+        self._read_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=self._read_pool_size)
         self._read_conns: list[sqlite3.Connection] = []
         self._read_conns_lock = threading.Lock()
         atexit.register(self.close)
@@ -128,13 +131,19 @@ class MarketStore:
 
     @contextmanager
     def _read_cursor(self) -> Iterator[sqlite3.Cursor]:
-        """每线程独立 SQLite WAL 读连接，实现真正无锁并发读（跨线程与跨进程均不阻塞）。"""
-        con = getattr(self._local, "con", None)
-        if con is None:
-            con = self._open_conn()
-            self._local.con = con
+        """有界 SQLite WAL 读连接池（上限 8 条），兼顾多线程无锁并发读与零句柄泄漏。"""
+        import queue
+
+        con: sqlite3.Connection | None = None
+        try:
+            con = self._read_pool.get_nowait()
+        except queue.Empty:
             with self._read_conns_lock:
-                self._read_conns.append(con)
+                if len(self._read_conns) < self._read_pool_size:
+                    con = self._open_conn()
+                    self._read_conns.append(con)
+            if con is None:
+                con = self._read_pool.get(timeout=30.0)
         cur = con.cursor()
         try:
             yield cur
@@ -143,6 +152,13 @@ class MarketStore:
                 cur.close()
             except Exception:
                 pass
+            try:
+                self._read_pool.put_nowait(con)
+            except queue.Full:
+                try:
+                    con.close()
+                except Exception:
+                    pass
 
     @contextmanager
     def _write_conn(self) -> Iterator[sqlite3.Connection]:
@@ -160,6 +176,8 @@ class MarketStore:
                 raise
 
     def close(self) -> None:
+        import queue
+
         with self._write_lock:
             if self._write_con is not None:
                 try:
@@ -168,14 +186,17 @@ class MarketStore:
                     pass
                 self._write_con = None
         with self._read_conns_lock:
+            while True:
+                try:
+                    self._read_pool.get_nowait()
+                except queue.Empty:
+                    break
             for c in self._read_conns:
                 try:
                     c.close()
                 except Exception:
                     pass
             self._read_conns.clear()
-        if hasattr(self._local, "con"):
-            self._local.con = None
 
     def _init_schema(self) -> None:
         with self._write_conn() as con:
@@ -471,6 +492,49 @@ class MarketStore:
             return pd.DataFrame(rows, columns=cols)
 
     # ---------- 日线 K 线存储 ----------
+    def save_daily_bars_from_spot_all(self, df: pd.DataFrame, trade_date: str) -> int:
+        """盘后单事务批量落库全市场 5500+ 只股票当日 OHLCV 至 daily_bars，彻底消灭看盘/K线冷启动外网请求。"""
+        dt = str(trade_date or "")[:10]
+        if not dt or df is None or df.empty or "code" not in df.columns:
+            return 0
+        rows: list[tuple[Any, ...]] = []
+        for rec in df.to_dict("records"):
+            c = str(rec.get("code") or "").strip().zfill(6)
+            cl = _none_if_nan(rec.get("price"))
+            if not c or cl is None or float(cl) <= 0:
+                continue
+            op = _none_if_nan(rec.get("open"))
+            hi = _none_if_nan(rec.get("high"))
+            lo = _none_if_nan(rec.get("low"))
+            vol = _none_if_nan(rec.get("volume"))
+            if vol is not None and float(vol) <= 0 and (op is None or float(op) <= 0):
+                continue
+            cl_f = float(cl)
+            rows.append((
+                c,
+                dt,
+                float(op) if (op is not None and float(op) > 0) else cl_f,
+                float(hi) if (hi is not None and float(hi) > 0) else cl_f,
+                float(lo) if (lo is not None and float(lo) > 0) else cl_f,
+                cl_f,
+                float(vol) if vol is not None else None,
+                float(_none_if_nan(rec.get("amount"))) if _none_if_nan(rec.get("amount")) is not None else None,
+                float(_none_if_nan(rec.get("pct"))) if _none_if_nan(rec.get("pct")) is not None else None,
+                float(_none_if_nan(rec.get("turnover"))) if _none_if_nan(rec.get("turnover")) is not None else None,
+            ))
+        if not rows:
+            return 0
+        with self._write_conn() as con:
+            con.executemany(
+                """
+                INSERT OR REPLACE INTO daily_bars
+                (code, date, open, high, low, close, volume, amount, pct, turnover)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        return len(rows)
+
     def save_daily_bars(self, code: str, df: pd.DataFrame) -> int:
         if df is None or df.empty:
             return 0
@@ -711,6 +775,24 @@ class MarketStore:
                 FROM market_daily_facts
                 WHERE date >= ? AND date <= ?
                 ORDER BY date ASC
+                """,
+                (start_date, end_date),
+            ).fetchall()
+        return [dict(zip(cols, r)) for r in rows]
+
+    def get_industry_daily_facts(self, start_date: str, end_date: str) -> list[dict[str, Any]]:
+        """读取本地行业日频台账，供统一研究底座同步使用。只读，不触发外部请求。"""
+        cols = [
+            "date", "board_name", "l1_name", "pct", "amount_yi", "net_inflow_yi",
+            "up_count", "down_count", "leader", "leader_pct", "crowding_pct", "updated_at",
+        ]
+        with self._read_cursor() as cur:
+            rows = cur.execute(
+                f"""
+                SELECT {','.join(cols)}
+                FROM industry_daily_facts
+                WHERE date >= ? AND date <= ?
+                ORDER BY date ASC, board_name ASC
                 """,
                 (start_date, end_date),
             ).fetchall()
@@ -960,6 +1042,43 @@ class MarketStore:
                 """,
                 (key, ds, str(report_period or ""), json.dumps(payload, ensure_ascii=False), now_s),
             )
+
+    def get_fundamental_ledger_batch(
+        self,
+        canonicals: list[str],
+        dataset: str = "deep_f10_v2",
+        max_age_hours: float = 2160.0,
+    ) -> dict[str, dict[str, Any]]:
+        """单次 SQL 批量读取自选池/组合的基本面台账（<2ms，零外网），支撑看盘大厅微型投研徽章。"""
+        keys = list(dict.fromkeys(str(k or "").strip().upper() for k in canonicals if k))
+        ds = str(dataset or "").strip()
+        if not keys or not ds:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+        out: dict[str, dict[str, Any]] = {}
+        now = datetime.now()
+        with self._read_cursor() as cur:
+            rows = cur.execute(
+                f"SELECT canonical, report_period, payload_json, updated_at FROM fundamental_ledger WHERE dataset = ? AND canonical IN ({placeholders})",
+                (ds, *keys),
+            ).fetchall()
+        for canon, r_period, raw, ts_raw in rows:
+            if not raw:
+                continue
+            if max_age_hours > 0 and ts_raw:
+                try:
+                    if (now - datetime.fromisoformat(str(ts_raw)[:19])) > timedelta(hours=max_age_hours):
+                        continue
+                except Exception:
+                    pass
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    data.setdefault("report_period", r_period or "")
+                    out[str(canon)] = data
+            except Exception:
+                continue
+        return out
 
     def get_fundamental_ledger(
         self,
