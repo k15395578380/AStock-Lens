@@ -95,6 +95,13 @@ function mergeFreeformNote(d:Draft):string{
   return [d.view,d.reason,d.watch].map(s=>(s||'').trim()).filter(Boolean).join('\n\n');
 }
 
+function pureDataTitle(phase:Phase,day:string,at?:string):string{
+  const shortDay=day?day.slice(5):'';
+  if(phase==='morning') return [shortDay,'盘前数据简报'].filter(Boolean).join(' ');
+  if(phase==='intraday') return [shortDay,at,'盘中数据简报'].filter(Boolean).join(' ');
+  return [shortDay,'收盘数据简报'].filter(Boolean).join(' ');
+}
+
 export function Dakang(props:Props){
   return <Edition key={[props.phase,props.day,props.at].join('/')} {...props}/>;
 }
@@ -126,10 +133,10 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
   const gateReasons:string[]=Array.isArray(data?.fact_gate?.blocked_reasons)?data.fact_gate.blocked_reasons:[];
   const freeformNote=mergeFreeformNote(draft);
   const isPureDataCard=!freeformNote;
-  const headlineCheck=checkHeadlineCompliance(draft.title);
+  const headlineCheck=draft.title.trim()?checkHeadlineCompliance(draft.title):{passed:true,hits:[] as string[]};
   const noteHits=scanComplianceWords(freeformNote);
   const allComplianceHits=Array.from(new Set([...headlineCheck.hits,...noteHits]));
-  const blocked=gateBlocked||!valid||!draft.title.trim()||allComplianceHits.length>0;
+  const blocked=gateBlocked||!valid||allComplianceHits.length>0;
   const count=freeformNote.length;
   const pal=PALETTES[theme];
 
@@ -154,8 +161,8 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
   const replace=(next:Draft)=>{setUndo(draft);setManual(next);setProposal(undefined)};
 
   const switchToPureDataCard=()=>{
-    replace({title:draft.title,view:'',reason:'',watch:''});
-    message.info('已切换为纯数据卡（零 AI 文案），可直接复制长图或确认留稿');
+    replace({title:pureDataTitle(phase,day,at),view:'',reason:'',watch:''});
+    message.info('已切换为纯数据卡（零 AI 文案与套话标题），可直接复制长图或确认留稿');
   };
 
   async function submit(action:string){
@@ -259,10 +266,20 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
       {editing&&<div style={{background:'#FFFFFF',border:'1px solid #E2E8F0',borderRadius:10,padding:14,marginBottom:12,
         display:'flex',flexDirection:'column',gap:10}}>
         <div style={{display:'flex',flexDirection:'column',gap:4}}>
-          <span style={{fontSize:12,fontWeight:600,color:'#475569'}}>卡片标题</span>
+          <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8}}>
+            <span style={{fontSize:12,fontWeight:600,color:'#475569'}}>卡片标题（选填，留空则无标题直出）</span>
+            <Space size={8}>
+              <Button type="link" size="small" style={{padding:0,height:'auto',fontSize:12}} onClick={()=>{
+                setManual({...draft,title:pureDataTitle(phase,day,at)});setProposal(undefined);
+              }}>用纯数据抬头</Button>
+              {draft.title.trim()&&<Button type="link" size="small" style={{padding:0,height:'auto',fontSize:12}} onClick={()=>{
+                setManual({...draft,title:''});setProposal(undefined);
+              }}>清空标题</Button>}
+            </Space>
+          </div>
           <Input disabled={!!busy} value={draft.title} onChange={e=>{
             setManual({...draft,title:e.target.value});setProposal(undefined);
-          }} placeholder="事实，一句直接的判断"/>
+          }} placeholder="自己写一句人话标题，或直接留空"/>
         </div>
         <div style={{display:'flex',flexDirection:'column',gap:4}}>
           <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
@@ -358,9 +375,13 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
           </div>
         </header>
 
-        <h2 style={{fontSize:21,fontWeight:700,lineHeight:1.42,margin:'16px 0 14px',color:pal.titleColor,letterSpacing:'-0.01em'}}>
-          {titleParts.map((part,i)=><React.Fragment key={i}>{i>0&&<br/>}{part}{i<titleParts.length-1?'，':''}</React.Fragment>)}
-        </h2>
+        {draft.title.trim() ? (
+          <h2 style={{fontSize:21,fontWeight:700,lineHeight:1.42,margin:'16px 0 14px',color:pal.titleColor,letterSpacing:'-0.01em'}}>
+            {titleParts.map((part,i)=><React.Fragment key={i}>{i>0&&<br/>}{part}{i<titleParts.length-1?'，':''}</React.Fragment>)}
+          </h2>
+        ) : (
+          <div style={{height:12}}/>
+        )}
 
         {isPureDataCard && data ? (
           <PureDataCardBody phase={phase} data={data} pal={pal}/>

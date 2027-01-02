@@ -163,12 +163,10 @@ def build_morning_card_hero(
 
     parts: list[str] = []
     if us_pct is not None:
-        parts.append(f"{us_name}{_fmt_pct(float(us_pct))}")
+        parts.append(f"{us_name} {_fmt_pct(float(us_pct))}")
     if prev_turnover_yi:
-        parts.append(f"前日两市成交{_fmt_yi(float(prev_turnover_yi))}")
-    if top_sectors:
-        parts.append(f"关注{top_sectors[0]}")
-    template_headline = "，".join(parts) if parts else "隔夜外盘与盘前核心数据速览"
+        parts.append(f"前日成交 {_fmt_yi(float(prev_turnover_yi))}")
+    template_headline = " · ".join(parts) if parts else "盘前核心数据速览"
 
     headline, compliance = resolve_compliant_headline(template_headline, ai_candidate=ai_candidate)
     hero_stats = [

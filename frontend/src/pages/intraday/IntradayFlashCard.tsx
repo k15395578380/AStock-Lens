@@ -123,16 +123,16 @@ export const IntradayFlashCard: React.FC<IntradayFlashCardProps> = ({
     },
   ];
   const fallbackHeadline =
-    backendHero?.template_headline ||
     backendHero?.headline ||
-    `沪指${fmtPct(curSh)}，预计全天成交${volSum.est_full_day_yi ?? '--'}亿（${volSum.label || '平量'}）`;
+    backendHero?.template_headline ||
+    `沪指 ${fmtPct(curSh)}${volSum.est_full_day_yi ? ` · 预计成交 ${Math.abs(volSum.est_full_day_yi) >= 10000 ? `${(volSum.est_full_day_yi / 10000).toFixed(2)}万亿` : `${Math.round(volSum.est_full_day_yi)}亿`}` : ''}${brSum.up_count != null ? ` · ${brSum.up_count}家上涨` : ''}`;
   React.useEffect(()=>setCustomHeadline(''),[brief.curve_date]);
   const aiTitle = String(brief.polished_headline || '').trim();
-  const templateHeadline = aiTitle.includes('，') && !/我|咱/.test(aiTitle) && checkHeadlineCompliance(aiTitle).passed ? aiTitle : brSum.down_count > brSum.up_count && curSh >= 0
-    ? `沪指${fmtPct(curSh)}，${brSum.down_count}家下跌拖累赚钱效应`
-    : leaders.up_sectors?.[0]?.pct > 0
-      ? `${leaders.up_sectors[0].name}涨${leaders.up_sectors[0].pct}%，${volSum.sync_diff_yi < 0 ? '缩量下先看持续性' : '看强势能否向外扩散'}`
-      : deriveIntradayThesis(brief.stage_verdict, fallbackHeadline);
+  const isClicheIntradayTitle = /缩量下先看持续性|看强势能否向外扩散/.test(aiTitle);
+  const templateHeadline =
+    aiTitle && !isClicheIntradayTitle && !/我|咱/.test(aiTitle) && checkHeadlineCompliance(aiTitle).passed
+      ? aiTitle
+      : fallbackHeadline;
   const effectiveHeadline = (customHeadline.trim() || templateHeadline).trim();
   const heroStats: CardHeroStat[] =
     backendHero?.hero_stats && backendHero.hero_stats.length > 0

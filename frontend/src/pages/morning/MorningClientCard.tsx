@@ -151,17 +151,23 @@ export const MorningClientCard: React.FC<MorningClientCardProps> = ({
     },
   ].slice(0, 3);
 
+  const formatYiCompact = (yi: number | undefined | null) => {
+    if (!yi) return '--';
+    return Math.abs(yi) >= 10000 ? `${(yi / 10000).toFixed(2)}万亿` : `${Math.round(yi)}亿`;
+  };
   const fallbackHeadline =
-    backendHero?.template_headline ||
     backendHero?.headline ||
-    (intradayList[0]
-      ? `隔夜${intradayList[0].name}${fmtPct(intradayList[0].pct)}，前日两市成交${snap.total_turnover_yi ?? '--'}亿`
-      : cardSpec.subtitle || '隔夜全球映射与盘前核心观察');
+    backendHero?.template_headline ||
+    (intradayList[0]?.pct != null
+      ? `${intradayList[0].name} ${fmtPct(intradayList[0].pct)}${snap.total_turnover_yi ? ` · 前日成交 ${formatYiCompact(snap.total_turnover_yi)}` : ''}`
+      : `${ws?.today_date ? `${ws.today_date.slice(5)} ` : ''}盘前数据速览`);
   React.useEffect(()=>setCustomHeadline(''),[ws?.today_date, ws?.ai_headline]);
   const aiTitle = String(ws?.ai_headline || '').trim();
-  const templateHeadline = aiTitle.includes('，') && !/我|咱/.test(aiTitle) && checkHeadlineCompliance(aiTitle).passed ? aiTitle : intradayList[0]?.pct != null
-    ? `隔夜${intradayList[0].name}${fmtPct(intradayList[0].pct)}，${intradayList[0].pct < 0 ? '开盘先看低位承接' : '开盘看强势能否延续'}`
-    : deriveMorningThesis(resolvedVerdict, fallbackHeadline);
+  const isClicheMorningTitle = /开盘先看低位承接|开盘看强势能否延续/.test(aiTitle);
+  const templateHeadline =
+    aiTitle && !isClicheMorningTitle && !/我|咱/.test(aiTitle) && checkHeadlineCompliance(aiTitle).passed
+      ? aiTitle
+      : fallbackHeadline;
   const effectiveHeadline = (customHeadline.trim() || templateHeadline).trim();
   const heroStats: CardHeroStat[] =
     backendHero?.hero_stats && backendHero.hero_stats.length > 0

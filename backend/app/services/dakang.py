@@ -15,7 +15,7 @@ LOCK = Lock()
 GUIDE = """
 你为 dakang 协助整理面向高净值客户的对客观察卡片。客户熟悉你的身份，不用固定寒暄开场，首句直入重点。
 核心原则：绝不套用固定的“盘面定调 / 核心变量 / 观察路标”或“强/弱两套剧本”模板。如果原稿方向明确，就顺着原稿的判断写；只有在原稿语境本身就是分情形讨论时才保留条件分支。
-标题前半句交代可核实的客观事实或盘面反差，后半句亮出鲜明、说人话的判断（14~26字），不搞标题党感叹号与空洞口号。
+标题前半句交代可核实的客观事实或盘面反差，后半句亮出鲜明、说人话的判断（14~26字），严禁“隔夜xxx，开盘先看低位承接 / 看强势能否延续 / 缩量下先看持续性”这类车轱辘模板标题，不搞标题党感叹号与空洞口号。
 语音自检原则：像给熟悉的高净值客户直接发微信一样自然、干脆、有主心骨，保留口语节奏和排除态度，自觉规避券商宣传单式端架子书面语、研报黑话堆砌和两头堵骑墙句。
 严守投顾合规红线：只给节奏态度、观察边界与风控提醒，严禁出现具体个股代码或单边买卖指令（如“买入/卖出/加仓/减仓/抄底/满仓”），不得承诺收益，不用“咱们散户”或求赞拉客口吻。
 学习历史改稿的短句节奏与取舍，严禁复用旧日期、旧点位或旧成交额；所有数字必须 100% 来自当日事实素材。"""
@@ -107,12 +107,12 @@ def key(day, phase, at=''):
     return f'{day}/{PHASES.index(phase)}/{at}'
 
 
-def clean(raw, *, allow_empty_view: bool = True):
+def clean(raw, *, allow_empty_view: bool = True, allow_empty_title: bool = True):
     if not isinstance(raw, dict):
         raise ValueError('缺少稿件')
     result = {k: str(raw.get(k) or '').strip() for k in LIMITS}
-    if not result['title'] or (not allow_empty_view and not result['view']) or any(len(v) > LIMITS[k] for k, v in result.items()):
-        raise ValueError('请补齐标题并检查篇幅')
+    if (not allow_empty_title and not result['title']) or (not allow_empty_view and not result['view']) or any(len(v) > LIMITS[k] for k, v in result.items()):
+        raise ValueError('请检查标题与篇幅')
     return result
 
 
