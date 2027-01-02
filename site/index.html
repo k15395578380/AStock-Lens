@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#F5F5F7" />
   <meta name="format-detection" content="telephone=no" />
-  <title>dakang · 现金效率与机构筹码工具</title>
+  <title>dakang · 现金效率与资产配置工具站</title>
   <style>
     :root {
       --bg-canvas: #F5F5F7;
@@ -30,13 +30,10 @@
       --radius-lg: 18px;
       --radius-md: 12px;
       --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.02);
-      --max-w: 980px;
+      --max-w: 1000px;
     }
 
-    * {
-      box-sizing: border-box;
-      -webkit-tap-highlight-color: transparent;
-    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 
     html {
       background: var(--bg-canvas);
@@ -55,16 +52,11 @@
       padding-bottom: max(28px, env(safe-area-inset-bottom));
     }
 
-    .num {
-      font-variant-numeric: tabular-nums;
-      font-feature-settings: "tnum" 1;
-    }
-
+    .num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }
     .up { color: var(--market-up); }
     .down { color: var(--market-down); }
     .blue { color: var(--accent-blue); }
 
-    /* Sticky Glass Header */
     .topbar {
       position: sticky;
       top: 0;
@@ -75,11 +67,7 @@
       border-bottom: 1px solid var(--border-hairline);
     }
 
-    .topbar-inner {
-      max-width: var(--max-w);
-      margin: 0 auto;
-      padding: 12px 16px 10px;
-    }
+    .topbar-inner { max-width: var(--max-w); margin: 0 auto; padding: 12px 16px 10px; }
 
     .brand-row {
       display: flex;
@@ -89,27 +77,9 @@
       margin-bottom: 10px;
     }
 
-    .brand-left {
-      display: flex;
-      align-items: baseline;
-      gap: 10px;
-      min-width: 0;
-    }
-
-    .brand-name {
-      font-size: 20px;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      color: var(--text-primary);
-    }
-
-    .brand-sub {
-      font-size: 13px;
-      color: var(--text-tertiary);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
+    .brand-left { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+    .brand-name { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand-sub { font-size: 13px; color: var(--text-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
     .wechat-pill {
       display: inline-flex;
@@ -124,23 +94,11 @@
       font-weight: 500;
       cursor: pointer;
       white-space: nowrap;
-      transition: background 0.15s ease, border-color 0.15s ease;
     }
 
-    .wechat-pill:hover {
-      border-color: #D1D1D6;
-      background: #FAFAFC;
-    }
+    .wechat-pill:hover { border-color: #D1D1D6; background: #FAFAFC; }
+    .wechat-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--market-down); flex-shrink: 0; }
 
-    .wechat-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--market-down);
-      flex-shrink: 0;
-    }
-
-    /* 4-Tab Apple Segmented Control */
     .segmented {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
@@ -155,9 +113,9 @@
       border: 0;
       background: transparent;
       color: var(--text-secondary);
-      font-size: 13.5px;
+      font-size: 13px;
       font-weight: 500;
-      padding: 8px 6px;
+      padding: 8px 4px;
       border-radius: 8px;
       cursor: pointer;
       transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
@@ -171,12 +129,7 @@
       box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
     }
 
-    /* Main Container */
-    .container {
-      max-width: var(--max-w);
-      margin: 0 auto;
-      padding: 18px 16px 32px;
-    }
+    .container { max-width: var(--max-w); margin: 0 auto; padding: 18px 16px 32px; }
 
     .meta-strip {
       display: flex;
@@ -192,7 +145,6 @@
     .panel { display: none; }
     .panel.active { display: block; }
 
-    /* Bento Cards */
     .card {
       background: var(--bg-surface);
       border: 1px solid var(--border-hairline);
@@ -211,19 +163,9 @@
       margin-bottom: 14px;
     }
 
-    .card-title {
-      margin: 0;
-      font-size: 17px;
-      font-weight: 650;
-      letter-spacing: -0.015em;
-      color: var(--text-primary);
-    }
-
-    .card-sub {
-      margin: 4px 0 0;
-      font-size: 13px;
-      color: var(--text-tertiary);
-    }
+    .card-title { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.015em; }
+    .card-sub { margin: 4px 0 0; font-size: 13px; color: var(--text-tertiary); }
+    .source-line { margin-top: 10px; font-size: 12px; color: var(--text-tertiary); }
 
     .badge {
       display: inline-flex;
@@ -240,131 +182,74 @@
     .badge-down { background: var(--market-down-bg); color: var(--market-down); }
     .badge-amber { background: var(--alert-amber-bg); color: var(--alert-amber); border: 1px solid var(--alert-amber-border); }
     .badge-neutral { background: var(--bg-canvas); color: var(--text-secondary); }
+    .badge-na { background: #F3F4F6; color: #6B7280; font-size: 11.5px; }
 
-    /* Hero Spotlight */
-    .hero-grid {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 12px;
-      margin-bottom: 16px;
-    }
-
-    .hero-tile {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-hairline);
-      border-radius: var(--radius-lg);
-      box-shadow: var(--shadow-card);
-      padding: 18px 20px;
-    }
-
-    .hero-tile.primary {
-      border-color: #BFDBFE;
-      background: linear-gradient(180deg, #FFFFFF 0%, #F8FBFF 100%);
-    }
-
+    .hero-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-bottom: 16px; }
+    .hero-tile { background: var(--bg-surface); border: 1px solid var(--border-hairline); border-radius: var(--radius-lg); box-shadow: var(--shadow-card); padding: 18px 20px; }
+    .hero-tile.primary { border-color: #BFDBFE; background: linear-gradient(180deg, #FFFFFF 0%, #F8FBFF 100%); }
     .tile-label { font-size: 12.5px; color: var(--text-tertiary); margin-bottom: 6px; }
     .tile-value { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.25; }
     .tile-meta { margin-top: 6px; font-size: 13px; color: var(--text-secondary); }
 
-    /* KPI Row */
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 10px;
-      margin-bottom: 16px;
-    }
-
-    .kpi-box {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-hairline);
-      border-radius: var(--radius-md);
-      padding: 14px 15px;
-      box-shadow: var(--shadow-card);
-    }
-
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
+    .kpi-box { background: var(--bg-surface); border: 1px solid var(--border-hairline); border-radius: var(--radius-md); padding: 14px 15px; box-shadow: var(--shadow-card); }
     .kpi-label { font-size: 12px; color: var(--text-tertiary); margin-bottom: 4px; }
-    .kpi-val { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+    .kpi-val { font-size: 19px; font-weight: 700; letter-spacing: -0.02em; }
     .kpi-sub { margin-top: 3px; font-size: 12px; color: var(--text-tertiary); line-height: 1.4; }
 
-    /* Callouts */
-    .callout {
-      border-radius: var(--radius-md);
-      padding: 14px 16px;
-      margin-bottom: 16px;
-      font-size: 13.5px;
-      line-height: 1.6;
-    }
-
+    .callout { border-radius: var(--radius-md); padding: 14px 16px; margin-bottom: 16px; font-size: 13.5px; line-height: 1.6; }
     .callout-amber { background: var(--alert-amber-bg); border: 1px solid var(--alert-amber-border); color: #78350F; }
     .callout-blue { background: var(--accent-blue-tint); border: 1px solid #BFDBFE; color: #1E3A8A; }
+    .callout-green { background: var(--market-down-bg); border: 1px solid #BBF7D0; color: #14532D; }
+    .callout-red { background: var(--market-up-bg); border: 1px solid #FECACA; color: #7F1D1D; }
     .callout-neutral { background: var(--bg-subtle); border: 1px solid var(--border-hairline); color: var(--text-secondary); }
 
-    /* Tables */
-    .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .hook-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 15px 18px;
+      border-radius: var(--radius-md);
+      background: linear-gradient(180deg, #FFFFFF 0%, #F8FAFC 100%);
+      border: 1px solid #CBD5E1;
+      margin-top: 14px;
+    }
 
-    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    .hook-text { flex: 1; min-width: 220px; font-size: 13.5px; color: var(--text-secondary); }
+    .hook-text strong { color: var(--text-primary); }
 
-    th {
-      text-align: left;
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--text-tertiary);
-      padding: 10px 8px;
-      border-bottom: 1px solid var(--border-table);
+    .hook-btn {
+      border: 0;
+      background: var(--accent-slate);
+      color: #FFFFFF;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 9px 15px;
+      border-radius: 10px;
+      cursor: pointer;
       white-space: nowrap;
     }
+    .hook-btn:hover { background: #1E293B; }
 
-    td {
-      padding: 11px 8px;
-      border-bottom: 1px solid #F1F5F9;
-      color: var(--text-primary);
-      vertical-align: top;
-    }
-
+    .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th { text-align: left; font-size: 12px; font-weight: 600; color: var(--text-tertiary); padding: 10px 8px; border-bottom: 1px solid var(--border-table); white-space: nowrap; }
+    td { padding: 11px 8px; border-bottom: 1px solid #F1F5F9; color: var(--text-primary); vertical-align: top; }
     tr:last-child td { border-bottom: 0; }
     th.right, td.right { text-align: right; }
     .row-highlight { background: #FAFCFF; }
 
-    /* Plain-Language 3 Steps */
-    .steps-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 12px;
-      margin-bottom: 14px;
-    }
-
-    .step-card {
-      background: var(--bg-subtle);
-      border: 1px solid var(--border-hairline);
-      border-radius: var(--radius-md);
-      padding: 15px;
-    }
-
-    .step-num {
-      display: inline-block;
-      font-size: 11.5px;
-      font-weight: 600;
-      color: var(--accent-blue);
-      background: var(--accent-blue-tint);
-      padding: 2px 8px;
-      border-radius: 999px;
-      margin-bottom: 8px;
-    }
-
-    .step-title { font-size: 14.5px; font-weight: 650; margin: 0 0 6px; color: var(--text-primary); }
+    .steps-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 14px; }
+    .step-card { background: var(--bg-subtle); border: 1px solid var(--border-hairline); border-radius: var(--radius-md); padding: 15px; }
+    .step-num { display: inline-block; font-size: 11.5px; font-weight: 600; color: var(--accent-blue); background: var(--accent-blue-tint); padding: 2px 8px; border-radius: 999px; margin-bottom: 8px; }
+    .step-title { font-size: 14.5px; font-weight: 650; margin: 0 0 6px; }
     .step-desc { margin: 0; font-size: 13px; color: var(--text-secondary); line-height: 1.55; }
 
-    /* Simple 4-Field Calculator */
-    .calc-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 12px;
-      margin-bottom: 14px;
-    }
-
+    .calc-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 14px; }
     .field { display: flex; flex-direction: column; gap: 6px; }
     .field label { font-size: 12.5px; font-weight: 500; color: var(--text-secondary); }
-
     .field input {
       width: 100%;
       height: 42px;
@@ -377,14 +262,10 @@
       font-variant-numeric: tabular-nums;
       outline: none;
     }
-
-    .field input:focus {
-      border-color: var(--accent-blue);
-      box-shadow: 0 0 0 3px rgba(0, 102, 204, 0.12);
-    }
+    .field input:focus { border-color: var(--accent-blue); box-shadow: 0 0 0 3px rgba(0, 102, 204, 0.12); }
+    .field input[readonly] { background: var(--bg-canvas); color: var(--text-secondary); }
 
     .quick-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
-
     .pill-btn {
       border: 1px solid var(--border-hairline);
       background: var(--bg-canvas);
@@ -393,14 +274,8 @@
       padding: 5px 11px;
       font-size: 12.5px;
       cursor: pointer;
-      transition: all 0.15s ease;
     }
-
-    .pill-btn:hover, .pill-btn.active {
-      background: var(--accent-blue);
-      border-color: var(--accent-blue);
-      color: #FFFFFF;
-    }
+    .pill-btn:hover, .pill-btn.active { background: var(--accent-blue); border-color: var(--accent-blue); color: #FFFFFF; }
 
     .calc-result {
       display: grid;
@@ -411,32 +286,60 @@
       background: var(--bg-canvas);
       border: 1px solid var(--border-hairline);
     }
-
+    .calc-result.four { grid-template-columns: repeat(4, 1fr); }
     .res-item .res-label { font-size: 12px; color: var(--text-tertiary); }
-    .res-item .res-val { margin-top: 4px; font-size: 20px; font-weight: 700; }
+    .res-item .res-val { margin-top: 4px; font-size: 19px; font-weight: 700; }
 
-    /* ETF Expandable Row */
-    .etf-row { cursor: pointer; transition: background 0.12s ease; }
+    .alloc-bar { display: flex; height: 14px; border-radius: 999px; overflow: hidden; background: var(--bg-canvas-alt); margin: 12px 0 10px; }
+    .alloc-seg { height: 100%; transition: width 0.2s ease; }
+    .alloc-legend { display: flex; flex-wrap: wrap; gap: 10px 18px; font-size: 13px; color: var(--text-secondary); margin-bottom: 12px; }
+    .legend-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+
+    .light-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px; }
+    .light-card { padding: 14px; border-radius: var(--radius-md); border: 1px solid var(--border-hairline); background: var(--bg-subtle); }
+    .light-card.pass { border-color: #BBF7D0; background: #F0FDF4; }
+    .light-card.fail { border-color: #FECACA; background: #FEF2F2; }
+    .light-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .light-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+    .light-card.pass .light-dot { background: var(--market-down); }
+    .light-card.fail .light-dot { background: var(--market-up); }
+    .light-title { font-size: 13.5px; font-weight: 650; }
+    .light-val { font-size: 12.5px; font-weight: 600; }
+    .light-desc { font-size: 12px; color: var(--text-secondary); margin: 0; }
+
+    .csv-drop {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      border: 1px dashed #CBD5E1;
+      background: var(--bg-subtle);
+      margin-bottom: 14px;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+    .csv-label {
+      display: inline-flex;
+      align-items: center;
+      padding: 7px 13px;
+      border-radius: 8px;
+      background: var(--bg-surface);
+      border: 1px solid #CBD5E1;
+      color: var(--text-primary);
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .etf-row { cursor: pointer; }
     .etf-row:hover { background: var(--bg-subtle); }
     .etf-detail-row { display: none; background: #FAFAFC; }
     .etf-detail-row.open { display: table-row; }
+    .etf-detail-box { padding: 10px 12px; font-size: 13px; color: var(--text-secondary); display: flex; flex-wrap: wrap; gap: 8px 20px; }
+    .code-tag { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--text-tertiary); }
 
-    .etf-detail-box {
-      padding: 10px 12px;
-      font-size: 13px;
-      color: var(--text-secondary);
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px 20px;
-    }
-
-    .code-tag {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12px;
-      color: var(--text-tertiary);
-    }
-
-    /* Quiet Advisor Footer Card */
     .advisor-card {
       background: var(--bg-surface);
       border: 1px solid var(--border-hairline);
@@ -450,105 +353,19 @@
       justify-content: space-between;
       gap: 18px;
     }
-
     .advisor-info { display: flex; align-items: flex-start; gap: 14px; flex: 1; min-width: 240px; }
-
-    .advisor-avatar {
-      width: 46px;
-      height: 46px;
-      border-radius: 14px;
-      background: var(--text-primary);
-      color: #FFFFFF;
-      font-size: 20px;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
-    }
-
+    .advisor-avatar { width: 46px; height: 46px; border-radius: 14px; background: var(--text-primary); color: #FFFFFF; font-size: 20px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
     .advisor-name { margin: 0; font-size: 16.5px; font-weight: 650; }
     .advisor-sub { margin: 3px 0 8px; font-size: 13px; color: var(--text-tertiary); }
     .topic-chips { display: flex; flex-wrap: wrap; gap: 6px; }
     .topic-chip { font-size: 12px; color: var(--text-secondary); background: var(--bg-canvas); padding: 3px 9px; border-radius: 999px; }
-
     .advisor-action { display: flex; align-items: center; gap: 14px; }
     .wechat-box { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
-
-    .wechat-id-display {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 15px;
-      font-weight: 600;
-      user-select: all;
-      -webkit-user-select: all;
-    }
-
-    .copy-btn {
-      border: 0;
-      background: var(--accent-slate);
-      color: #FFFFFF;
-      font-size: 13.5px;
-      font-weight: 500;
-      padding: 9px 16px;
-      border-radius: 10px;
-      cursor: pointer;
-    }
-
-    .copy-btn:hover { background: #1E293B; }
+    .wechat-id-display { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 15px; font-weight: 600; user-select: all; -webkit-user-select: all; }
+    .copy-btn { border: 0; background: var(--accent-slate); color: #FFFFFF; font-size: 13.5px; font-weight: 500; padding: 9px 16px; border-radius: 10px; cursor: pointer; }
     .copy-feedback { font-size: 12px; color: var(--market-down); min-height: 16px; }
-
-    .qr-img {
-      width: 78px;
-      height: 78px;
-      border-radius: 10px;
-      border: 1px solid var(--border-hairline);
-      object-fit: cover;
-      display: none;
-    }
-
-    .disclaimer {
-      margin-top: 16px;
-      padding: 0 4px;
-      font-size: 12px;
-      color: var(--text-tertiary);
-      line-height: 1.65;
-    }
-
-
-    /* T0 Checklist */
-    .check-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 10px;
-      margin-bottom: 14px;
-    }
-    .check-item {
-      display: flex;
-      align-items: flex-start;
-      gap: 10px;
-      padding: 13px 14px;
-      border-radius: var(--radius-md);
-      border: 1px solid var(--border-hairline);
-      background: var(--bg-subtle);
-      cursor: pointer;
-      transition: border-color 0.15s ease, background 0.15s ease;
-    }
-    .check-item.checked {
-      border-color: #93C5FD;
-      background: var(--accent-blue-tint);
-    }
-    .check-item input {
-      margin-top: 3px;
-      width: 17px;
-      height: 17px;
-      accent-color: var(--accent-blue);
-      flex-shrink: 0;
-    }
-    .check-title { font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
-    .check-sub { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; }
-    @media (max-width: 760px) {
-      .check-grid { grid-template-columns: 1fr; }
-    }
+    .qr-img { width: 78px; height: 78px; border-radius: 10px; border: 1px solid var(--border-hairline); object-fit: cover; display: none; }
+    .disclaimer { margin-top: 16px; padding: 0 4px; font-size: 12px; color: var(--text-tertiary); line-height: 1.65; }
 
     .toast {
       position: fixed;
@@ -566,12 +383,11 @@
       z-index: 60;
       white-space: nowrap;
     }
-
     .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
     @media (max-width: 760px) {
-      .hero-grid, .steps-grid { grid-template-columns: 1fr; }
-      .kpi-grid, .calc-grid { grid-template-columns: repeat(2, 1fr); }
+      .hero-grid, .steps-grid, .light-grid { grid-template-columns: 1fr; }
+      .kpi-grid, .calc-grid, .calc-result.four { grid-template-columns: repeat(2, 1fr); }
       .calc-result { grid-template-columns: 1fr; }
       .card { padding: 16px; }
       .brand-sub, .hide-sm { display: none; }
@@ -586,9 +402,9 @@
       <div class="brand-row">
         <div class="brand-left">
           <span class="brand-name" id="brandName">dakang</span>
-          <span class="brand-sub" id="brandTag">现金效率与机构筹码工具</span>
+          <span class="brand-sub" id="brandTag">现金效率与资产配置工具</span>
         </div>
-        <button class="wechat-pill" id="topWechatBtn" type="button" title="点击复制个人微信号">
+        <button class="wechat-pill" id="topWechatBtn" type="button" title="点击复制微信号">
           <span class="wechat-dot"></span>
           <span>微信：<strong id="topWechatId">Dakang_0</strong></span>
         </button>
@@ -597,28 +413,28 @@
         <button class="seg-btn active" role="tab" aria-selected="true" data-tab="repo">逆回购 · 双吃</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-tab="ipo">打新日历</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-tab="etf">宽基 · 国家队</button>
-        <button class="seg-btn" role="tab" aria-selected="false" data-tab="t0">T0 透视</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-tab="t0">T0 判定 · 归因</button>
       </nav>
     </div>
   </header>
 
   <main class="container">
     <div class="meta-strip">
-      <span id="dataNote">正在加载最新客观基准数据…</span>
+      <span id="dataNote">统一数据规矩：数字代码算 · 来源日期明标 · 未取得明标 · 不荐股不承诺收益</span>
       <span class="num" id="updatedAt"></span>
     </div>
 
-    <!-- TAB 1: 逆回购与一鱼双吃 -->
+    <!-- TAB 1: 逆回购双吃 -->
     <section class="panel active" id="panel-repo" role="tabpanel">
       <div class="hero-grid" id="repoHeroGrid"></div>
 
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">2027 全年关键节点逆回购操作安排</h2>
+            <h2 class="card-title">2027 全年法定节假日逆回购操作表（享息天数由代码自动推导）</h2>
             <p class="card-sub">通用回购逆回购（原俗称：国债逆回购）· 2026-04-30 起更名为“债券通用质押式回购逆回购”</p>
           </div>
-          <span class="badge badge-blue">2027 官方休市日历</span>
+          <span class="badge badge-blue">官方休市源 · 代码算天数</span>
         </div>
         <div class="table-wrap">
           <table>
@@ -627,58 +443,58 @@
                 <th>节假日</th>
                 <th>最佳操作日（T-2）</th>
                 <th class="right">1天期享息</th>
-                <th class="hide-sm">休市安排</th>
-                <th>避坑提示</th>
+                <th class="hide-sm">休市区间 / 节后开市</th>
+                <th>踏空避坑提示</th>
               </tr>
             </thead>
             <tbody id="repoHolidayBody"></tbody>
           </table>
         </div>
-        <p class="card-sub" id="repoRegularRule" style="margin-top: 12px;"></p>
+        <div class="source-line" id="repoSourceLine"></div>
       </div>
 
       <div class="card">
         <div class="card-header">
           <div>
             <h2 class="card-title">什么是「一鱼双吃」？3 步看懂</h2>
-            <p class="card-sub">一句话原理：逆回购次日早盘钱就回到股票账户（能买场内产品、只是当天不能提现），顺手买 1 天场内货基，同一笔钱吃两份假期息。</p>
+            <p class="card-sub">一句话原理：周四或节前 T-2 卖出 1 天期逆回购，次日早盘钱回到股票账户（可用不可取），顺手买 1 天场内货基，同一笔钱吃两份假期息。</p>
           </div>
           <span class="badge badge-neutral">15:30 闭市 · 卖出方向</span>
         </div>
 
         <div class="steps-grid">
           <div class="step-card">
-            <span class="step-num">第 1 步 · 节前倒数第 2 天（或每周四）</span>
+            <span class="step-num">第 1 步 · 节前倒数第 2 天（或周四）</span>
             <h3 class="step-title">卖出 1 天期逆回购</h3>
-            <p class="step-desc">输入代码 <strong>204001（GC001）</strong> 或 <strong>131810（R-001）</strong>，选择“卖出”，1,000 元起。尽量在 15:00 前操作，避开尾盘利率跳水，锁定整个假期利息。</p>
+            <p class="step-desc">输入 <strong>204001（GC001）</strong> 或 <strong>131810（R-001）</strong>，选择“卖出”，1,000 元起。尽量在 15:00 前操作避开尾盘跳水，锁定假期全额占款天数。</p>
           </div>
           <div class="step-card">
             <span class="step-num">第 2 步 · 次日早盘（节前最后 1 天）</span>
             <h3 class="step-title">顺手买入场内货基 ETF</h3>
-            <p class="step-desc">资金早上已回到股票账户，直接买入 <strong>511880（银华日利）</strong> 或 <strong>511990（华宝添益）</strong>，享受整个假期的货币基金收益。</p>
+            <p class="step-desc">资金早上已回账，买入 <strong>511880（银华日利）</strong> 或 <strong>511990（华宝添益）</strong>，叠加整个假期的货币基金收益。</p>
           </div>
           <div class="step-card">
             <span class="step-num">第 3 步 · 节后首个交易日</span>
-            <h3 class="step-title">开盘卖出，资金无缝可用</h3>
-            <p class="step-desc">节后开盘卖出货基 ETF，资金实时可用，不影响正常买股票或做其他配置。</p>
+            <h3 class="step-title">开盘卖出，资金实时可用</h3>
+            <p class="step-desc">节后开盘卖出货基 ETF，资金即时可用，无缝衔接股票或其他配置。</p>
           </div>
         </div>
 
         <div class="callout callout-neutral" style="margin-bottom: 0;">
-          <strong>两条实操提醒：</strong>① 提前确认你的账户买场内货基 ETF <strong>免佣金</strong>（未免佣的话手续费会吃掉货基收益）；② 节前最后一天买货基时瞄一眼价格，如果大家都在抢、买价明显偏高，宁可只吃逆回购第一份息，不要追高买贵。
+          <strong>两条实操提醒：</strong>① 提前确认账户买场内货基 <strong>免佣金</strong>；② 节前最后一天买货基时瞄一眼价格，若市场抢筹导致买价明显偏高，宁可只吃逆回购第一份息，不要追高买贵。
         </div>
       </div>
 
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">一鱼双吃收益测算</h2>
-            <p class="card-sub">按平价买卖、场内货基免佣估算，快速看清每一笔闲钱假期能多赚多少</p>
+            <h2 class="card-title">逆回购 + 双吃收益测算（1 折佣金 · 1 元/百万元）</h2>
+            <p class="card-sub" id="repoHistoryRange">历史参考区间（不作未来利率预测）</p>
           </div>
-          <span class="badge badge-blue">实时测算</span>
+          <span class="badge badge-blue">历史参考 · 不预测利率</span>
         </div>
 
-        <div class="quick-pills" aria-label="快捷资金与节假日预设">
+        <div class="quick-pills" aria-label="快捷资金与节点预设">
           <button class="pill-btn" type="button" data-amt="50">50 万</button>
           <button class="pill-btn active" type="button" data-amt="100">100 万</button>
           <button class="pill-btn" type="button" data-amt="300">300 万</button>
@@ -695,8 +511,8 @@
             <input id="calcAmt" type="number" inputmode="decimal" value="100" min="0.1" step="10" />
           </div>
           <div class="field">
-            <label for="calcRepoRate">逆回购年化（%）</label>
-            <input id="calcRepoRate" type="number" inputmode="decimal" value="2.60" min="0" step="0.1" />
+            <label for="calcRepoRate">历史参考年化（%）</label>
+            <input id="calcRepoRate" type="number" inputmode="decimal" value="2.50" min="0" step="0.1" />
           </div>
           <div class="field">
             <label for="calcRepoDays">逆回购占款天数</label>
@@ -710,7 +526,7 @@
 
         <div class="calc-result">
           <div class="res-item">
-            <div class="res-label">第一份 · 逆回购净息（已扣 1 折佣金 1元/百万）</div>
+            <div class="res-label">第一份 · 逆回购净息（已扣 1 折 1元/百万）</div>
             <div class="res-val num" id="resRepoNet">--</div>
           </div>
           <div class="res-item">
@@ -718,11 +534,15 @@
             <div class="res-val num up" id="resMmNet">--</div>
           </div>
           <div class="res-item">
-            <div class="res-label">双吃合计预计净收益</div>
+            <div class="res-label">双吃合计测算净收益</div>
             <div class="res-val num blue" id="resTotalNet">--</div>
           </div>
         </div>
-        <p class="card-sub" style="margin-top: 10px;">注：测算按逆回购 1 折佣金（1 元/百万元，即 0.0001%）、货基平价免佣估算；若账户未开通 1 折或货基未免佣/买价偏高，实际净收益会相应减少。</p>
+
+        <div class="hook-bar">
+          <div class="hook-text"><strong>怕忙起来错过节前 T-2 黄金窗口？</strong>订阅「节前 7 天节点提醒」，每次法定长假前 7 天准时推送操作日历与时间点，不打扰、零推销。</div>
+          <button class="hook-btn" type="button" data-copy-hook="逆回购节前7天提醒">复制微信 Dakang_0 订阅提醒</button>
+        </div>
       </div>
     </section>
 
@@ -733,10 +553,10 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">近期新股 / 转债申购与缴款日历</h2>
-            <p class="card-sub">覆盖沪深 A 股新股、北交所现金申购与可转债关键时间节点</p>
+            <h2 class="card-title">本周与近期新股 / 新债日历</h2>
+            <p class="card-sub" id="ipoSourceLine">数据来源：交易所发行公告 / 东方财富新股日历（每周一更新 · 只提醒不代操作）</p>
           </div>
-          <div class="quick-pills" style="margin-bottom: 0;" id="ipoFilterBar">
+          <div class="quick-pills" style="margin-bottom: 0;">
             <button class="pill-btn active" type="button" data-ipo-cat="all">全部</button>
             <button class="pill-btn" type="button" data-ipo-cat="ashare">A股新股</button>
             <button class="pill-btn" type="button" data-ipo-cat="bse">北交所</button>
@@ -744,58 +564,22 @@
           </div>
         </div>
         <div id="ipoListWrap"></div>
+        <div class="source-line">规矩说明：发行价、市盈率、顶格市值凡尚未由交易所正式披露的，一律明标「未取得」，绝不使用预估值替代；本表仅作节点提醒，不构成申购建议，不代客操作。</div>
       </div>
 
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">三轨打新资金规则与效率对照</h2>
-            <p class="card-sub">高净值账户底仓配置与现金冻资窗口速查</p>
+            <h2 class="card-title">打新分级判定线（客观标尺 · 自主决策）</h2>
+            <p class="card-sub">按市盈率、绝对发行价与资金占用效率三维度对照，不荐股</p>
           </div>
-          <span class="badge badge-neutral">规则速查</span>
+          <span class="badge badge-neutral">客观分级标准</span>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>板块类型</th>
-                <th>申购门槛</th>
-                <th>资金占用机制</th>
-                <th>缴款与风险提示</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>沪深 A 股新股</strong></td>
-                <td>沪市/深市各自 T-2 前 20 日日均市值 ≥ 1 万元（科创板/创业板需对应权限）</td>
-                <td>信用申购，<strong>T 日不冻结现金</strong></td>
-                <td>T+2 日 16:00 前足额留存缴款资金；12 个月累计 3 次弃购禁申 6 个月</td>
-              </tr>
-              <tr class="row-highlight">
-                <td><strong>北交所（现行）</strong></td>
-                <td>开通北交所权限（50 万资产 + 2 年经验）</td>
-                <td><strong>全额现金预缴</strong>，按申购资金比例配售，冻资约 2–3 个交易日</td>
-                <td>2026 年 72 只新股冻资 71.18 万亿；大额资金可与逆回购错峰排程</td>
-              </tr>
-              <tr>
-                <td><strong>北交所（2026-12-31 征求意见）</strong></td>
-                <td>网上拟 ≥ 1 万元北交所市值；网下拟 ≥ 100 万元市值</td>
-                <td>拟改为<strong>市值配售 + 摇号/比例配售</strong>，取消全额现金预缴</td>
-                <td>拟中签后 T+3 日缴款；正式落地前仍按现行现金冻资执行</td>
-              </tr>
-              <tr>
-                <td><strong>可转债</strong></td>
-                <td>沪深可转债权限（无底仓市值要求）</td>
-                <td>顶格 100 万信用申购，<strong>不占现金</strong></td>
-                <td>中签率低但零资金成本，T+2 日足额留存 1,000 元/签缴款</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <div class="steps-grid" id="ipoGradingGrid"></div>
       </div>
     </section>
 
-    <!-- TAB 3: 宽基 ETF 申赎 · 国家队透视（统一模块） -->
+    <!-- TAB 3: 宽基 ETF · 国家队 + 配置比例体检 -->
     <section class="panel" id="panel-etf" role="tabpanel">
       <div class="callout callout-blue" id="ntDisclosureNote"></div>
 
@@ -804,8 +588,46 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">六大宽基分组 · 申赎资金流与国家队基线核验</h2>
-            <p class="card-sub">将每日宽基申赎与 2025 年报国家队实名持仓放在同一口径对照（红为净流入，绿为净流出）</p>
+            <h2 class="card-title">大类资产配置比例体检（股 / 债 / 金 / 现金）</h2>
+            <p class="card-sub">仅做资产结构比例体检与历史波动风险提示，不推荐具体股票或 ETF 买卖</p>
+          </div>
+          <span class="badge badge-blue">代码实时算比例</span>
+        </div>
+
+        <div class="calc-grid">
+          <div class="field">
+            <label for="allocEquity">权益（股票/宽基ETF，万）</label>
+            <input id="allocEquity" type="number" inputmode="decimal" value="120" min="0" step="10" />
+          </div>
+          <div class="field">
+            <label for="allocBond">固收（债券/债基/存单，万）</label>
+            <input id="allocBond" type="number" inputmode="decimal" value="60" min="0" step="10" />
+          </div>
+          <div class="field">
+            <label for="allocGold">黄金 / 商品对冲（万）</label>
+            <input id="allocGold" type="number" inputmode="decimal" value="20" min="0" step="5" />
+          </div>
+          <div class="field">
+            <label for="allocCash">现金 / 逆回购 / 货基（万）</label>
+            <input id="allocCash" type="number" inputmode="decimal" value="50" min="0" step="10" />
+          </div>
+        </div>
+
+        <div class="alloc-bar" id="allocBar"></div>
+        <div class="alloc-legend num" id="allocLegend"></div>
+        <div class="callout callout-neutral" id="allocDiagnosis" style="margin-bottom: 0;"></div>
+
+        <div class="hook-bar">
+          <div class="hook-text"><strong>想结合你的风险承受度与流动性需求做 1 对 1 资产配置结构体检？</strong>发微信 <strong>Dakang_0</strong> 免费获取比例体检建议（不推销具体个股）。</div>
+          <button class="hook-btn" type="button" data-copy-hook="股债金现金配置体检">复制微信 Dakang_0 做配置体检</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">六大宽基分组 · 份额变动与国家队基线核验</h2>
+            <p class="card-sub">红为估算净流入，绿为估算净流出；不推荐具体 ETF 买卖</p>
           </div>
           <span class="badge badge-blue" id="etfAsOfBadge">基准日 2026-12-31</span>
         </div>
@@ -825,15 +647,16 @@
             <tbody id="groupTableBody"></tbody>
           </table>
         </div>
+        <div class="source-line" id="etfSourcesLine"></div>
       </div>
 
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">19 只核心宽基 ETF 逐只申赎与国家队占比明细</h2>
-            <p class="card-sub">点击任意一行可展开单日份额变动、历史分位与 2025 年报实名基线对照</p>
+            <h2 class="card-title">19 只核心宽基 ETF 公开份额与国家队占比统计</h2>
+            <p class="card-sub">点击任意行可展开单日份额变动、历史分位与 2025 年报实名基准对照</p>
           </div>
-          <span class="badge badge-neutral">T+1 份额 × 均价估算</span>
+          <span class="badge badge-neutral">历史统计 · 不荐买</span>
         </div>
 
         <div class="quick-pills" id="etfFilterBar"></div>
@@ -858,10 +681,10 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">国家队官方实名持仓主体结构（2025 年年报基准）</h2>
-            <p class="card-sub">统计各基金 2025 年报前十名持有人中狭义国家队机构合计（市值按 2025-12-31 收盘价）</p>
+            <h2 class="card-title">国家队公开实名持仓主体结构（2025 年年报基准）</h2>
+            <p class="card-sub">统计各基金 2025 年报前十名持有人中狭义国家队机构合计</p>
           </div>
-          <span class="badge badge-blue">官方点名基准</span>
+          <span class="badge badge-blue">2025-12-31 官方年报</span>
         </div>
         <div class="table-wrap">
           <table>
@@ -878,11 +701,11 @@
             <tbody id="ntEntitiesBody"></tbody>
           </table>
         </div>
-        <p class="card-sub" id="ntBoundaryNote" style="margin-top: 12px; line-height: 1.6;"></p>
+        <p class="source-line" id="ntBoundaryNote"></p>
       </div>
     </section>
 
-    <!-- TAB 4: T0 算法透视 -->
+    <!-- TAB 4: T0 适配判定 + 成本归因 -->
     <section class="panel" id="panel-t0" role="tabpanel">
       <div class="callout callout-amber" id="t0HeadlineNote"></div>
 
@@ -891,117 +714,119 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">决定 T0 成败的三大硬变量</h2>
-            <p class="card-sub">满足以下全部三项条件，历史统计正收益比例可从 62% 跃升至 95%</p>
+            <h2 class="card-title">工具 A · T0 适配判定器（三红绿灯）</h2>
+            <p class="card-sub">先测你的底仓适不适合跑 T0，再决定要不要上车；不承诺增厚、不代开权限</p>
           </div>
-          <span class="badge badge-up">62% → 95%</span>
-        </div>
-        <div class="steps-grid" id="t0VarsGrid"></div>
-
-        <div class="check-grid" id="t0CheckGrid">
-          <label class="check-item checked">
-            <input type="checkbox" class="t0-chk" checked />
-            <div>
-              <div class="check-title">底仓 20 日振幅 ≥ 2%</div>
-              <div class="check-sub">足够波动才能覆盖单次摩擦</div>
-            </div>
-          </label>
-          <label class="check-item checked">
-            <input type="checkbox" class="t0-chk" checked />
-            <div>
-              <div class="check-title">单票授权 ≤ 10%</div>
-              <div class="check-sub">分散风险，防极端行情卖飞</div>
-            </div>
-          </label>
-          <label class="check-item checked">
-            <input type="checkbox" class="t0-chk" checked />
-            <div>
-              <div class="check-title">坚持跑满 ≥ 3 个月</div>
-              <div class="check-sub">给足周期让统计优势兑现</div>
-            </div>
-          </label>
-        </div>
-        <div class="callout callout-blue" id="t0CheckResult" style="margin-bottom: 0;"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">T0 真实佣金与摩擦账本测算</h2>
-            <p class="card-sub">按年换手近 200 倍、10 万底仓年佣金约 7,000 元的真实摩擦口径实算</p>
-          </div>
-          <span class="badge badge-blue">透明算账</span>
+          <span class="badge badge-up">62% → 95% 分水岭</span>
         </div>
 
-        <div class="quick-pills" aria-label="T0 底仓快捷预设">
-          <button class="pill-btn active" type="button" data-t0-amt="10">10 万</button>
-          <button class="pill-btn" type="button" data-t0-amt="30">30 万</button>
-          <button class="pill-btn" type="button" data-t0-amt="50">50 万</button>
-          <button class="pill-btn" type="button" data-t0-amt="100">100 万</button>
-          <button class="pill-btn" type="button" data-t0-amt="300">300 万</button>
+        <div class="quick-pills" aria-label="快捷底仓 presets">
+          <button class="pill-btn" type="button" data-t0-cap="50">50 万底仓</button>
+          <button class="pill-btn active" type="button" data-t0-cap="100">100 万底仓</button>
+          <button class="pill-btn" type="button" data-t0-cap="300">300 万底仓</button>
+          <button class="pill-btn" type="button" data-t0-cap="500">500 万底仓</button>
         </div>
 
         <div class="calc-grid">
           <div class="field">
-            <label for="t0Amt">T0 授权底仓（万元）</label>
-            <input id="t0Amt" type="number" inputmode="decimal" value="10" min="1" step="10" />
+            <label for="t0Cap">拟授权底仓市值（万元）</label>
+            <input id="t0Cap" type="number" inputmode="decimal" value="100" min="1" step="10" />
           </div>
           <div class="field">
-            <label for="t0Turn">年化换手倍数（倍）</label>
-            <input id="t0Turn" type="number" inputmode="numeric" value="200" min="20" max="400" step="10" />
+            <label for="t0SinglePct">单票授权占总仓位（%）</label>
+            <input id="t0SinglePct" type="number" inputmode="decimal" value="10" min="1" max="100" step="1" />
           </div>
           <div class="field">
-            <label for="t0CommWan">单边佣金率（万分之）</label>
-            <input id="t0CommWan" type="number" inputmode="decimal" value="1.75" min="0.5" max="10" step="0.1" />
+            <label for="t0Amp">底仓近 20 日振幅（%）</label>
+            <input id="t0Amp" type="number" inputmode="decimal" value="2.5" min="0.1" max="20" step="0.1" />
           </div>
           <div class="field">
-            <label for="t0NetAlpha">预期扣费后净增强（%）</label>
-            <input id="t0NetAlpha" type="number" inputmode="decimal" value="6.0" min="-20" max="40" step="0.5" />
+            <label for="t0Months">计划坚持运行（个月）</label>
+            <input id="t0Months" type="number" inputmode="numeric" value="3" min="1" max="36" step="1" />
           </div>
         </div>
 
-        <div class="calc-result">
-          <div class="res-item">
-            <div class="res-label">年双边总成交额</div>
-            <div class="res-val num" id="t0ResVol">--</div>
-          </div>
-          <div class="res-item">
-            <div class="res-label">预估年佣金支出（不含印花税）</div>
-            <div class="res-val num up" id="t0ResComm">--</div>
-          </div>
-          <div class="res-item">
-            <div class="res-label">按预期净增强到手收益</div>
-            <div class="res-val num blue" id="t0ResNet">--</div>
-          </div>
-        </div>
-        <p class="card-sub" style="margin-top: 10px;">注：每回转 1 次包含买入与卖出双边成交，叠加印花税与盘口滑点后单次综合摩擦约 0.15%–0.20%；若佣金费率能谈低，省下来的每一分都直接变成你的净收益。</p>
+        <div class="light-grid" id="t0LightsGrid"></div>
+        <div class="callout callout-green" id="t0VerdictBox" style="margin-bottom: 0;"></div>
       </div>
 
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">券商宣传口径 vs 客户真实账本</h2>
-            <p class="card-sub">把券商通常只讲 70% 胜率背后没展开的几笔账一次摊开</p>
+            <h2 class="card-title">工具 B · T0 成本归因（固定万 3 底线 · 支持成交 CSV 本地解析）</h2>
+            <p class="card-sub">算清佣金总额、综合摩擦与打平所需毛增厚，对照年化 5%–6% 合理净预期</p>
           </div>
-          <span class="badge badge-neutral">真话对照</span>
+          <span class="badge badge-blue">固定万3 · 本地算账</span>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>对照维度</th>
-                <th>常见宣传口径</th>
-                <th>客户真实账本</th>
-              </tr>
-            </thead>
-            <tbody id="t0CompareBody"></tbody>
-          </table>
+
+        <div class="csv-drop">
+          <div>
+            <strong>可选：导入券商成交明细 CSV 自动归因</strong>
+            <div style="font-size:12px;color:var(--text-tertiary);" id="csvStatus">文件仅在你的浏览器本地解析，绝不上传任何服务器（支持含“成交金额/手续费/印花税”列名）。</div>
+          </div>
+          <label class="csv-label" for="t0CsvInput">选择 CSV 文件</label>
+          <input id="t0CsvInput" type="file" accept=".csv,text/csv" style="display:none;" />
+        </div>
+
+        <div class="calc-grid">
+          <div class="field">
+            <label for="attrBase">核算底仓市值（万元）</label>
+            <input id="attrBase" type="number" inputmode="decimal" value="100" min="1" step="10" />
+          </div>
+          <div class="field">
+            <label for="attrVol">年化双边总成交额（万元）</label>
+            <input id="attrVol" type="number" inputmode="decimal" value="20000" min="0" step="500" />
+          </div>
+          <div class="field">
+            <label for="attrCommFixed">佣金率底线（固定万3）</label>
+            <input id="attrCommFixed" type="text" value="万 3（0.03%）" readonly />
+          </div>
+          <div class="field">
+            <label for="attrSlip">单次回转盘口滑点预估（%）</label>
+            <input id="attrSlip" type="number" inputmode="decimal" value="0.06" min="0" max="0.5" step="0.01" />
+          </div>
+        </div>
+
+        <div class="calc-result four">
+          <div class="res-item">
+            <div class="res-label">预估年佣金总额（按万3）</div>
+            <div class="res-val num" id="attrResComm">--</div>
+          </div>
+          <div class="res-item">
+            <div class="res-label">年总摩擦成本（佣+税+滑点）</div>
+            <div class="res-val num up" id="attrResFriction">--</div>
+          </div>
+          <div class="res-item">
+            <div class="res-label">打平所需年化毛增厚</div>
+            <div class="res-val num blue" id="attrResBreakeven">--</div>
+          </div>
+          <div class="res-item">
+            <div class="res-label">达 5%–6% 合理净预期需毛增厚</div>
+            <div class="res-val num" id="attrResTarget">--</div>
+          </div>
+        </div>
+
+        <div class="source-line" id="attrFormulaNote"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">为什么在万 3 固定底线下，算法与券源更关键？</h2>
+            <p class="card-sub">客观对比：50 万+ 门槛 · 免软件费 · 头部算法控滑点 · 券源配合（不承诺增厚、不代开权限）</p>
+          </div>
+          <span class="badge badge-neutral">核心差异</span>
+        </div>
+        <div class="steps-grid" id="t0AdvGrid"></div>
+
+        <div class="hook-bar">
+          <div class="hook-text"><strong>免费「持仓 T0 适配体检」：</strong>把你手里想测的 1–3 只底仓代码发微信 <strong>Dakang_0</strong>，按万 3 固定成本免费测 20 日振幅与跑赢门槛，不适合的直接帮你排雷劝退。</div>
+          <button class="hook-btn" type="button" data-copy-hook="免费持仓T0适配体检">复制微信 Dakang_0 发代码体检</button>
         </div>
       </div>
     </section>
 
-    <!-- Quiet Personal WeChat Contact Card -->
-    <section class="advisor-card" id="contactCard" aria-label="个人微信联系方式">
+    <section class="advisor-card" id="contactCard" aria-label="微信联系方式">
       <div class="advisor-info">
         <div class="advisor-avatar">D</div>
         <div>
@@ -1012,12 +837,12 @@
       </div>
       <div class="advisor-action">
         <div class="wechat-box">
-          <div style="font-size: 12px; color: var(--text-tertiary);">个人微信号（长按可选中）</div>
+          <div style="font-size: 12px; color: var(--text-tertiary);">微信号（长按可选中）</div>
           <div class="wechat-id-display" id="wechatIdDisplay">Dakang_0</div>
           <button class="copy-btn" id="copyWechatBtn" type="button">复制微信号</button>
           <div class="copy-feedback" id="copyFeedback"></div>
         </div>
-        <img class="qr-img" id="qrImg" alt="个人微信二维码" />
+        <img class="qr-img" id="qrImg" alt="微信二维码" />
       </div>
     </section>
 
@@ -1031,27 +856,28 @@
     (function () {
       let PROFILE = {
         brand_name: "dakang",
-        brand_tag: "现金效率与机构筹码工具",
+        brand_tag: "现金效率与资产配置工具",
         advisor_name: "大康",
         advisor_title: "高净值现金管理与资产配置服务",
         wechat_id: "Dakang_0",
         qr_image: "assets/wechat-qr.png",
         service_hours: "交易日 08:30 – 17:30 · 微信 1 对 1 沟通",
-        service_topics: ["逆回购与场内货基费率核实", "北交所新规前资金效率测算", "宽基 ETF 与机构筹码跟踪"],
-        disclaimer: "本页面仅提供公开市场客观数据整理与现金管理工具测算，不构成任何证券投资建议、个股推荐或收益承诺。"
+        service_topics: ["逆回购 1 折与节前提醒", "持仓 T0 适配体检与归因", "股债金现金配置体检", "打新与宽基份额跟踪"],
+        disclaimer: "本页面严格遵循客观数据规矩：数字由代码实时计算、标注官方来源日期、未披露字段明标「未取得」。全站内容不构成任何个股/ETF买卖推荐、不预测未来利率、不承诺 T0 增厚收益、不代客操作或代开交易权限。市场有风险，投资需谨慎。"
       };
 
       let DATA = window.__SITE_DATA__ || null;
       let currentIpoCat = "all";
       let currentEtfGroup = "全部";
+      let csvOverride = null;
 
       const $ = (id) => document.getElementById(id);
+      const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
       function fmtFlow(val) {
         const n = Number(val);
-        if (Number.isNaN(n)) return "--";
-        const sign = n > 0 ? "+" : "";
-        return sign + n.toFixed(1);
+        if (Number.isNaN(n)) return "未取得";
+        return (n > 0 ? "+" : "") + n.toFixed(1);
       }
 
       function flowClass(val) {
@@ -1066,17 +892,18 @@
         el.textContent = msg;
         el.classList.add("show");
         clearTimeout(el._timer);
-        el._timer = setTimeout(() => el.classList.remove("show"), 2200);
+        el._timer = setTimeout(() => el.classList.remove("show"), 2400);
       }
 
-      async function copyWechatId() {
+      async function copyWechatId(hookNote) {
         const text = PROFILE.wechat_id || "Dakang_0";
         const fb = $("copyFeedback");
+        const suffix = hookNote ? `（添加后备注「${hookNote}」）` : "，打开微信添加即可";
         try {
           if (navigator.clipboard && window.isSecureContext) {
             await navigator.clipboard.writeText(text);
-            fb.textContent = "已复制 " + text + "，打开微信添加即可";
-            showToast("已复制微信号：" + text);
+            fb.textContent = "已复制 " + text + suffix;
+            showToast("已复制微信号 " + text + (hookNote ? " · 备注：" + hookNote : ""));
             return;
           }
         } catch (e) {}
@@ -1092,12 +919,12 @@
           const ok = document.execCommand("copy");
           document.body.removeChild(ta);
           if (ok) {
-            fb.textContent = "已复制 " + text + "，打开微信添加即可";
-            showToast("已复制微信号：" + text);
+            fb.textContent = "已复制 " + text + suffix;
+            showToast("已复制微信号 " + text + (hookNote ? " · 备注：" + hookNote : ""));
             return;
           }
         } catch (e) {}
-        fb.textContent = "请长按上方微信号 " + text + " 手动复制";
+        fb.textContent = "请长按微信号 " + text + " 手动复制";
         showToast("请长按微信号手动复制");
       }
 
@@ -1116,8 +943,11 @@
         });
       });
 
-      $("topWechatBtn").addEventListener("click", copyWechatId);
-      $("copyWechatBtn").addEventListener("click", copyWechatId);
+      $("topWechatBtn").addEventListener("click", () => copyWechatId(""));
+      $("copyWechatBtn").addEventListener("click", () => copyWechatId(""));
+      document.querySelectorAll("[data-copy-hook]").forEach((btn) => {
+        btn.addEventListener("click", () => copyWechatId(btn.dataset.copyHook));
+      });
 
       function renderProfile() {
         $("brandName").textContent = PROFILE.brand_name || "dakang";
@@ -1128,10 +958,7 @@
         $("advisorTitle").textContent = PROFILE.advisor_title || "";
         $("serviceHours").textContent = PROFILE.service_hours || "";
         $("disclaimerText").textContent = PROFILE.disclaimer || "";
-        $("topicChips").innerHTML = (PROFILE.service_topics || [])
-          .map((t) => `<span class="topic-chip">${t}</span>`)
-          .join("");
-
+        $("topicChips").innerHTML = (PROFILE.service_topics || []).map((t) => `<span class="topic-chip">${t}</span>`).join("");
         if (PROFILE.qr_image) {
           const img = $("qrImg");
           img.onload = () => { img.style.display = "block"; };
@@ -1140,49 +967,90 @@
         }
       }
 
-      function nextThursdayStr() {
-        const now = new Date();
-        const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        const diff = (4 - d.getDay() + 7) % 7;
-        d.setDate(d.getDate() + diff);
-        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      // ===== MODULE 1: REPO (Dynamic Date & Interest Days Engine) =====
+      function parseDate(iso) { const [y, m, d] = iso.split("-").map(Number); return new Date(y, m - 1, d); }
+      function fmtDate(dt) { return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`; }
+      function addDays(dt, n) { return new Date(dt.getFullYear(), dt.getMonth(), dt.getDate() + n); }
+      function diffDays(d1, d2) { return Math.round((d2 - d1) / 86400000); }
+
+      function buildClosedSet(ranges) {
+        const s = new Set();
+        (ranges || []).forEach((r) => {
+          let cur = parseDate(r.start), end = parseDate(r.end);
+          while (cur <= end) { s.add(fmtDate(cur)); cur = addDays(cur, 1); }
+        });
+        return s;
+      }
+
+      function isTradeDay(dt, closedSet) {
+        const wd = dt.getDay();
+        return wd !== 0 && wd !== 6 && !closedSet.has(fmtDate(dt));
+      }
+      function prevTradeDay(dt, closedSet) { let cur = addDays(dt, -1); while (!isTradeDay(cur, closedSet)) cur = addDays(cur, -1); return cur; }
+      function nextTradeDay(dt, closedSet) { let cur = addDays(dt, 1); while (!isTradeDay(cur, closedSet)) cur = addDays(cur, 1); return cur; }
+
+      function computeHolidayNodes(cal) {
+        const ranges = cal.closed_ranges || [];
+        const closedSet = buildClosedSet(ranges);
+        const rows = [];
+        ranges.filter((r) => r.show_in_table).forEach((r) => {
+          const t1 = prevTradeDay(parseDate(r.start), closedSet);
+          const t2 = prevTradeDay(t1, closedSet);
+          const nextOpen = nextTradeDay(parseDate(r.end), closedSet);
+          const interestDays = diffDays(t1, nextOpen);
+          rows.push({
+            name: r.name,
+            t2Iso: fmtDate(t2),
+            t2Wd: WEEKDAYS[t2.getDay()],
+            interestDays,
+            closureText: r.start === r.end ? `${r.start}（${fmtDate(nextOpen)}开市）` : `${r.start} ~ ${r.end.slice(5)}（${fmtDate(nextOpen).slice(5)}开市）`,
+            trap: r.trap,
+            highlight: !!r.highlight
+          });
+        });
+
+        let cur = new Date();
+        cur = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate());
+        while (cur.getDay() !== 4 || !isTradeDay(cur, closedSet)) cur = addDays(cur, 1);
+        const thuT1 = nextTradeDay(cur, closedSet);
+        const thuT2 = nextTradeDay(thuT1, closedSet);
+        return { rows, nextThu: { iso: fmtDate(cur), days: diffDays(thuT1, thuT2) } };
       }
 
       function renderRepo() {
-        const repo = DATA.repo_schedule_2027 || {};
-        const holidays = repo.holidays || [];
-        const todayIso = new Date().toISOString().slice(0, 10);
-        const upcoming = holidays.find((h) => h.best_t2_date >= todayIso) || holidays[0];
-        const thu = nextThursdayStr();
+        const cal = DATA.repo_calendar_2027 || {};
+        const { rows, nextThu } = computeHolidayNodes(cal);
+        const todayIso = fmtDate(new Date());
+        const upcoming = rows.find((r) => r.t2Iso >= todayIso) || rows[0];
 
         $("repoHeroGrid").innerHTML = `
           <div class="hero-tile primary">
-            <div class="tile-label">下一个长假大节点 · ${upcoming ? upcoming.name : "春节"}（T-2）</div>
-            <div class="tile-value blue num">${upcoming ? upcoming.best_t2_date : "2027-02-03"} <span style="font-size:15px;font-weight:600;">(${upcoming ? upcoming.best_t2_weekday : "周三"})</span></div>
-            <div class="tile-meta">卖出 1 天期 GC001 / R-001 享 <strong class="num up">${upcoming ? upcoming.interest_days : 11} 天息</strong> · 次日早盘买货基 ETF 双吃</div>
+            <div class="tile-label">下一个长假大节点 · ${upcoming.name}（代码推导 T-2）</div>
+            <div class="tile-value blue num">${upcoming.t2Iso} <span style="font-size:15px;font-weight:600;">(${upcoming.t2Wd})</span></div>
+            <div class="tile-meta">卖出 1 天期 GC001 / R-001 享 <strong class="num up">${upcoming.interestDays} 天息</strong> · 次日早盘买货基 ETF 双吃</div>
           </div>
           <div class="hero-tile">
-            <div class="tile-label">常规周四节点 · 3 天息窗口</div>
-            <div class="tile-value num">${thu} <span style="font-size:15px;font-weight:500;color:var(--text-tertiary);">(周四)</span></div>
-            <div class="tile-meta">1 天期享周五+周末 <strong>3 天息</strong> · 交易时段 09:30–11:30、13:00–15:30</div>
+            <div class="tile-label">下一个周四常规窗口 · 代码推导</div>
+            <div class="tile-value num">${nextThu.iso} <span style="font-size:15px;font-weight:500;color:var(--text-tertiary);">(周四)</span></div>
+            <div class="tile-meta">1 天期享 <strong class="num">${nextThu.days} 天息</strong> · 交易时段 09:30–11:30、13:00–15:30</div>
           </div>
         `;
 
-        $("repoHolidayBody").innerHTML = holidays.map((h) => `
+        $("repoHolidayBody").innerHTML = rows.map((h) => `
           <tr class="${h.highlight ? "row-highlight" : ""}">
             <td><strong>${h.name}</strong></td>
-            <td class="num"><strong>${h.best_t2_date}</strong> <span style="color:var(--text-tertiary);">${h.best_t2_weekday}</span></td>
-            <td class="right num"><span class="badge ${h.interest_days >= 6 ? "badge-up" : "badge-blue"}">${h.interest_days} 天息</span></td>
-            <td class="hide-sm num" style="color:var(--text-secondary);">${h.closure}</td>
-            <td style="color:var(--text-secondary);font-size:12.5px;">${h.t1_trap}</td>
+            <td class="num"><strong>${h.t2Iso}</strong> <span style="color:var(--text-tertiary);">${h.t2Wd}</span></td>
+            <td class="right num"><span class="badge ${h.interestDays >= 6 ? "badge-up" : "badge-blue"}">${h.interestDays} 天息</span></td>
+            <td class="hide-sm num" style="color:var(--text-secondary);">${h.closureText}</td>
+            <td style="color:var(--text-secondary);font-size:12.5px;">${h.trap}</td>
           </tr>
         `).join("");
 
-        $("repoRegularRule").textContent = repo.regular_rule || "";
+        $("repoSourceLine").textContent = "休市日历来源：" + (cal.source || "") + " · 享息天数由起息日（T+1）至节后首日（T+2）日历差实时计算。";
+        $("repoHistoryRange").textContent = cal.history_rate_range || "";
       }
 
-      // Clean 4-field calculator
-      function updateCalc() {
+      function updateRepoCalc() {
         const amtWan = Math.max(0, parseFloat($("calcAmt").value) || 0);
         const principal = amtWan * 10000;
         const repoRate = Math.max(0, parseFloat($("calcRepoRate").value) || 0) / 100;
@@ -1190,55 +1058,47 @@
         const mmRate = Math.max(0, parseFloat($("calcMmRate").value) || 0) / 100;
         const mmDays = Math.max(0, repoDays - 1);
 
-        const repoGross = principal * repoRate * (repoDays / 365);
-        const repoFee = principal * 0.000001; // 1折佣金：1元/百万元
-        const repoNet = Math.max(0, repoGross - repoFee);
+        const repoFee = principal * 0.000001;
+        const repoNet = Math.max(0, principal * repoRate * (repoDays / 365) - repoFee);
         const mmNet = principal * mmRate * (mmDays / 365);
-        const totalNet = repoNet + mmNet;
 
         $("resMmDaysLabel").textContent = String(mmDays);
         $("resRepoNet").textContent = "¥" + repoNet.toFixed(2);
         $("resMmNet").textContent = "+¥" + mmNet.toFixed(2);
-        $("resTotalNet").textContent = "¥" + totalNet.toFixed(2);
+        $("resTotalNet").textContent = "¥" + (repoNet + mmNet).toFixed(2);
       }
 
-      ["calcAmt", "calcRepoRate", "calcRepoDays", "calcMmRate"].forEach((id) => {
-        $(id).addEventListener("input", updateCalc);
-      });
-
+      ["calcAmt", "calcRepoRate", "calcRepoDays", "calcMmRate"].forEach((id) => $(id).addEventListener("input", updateRepoCalc));
       document.querySelectorAll("[data-amt]").forEach((btn) => {
         btn.addEventListener("click", () => {
           document.querySelectorAll("[data-amt]").forEach((b) => b.classList.remove("active"));
           btn.classList.add("active");
           $("calcAmt").value = btn.dataset.amt;
-          updateCalc();
+          updateRepoCalc();
         });
       });
-
-      const PRESETS = {
-        spring: { repoDays: 11, repoRate: 2.8 },
-        national: { repoDays: 8, repoRate: 2.6 },
-        labor: { repoDays: 6, repoRate: 2.4 },
-        thu: { repoDays: 3, repoRate: 2.0 }
-      };
-
+      const REPO_PRESETS = { spring: [11, 2.6], national: [8, 2.5], labor: [6, 2.3], thu: [3, 1.9] };
       document.querySelectorAll("[data-preset]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          const p = PRESETS[btn.dataset.preset];
+          const p = REPO_PRESETS[btn.dataset.preset];
           if (!p) return;
-          $("calcRepoDays").value = p.repoDays;
-          $("calcRepoRate").value = p.repoRate.toFixed(2);
-          updateCalc();
+          $("calcRepoDays").value = p[0];
+          $("calcRepoRate").value = p[1].toFixed(2);
+          updateRepoCalc();
         });
       });
+
+      // ===== MODULE 2: IPO =====
+      function fmtField(v) { return (!v || v === "未取得") ? `<span class="badge badge-na">未取得</span>` : v; }
 
       function renderIpo() {
         const ipo = DATA.ipo_calendar || {};
+        $("ipoSourceLine").textContent = "数据来源：" + (ipo.source || "") + (ipo.as_of ? ` · 核验日 ${ipo.as_of}` : "");
         const alert = ipo.policy_alert;
         if (alert) {
           $("ipoPolicyAlert").innerHTML = `
             <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
-              <span class="badge badge-amber">重要规则变动 · ${alert.date}</span>
+              <span class="badge badge-amber">规则变动预警 · ${alert.date}</span>
               <strong>${alert.title}</strong>
             </div>
             <div>${alert.summary}</div>
@@ -1251,37 +1111,34 @@
         const wrap = $("ipoListWrap");
 
         if (!items.length) {
-          wrap.innerHTML = `<div style="text-align:center;padding:22px;color:var(--text-tertiary);font-size:13.5px;">该分类近期暂无排期，待交易所公告后同步更新。</div>`;
-          return;
+          wrap.innerHTML = `<div style="text-align:center;padding:22px;color:var(--text-tertiary);font-size:13.5px;">该分类本周暂无披露排期，每周一按交易所公告更新。</div>`;
+        } else {
+          wrap.innerHTML = `
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>代码 / 名称</th><th>申购日</th><th>发行价</th><th>市盈率</th><th>顶格市值</th><th>缴款日</th></tr>
+                </thead>
+                <tbody>
+                  ${items.map((it) => `
+                    <tr>
+                      <td><strong>${it.name}</strong> <span class="code-tag">${it.code}</span><div style="font-size:12px;color:var(--text-tertiary);">${it.market} · ${it.status}</div></td>
+                      <td class="num">${fmtField(it.apply_date)}</td>
+                      <td class="num">${fmtField(it.issue_price)}</td>
+                      <td class="num">${fmtField(it.pe_ratio)}</td>
+                      <td class="num">${fmtField(it.max_mkt_cap)}</td>
+                      <td class="num"><strong>${fmtField(it.pay_date)}</strong><div style="font-size:11.5px;color:var(--text-tertiary);">${it.note || ""}</div></td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          `;
         }
 
-        wrap.innerHTML = `
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>日期节点</th>
-                  <th>标的 / 板块</th>
-                  <th>事项</th>
-                  <th>关键资金提示</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${items.map((it) => `
-                  <tr>
-                    <td class="num" style="white-space:nowrap;"><strong>${it.time_window || "近期"}</strong></td>
-                    <td>
-                      <strong>${it.name}</strong> <span class="code-tag">${it.code || ""}</span>
-                      ${it.market ? `<div style="font-size:12px;color:var(--text-tertiary);">${it.market}</div>` : ""}
-                    </td>
-                    <td><span class="badge ${it.tag.includes("申购") ? "badge-up" : it.category === "bse" ? "badge-amber" : "badge-blue"}">${it.tag}</span></td>
-                    <td style="color:var(--text-secondary);font-size:13px;">${it.detail || "--"}</td>
-                  </tr>
-                `).join("")}
-              </tbody>
-            </table>
-          </div>
-        `;
+        $("ipoGradingGrid").innerHTML = (ipo.grading_rules || []).map((g) => `
+          <div class="step-card"><span class="badge ${g.cls}" style="margin-bottom:8px;">${g.level}</span><p class="step-desc">${g.rule}</p></div>
+        `).join("");
       }
 
       document.querySelectorAll("[data-ipo-cat]").forEach((btn) => {
@@ -1293,33 +1150,55 @@
         });
       });
 
+      // ===== MODULE 3: ETF + NATIONAL TEAM + ALLOCATION =====
+      function updateAllocation() {
+        const eq = Math.max(0, parseFloat($("allocEquity").value) || 0);
+        const bd = Math.max(0, parseFloat($("allocBond").value) || 0);
+        const gd = Math.max(0, parseFloat($("allocGold").value) || 0);
+        const cs = Math.max(0, parseFloat($("allocCash").value) || 0);
+        const total = eq + bd + gd + cs;
+        if (total <= 0) {
+          $("allocBar").innerHTML = "";
+          $("allocLegend").innerHTML = "<span>请输入各类资产金额以计算结构比例</span>";
+          $("allocDiagnosis").innerHTML = "等待输入资产金额。";
+          return;
+        }
+        const pEq = (eq / total) * 100, pBd = (bd / total) * 100, pGd = (gd / total) * 100, pCs = (cs / total) * 100;
+        $("allocBar").innerHTML = `
+          <div class="alloc-seg" style="width:${pEq}%;background:#0066CC;"></div>
+          <div class="alloc-seg" style="width:${pBd}%;background:#64748B;"></div>
+          <div class="alloc-seg" style="width:${pGd}%;background:#D97706;"></div>
+          <div class="alloc-seg" style="width:${pCs}%;background:#157F3C;"></div>
+        `;
+        $("allocLegend").innerHTML = `
+          <span><strong>总计 ${total.toFixed(0)} 万</strong></span>
+          <span><span class="legend-dot" style="background:#0066CC;"></span>权益 ${pEq.toFixed(1)}%</span>
+          <span><span class="legend-dot" style="background:#64748B;"></span>固收 ${pBd.toFixed(1)}%</span>
+          <span><span class="legend-dot" style="background:#D97706;"></span>黄金 ${pGd.toFixed(1)}%</span>
+          <span><span class="legend-dot" style="background:#157F3C;"></span>现金 ${pCs.toFixed(1)}%</span>
+        `;
+        const notes = [];
+        if (pEq > 70) notes.push(`权益占比 ${pEq.toFixed(1)}% 偏高，组合整体波动弹性大，可评估是否增加固收/黄金缓冲。`);
+        else if (pEq < 20) notes.push(`权益占比 ${pEq.toFixed(1)}% 偏防御，长期复利弹性相对有限。`);
+        else notes.push(`权益占比 ${pEq.toFixed(1)}% 处于常见均衡区间。`);
+        if (pGd < 3) notes.push(`黄金对冲占比偏低（${pGd.toFixed(1)}%），在极端宏观波动下缺少低相关性缓冲垫。`);
+        if (pCs > 25) notes.push(`现金类占比 ${pCs.toFixed(1)}%（约 ${cs.toFixed(0)} 万），建议配合「逆回购 · 双吃」提高闲置资金周转效率。`);
+        $("allocDiagnosis").innerHTML = `<strong>结构比例体检结论（仅作比例参考，不荐具体产品）：</strong>${notes.join(" ")}`;
+      }
+      ["allocEquity", "allocBond", "allocGold", "allocCash"].forEach((id) => $(id).addEventListener("input", updateAllocation));
+
       function renderEtfNationalTeam() {
         const block = DATA.etf_national_team || {};
-        $("ntDisclosureNote").innerHTML = `<strong>统一口径说明：</strong>${block.disclosure_rule_note || ""}`;
+        $("ntDisclosureNote").innerHTML = `<strong>公开口径与边界说明：</strong>${block.disclosure_rule_note || ""}`;
         $("etfAsOfBadge").textContent = "基准日 " + (block.as_of || "2026-12-31");
+        $("etfSourcesLine").textContent = block.sources || "";
 
         const k = block.kpis || {};
         $("etfNtKpiGrid").innerHTML = `
-          <div class="kpi-box">
-            <div class="kpi-label">宽基单日净流入</div>
-            <div class="kpi-val num up">${k.market_daily_flow_yi || "+220.4 亿"}</div>
-            <div class="kpi-sub">${k.market_daily_sub || ""}</div>
-          </div>
-          <div class="kpi-box">
-            <div class="kpi-label">国家队跟踪组单日</div>
-            <div class="kpi-val num up">${k.nt_tracked_daily_yi || "+193.0 亿"}</div>
-            <div class="kpi-sub">${k.nt_tracked_sub || ""}</div>
-          </div>
-          <div class="kpi-box">
-            <div class="kpi-label">汇金系实名基准</div>
-            <div class="kpi-val num">${k.huijin_baseline_wan_yi || "1.54 万亿"}</div>
-            <div class="kpi-sub">${k.huijin_baseline_sub || ""}</div>
-          </div>
-          <div class="kpi-box">
-            <div class="kpi-label">份额下限核验触发</div>
-            <div class="kpi-val num blue">${k.lower_bound_count || "10 只 ETF"}</div>
-            <div class="kpi-sub">${k.lower_bound_sub || ""}</div>
-          </div>
+          <div class="kpi-box"><div class="kpi-label">宽基单日净流入</div><div class="kpi-val num up">${k.market_daily_flow_yi}</div><div class="kpi-sub">${k.market_daily_sub}</div></div>
+          <div class="kpi-box"><div class="kpi-label">国家队跟踪组单日</div><div class="kpi-val num up">${k.nt_tracked_daily_yi}</div><div class="kpi-sub">${k.nt_tracked_sub}</div></div>
+          <div class="kpi-box"><div class="kpi-label">汇金系实名基准</div><div class="kpi-val num">${k.huijin_baseline_wan_yi}</div><div class="kpi-sub">${k.huijin_baseline_sub}</div></div>
+          <div class="kpi-box"><div class="kpi-label">份额下限核验触发</div><div class="kpi-val num blue">${k.lower_bound_count}</div><div class="kpi-sub">${k.lower_bound_sub}</div></div>
         `;
 
         $("groupTableBody").innerHTML = (block.groups || []).map((g) => {
@@ -1344,21 +1223,14 @@
         $("etfFilterBar").innerHTML = groups.map((g) => `
           <button class="pill-btn ${g === currentEtfGroup ? "active" : ""}" type="button" data-etf-group="${g}">${g}</button>
         `).join("");
-
         document.querySelectorAll("[data-etf-group]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            currentEtfGroup = btn.dataset.etfGroup;
-            renderEtfNationalTeam();
-          });
+          btn.addEventListener("click", () => { currentEtfGroup = btn.dataset.etfGroup; renderEtfNationalTeam(); });
         });
 
         const filtered = currentEtfGroup === "全部" ? items : items.filter((x) => x.index_group === currentEtfGroup);
         $("etfTableBody").innerHTML = filtered.map((x, idx) => `
           <tr class="etf-row" data-etf-idx="${idx}">
-            <td>
-              <strong>${x.name}</strong><br />
-              <span class="code-tag">${x.code} · ${x.index_group}</span>
-            </td>
+            <td><strong>${x.name}</strong><br /><span class="code-tag">${x.code} · ${x.index_group}</span></td>
             <td class="right num ${flowClass(x.daily_flow_yi)}"><strong>${fmtFlow(x.daily_flow_yi)}</strong></td>
             <td class="right num ${flowClass(x.flow_5d_yi)}">${fmtFlow(x.flow_5d_yi)}</td>
             <td class="right num hide-sm ${flowClass(x.flow_20d_yi)}">${fmtFlow(x.flow_20d_yi)}</td>
@@ -1371,8 +1243,8 @@
                 <span><strong>最新份额：</strong><span class="num">${Number(x.shares_yi).toFixed(2)} 亿份</span></span>
                 <span><strong>单日份额：</strong><span class="num ${flowClass(x.daily_shares_yi)}">${x.daily_shares_yi > 0 ? "+" : ""}${Number(x.daily_shares_yi).toFixed(2)} 亿份</span></span>
                 <span><strong>收盘价：</strong><span class="num">${Number(x.close).toFixed(3)}</span></span>
-                <span><strong>单日历史分位：</strong><span class="num">${x.daily_pctile}</span></span>
-                <span><strong>国家队基线观察：</strong>${x.nt_status}</span>
+                <span><strong>单日分位：</strong><span class="num">${x.daily_pctile}</span></span>
+                <span><strong>国家队基线：</strong>${x.nt_status}</span>
               </div>
             </td>
           </tr>
@@ -1395,91 +1267,146 @@
             <td class="right num hide-sm">${e.avg_ratio}</td>
           </tr>
         `).join("");
-
         $("ntBoundaryNote").textContent = block.boundary_note || "";
       }
 
+      // ===== MODULE 4: T0 JUDGE + ATTRIBUTION =====
+      function updateT0Judge() {
+        const cap = Math.max(0, parseFloat($("t0Cap").value) || 0);
+        const singlePct = Math.max(0, parseFloat($("t0SinglePct").value) || 0);
+        const amp = Math.max(0, parseFloat($("t0Amp").value) || 0);
+        const months = Math.max(0, parseFloat($("t0Months").value) || 0);
 
-      function updateT0Check() {
-        const boxes = Array.from(document.querySelectorAll(".t0-chk"));
-        let checked = 0;
-        boxes.forEach((cb) => {
-          const item = cb.closest(".check-item");
-          if (cb.checked) {
-            checked++;
-            if (item) item.classList.add("checked");
-          } else {
-            if (item) item.classList.remove("checked");
-          }
-        });
-        const res = $("t0CheckResult");
-        if (checked === 3) {
-          res.className = "callout callout-blue";
-          res.innerHTML = "<strong>三条件全部满足：</strong>参考行业统计分布，该状态下 T0 正收益比例可从 62% 跃升至 <strong>95%</strong>。下一步重点盯紧账户佣金率，降低高频磨损。";
-        } else if (checked === 2) {
-          res.className = "callout callout-amber";
-          res.innerHTML = "<strong>缺少 1 项关键条件：</strong>短板会明显拉低净增强稳定性，历史正收益比例容易回落至 <strong>62%</strong> 附近，建议先补齐缺失条件再上量。";
+        const passAmp = amp >= 2.0;
+        const passSingle = singlePct > 0 && singlePct <= 10;
+        const passMonths = months >= 3;
+        const passCount = (passAmp ? 1 : 0) + (passSingle ? 1 : 0) + (passMonths ? 1 : 0);
+
+        $("t0LightsGrid").innerHTML = `
+          <div class="light-card ${passAmp ? "pass" : "fail"}">
+            <div class="light-top"><span class="light-title"><span class="light-dot"></span>20 日振幅 ≥ 2%</span><span class="light-val num">${amp.toFixed(1)}% · ${passAmp ? "绿灯达标" : "红灯偏窄"}</span></div>
+            <p class="light-desc">${passAmp ? "日内弹性足以覆盖 0.15%–0.20% 单次回转摩擦。" : "波动过窄，净价差难盖过万3佣金+印花税摩擦。"}</p>
+          </div>
+          <div class="light-card ${passSingle ? "pass" : "fail"}">
+            <div class="light-top"><span class="light-title"><span class="light-dot"></span>单票授权 ≤ 10%</span><span class="light-val num">${singlePct.toFixed(0)}% · ${passSingle ? "绿灯达标" : "红灯过重"}</span></div>
+            <p class="light-desc">${passSingle ? "单票风险可控，降低极端行情卖飞或接飞刀拖累。" : "单票占比过高，单边行情极易拖垮整体账户体验。"}</p>
+          </div>
+          <div class="light-card ${passMonths ? "pass" : "fail"}">
+            <div class="light-top"><span class="light-title"><span class="light-dot"></span>坚持跑满 ≥ 3 个月</span><span class="light-val num">${months} 个月 · ${passMonths ? "绿灯达标" : "红灯过短"}</span></div>
+            <p class="light-desc">${passMonths ? "周期足够平滑短期行情扰动，发挥统计优势。" : "周期偏短，容易在阶段性回撤时中途离场。"}</p>
+          </div>
+        `;
+
+        const box = $("t0VerdictBox");
+        const capTip = cap < 50 ? `（注：当前输入底仓 ${cap} 万低于 50 万常规开通门槛，建议先按规则观望或补足规模）` : "";
+        if (passCount === 3 && cap >= 50) {
+          box.className = "callout callout-green";
+          box.innerHTML = `<strong>判定结论：适合小仓位试跑。</strong>三项硬变量全绿，参考行业统计分布，该状态下正收益比例可从 62% 跃升至 <strong>95%</strong>。建议在万 3 固定底线下严守 10% 单票上限、跑满 3 个月复盘（不承诺收益、不代开权限）。`;
+        } else if (passCount === 3 && cap < 50) {
+          box.className = "callout callout-amber";
+          box.innerHTML = `<strong>判定结论：三变量达标，但底仓未满 50 万门槛。</strong>${capTip}`;
+        } else if (passCount === 2) {
+          box.className = "callout callout-amber";
+          box.innerHTML = `<strong>判定结论：暂不建议直接上量（仅 ${passCount}/3 绿灯）。</strong>缺少关键变量时正收益参考易回落至 <strong>62%</strong>，建议先调降单票比例或替换高振幅底仓后再跑。${capTip}`;
         } else {
-          res.className = "callout callout-amber";
-          res.innerHTML = "<strong>当前不建议盲目开跑 T0：</strong>振幅不足、单票过重或周期过短时，0.15%–0.20% 的单次回转摩擦大概率会吃掉价差，变成替券商打工。";
+          box.className = "callout callout-red";
+          box.innerHTML = `<strong>判定结论：不适合跑 T0（劝退 · 仅 ${passCount}/3 绿灯）。</strong>在万 3 双边佣金 + 万 5 卖方印花税（0.11% 固定底线）及盘口滑点下，当前参数大概率沦为替券商打工，强烈建议暂不开跑。${capTip}`;
         }
       }
 
-      function updateT0Calc() {
-        const amtWan = Math.max(0, parseFloat($("t0Amt").value) || 0);
-        const turn = Math.max(0, parseFloat($("t0Turn").value) || 0);
-        const commWan = Math.max(0, parseFloat($("t0CommWan").value) || 0);
-        const netAlpha = parseFloat($("t0NetAlpha").value) || 0;
+      function updateT0Attribution() {
+        const baseWan = Math.max(0.1, parseFloat($("attrBase").value) || 100);
+        const baseYuan = baseWan * 10000;
+        const volWan = Math.max(0, parseFloat($("attrVol").value) || 0);
+        const volYuan = volWan * 10000;
+        const slipPct = Math.max(0, parseFloat($("attrSlip").value) || 0) / 100;
 
-        // 1倍换手 = 1买+1卖（双边2倍底仓成交）
-        const bilateralVolWan = amtWan * turn * 2;
-        const annualCommYuan = bilateralVolWan * 10000 * (commWan / 10000);
-        const annualNetYuan = amtWan * 10000 * (netAlpha / 100);
+        let commYuan, stampYuan, slipYuan;
+        if (csvOverride) {
+          commYuan = csvOverride.commYuan !== null ? csvOverride.commYuan : volYuan * 0.0003;
+          stampYuan = csvOverride.stampYuan !== null ? csvOverride.stampYuan : (volYuan / 2) * 0.0005;
+          slipYuan = (volYuan / 2) * slipPct;
+        } else {
+          commYuan = volYuan * 0.0003;
+          stampYuan = (volYuan / 2) * 0.0005;
+          slipYuan = (volYuan / 2) * slipPct;
+        }
 
-        $("t0ResVol").textContent = bilateralVolWan >= 10000
-          ? (bilateralVolWan / 10000).toFixed(2) + " 亿元"
-          : Math.round(bilateralVolWan).toLocaleString("zh-CN") + " 万元";
-        $("t0ResComm").textContent = "¥" + Math.round(annualCommYuan).toLocaleString("zh-CN");
-        $("t0ResNet").textContent = (annualNetYuan >= 0 ? "+¥" : "-¥") + Math.round(Math.abs(annualNetYuan)).toLocaleString("zh-CN");
-        $("t0ResNet").className = "res-val num " + (annualNetYuan >= 0 ? "blue" : "down");
+        const totalFriction = commYuan + stampYuan + slipYuan;
+        const breakevenPct = (totalFriction / baseYuan) * 100;
+
+        $("attrResComm").textContent = "¥" + Math.round(commYuan).toLocaleString("zh-CN");
+        $("attrResFriction").textContent = "¥" + Math.round(totalFriction).toLocaleString("zh-CN");
+        $("attrResBreakeven").textContent = breakevenPct.toFixed(1) + "%";
+        $("attrResTarget").textContent = `${(breakevenPct + 5).toFixed(1)}%–${(breakevenPct + 6).toFixed(1)}%`;
+
+        $("attrFormulaNote").textContent = `归因明细（代码实算）：佣金 ¥${Math.round(commYuan).toLocaleString("zh-CN")} + 卖方万5印花税 ¥${Math.round(stampYuan).toLocaleString("zh-CN")} + 预估盘口滑点 ¥${Math.round(slipYuan).toLocaleString("zh-CN")} = 年总摩擦 ¥${Math.round(totalFriction).toLocaleString("zh-CN")}。对照年化 5%–6% 合理净增强预期，算法需先跑赢 ${breakevenPct.toFixed(1)}% 摩擦打平线。`;
       }
 
-      function renderT0() {
-        const t0 = DATA.t0_insight || {};
-        $("t0HeadlineNote").innerHTML = `<strong>先说大实话：</strong>${t0.headline_note || ""}`;
-        $("t0KpiGrid").innerHTML = (t0.kpis || []).map((k) => `
-          <div class="kpi-box">
-            <div class="kpi-label">${k.label}</div>
-            <div class="kpi-val num ${k.cls || ""}">${k.value}</div>
-            <div class="kpi-sub">${k.sub}</div>
-          </div>
-        `).join("");
-        $("t0VarsGrid").innerHTML = (t0.three_vars || []).map((v) => `
-          <div class="step-card">
-            <span class="step-num">${v.tag}</span>
-            <h3 class="step-title">${v.title}</h3>
-            <p class="step-desc">${v.desc}</p>
-          </div>
-        `).join("");
-        $("t0CompareBody").innerHTML = (t0.broker_vs_reality || []).map((r) => `
-          <tr>
-            <td><strong>${r.dim}</strong></td>
-            <td style="color:var(--text-tertiary);">${r.broker}</td>
-            <td style="color:var(--text-primary);">${r.reality}</td>
-          </tr>
-        `).join("");
-      }
+      function parseCsvLine(line) { return line.split(",").map((s) => s.trim().replace(/^"|"$/g, "")); }
 
-      document.querySelectorAll(".t0-chk").forEach((cb) => cb.addEventListener("change", updateT0Check));
-      ["t0Amt", "t0Turn", "t0CommWan", "t0NetAlpha"].forEach((id) => $(id).addEventListener("input", updateT0Calc));
-      document.querySelectorAll("[data-t0-amt]").forEach((btn) => {
+      $("t0CsvInput").addEventListener("change", (ev) => {
+        const file = ev.target.files && ev.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const text = String(reader.result || "").replace(/^\uFEFF/, "");
+            const lines = text.split(/\r?\n/).filter((l) => l.trim());
+            if (lines.length < 2) throw new Error("CSV 内容为空");
+            const headers = parseCsvLine(lines[0]);
+            const idxAmt = headers.findIndex((h) => /成交金额|发生金额|金额/.test(h));
+            const idxComm = headers.findIndex((h) => /佣金|手续费/.test(h));
+            const idxStamp = headers.findIndex((h) => /印花税/.test(h));
+            if (idxAmt < 0) throw new Error("未识别到「成交金额」列，可改用下方手动填写");
+
+            let sumVol = 0, sumComm = 0, sumStamp = 0;
+            for (let i = 1; i < lines.length; i++) {
+              const cols = parseCsvLine(lines[i]);
+              const v = Math.abs(parseFloat((cols[idxAmt] || "").replace(/,/g, "")));
+              if (!Number.isNaN(v)) sumVol += v;
+              if (idxComm >= 0) { const c = Math.abs(parseFloat((cols[idxComm] || "").replace(/,/g, ""))); if (!Number.isNaN(c)) sumComm += c; }
+              if (idxStamp >= 0) { const st = Math.abs(parseFloat((cols[idxStamp] || "").replace(/,/g, ""))); if (!Number.isNaN(st)) sumStamp += st; }
+            }
+            csvOverride = { turnoverYuan: sumVol, commYuan: idxComm >= 0 ? sumComm : null, stampYuan: idxStamp >= 0 ? sumStamp : null };
+            $("attrVol").value = (sumVol / 10000).toFixed(1);
+            $("csvStatus").innerHTML = `<strong style="color:var(--market-down);">已本地解析 ${file.name}</strong>：共 ${lines.length - 1} 笔，合计成交 ${(sumVol / 10000).toFixed(1)} 万元${idxComm >= 0 ? `，实付佣金 ¥${Math.round(sumComm).toLocaleString("zh-CN")}` : "（按万3估算佣金）"}。`;
+            updateT0Attribution();
+          } catch (err) {
+            csvOverride = null;
+            $("csvStatus").innerHTML = `<strong style="color:var(--market-up);">解析提示：</strong>${err.message}`;
+          }
+        };
+        reader.readAsText(file, "utf-8");
+      });
+
+      ["t0Cap", "t0SinglePct", "t0Amp", "t0Months"].forEach((id) => $(id).addEventListener("input", updateT0Judge));
+      ["attrBase", "attrVol", "attrSlip"].forEach((id) => $(id).addEventListener("input", () => { csvOverride = null; updateT0Attribution(); }));
+
+      document.querySelectorAll("[data-t0-cap]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          document.querySelectorAll("[data-t0-amt]").forEach((b) => b.classList.remove("active"));
+          document.querySelectorAll("[data-t0-cap]").forEach((b) => b.classList.remove("active"));
           btn.classList.add("active");
-          $("t0Amt").value = btn.dataset.t0Amt;
-          updateT0Calc();
+          const v = Number(btn.dataset.t0Cap);
+          $("t0Cap").value = v;
+          $("attrBase").value = v;
+          $("attrVol").value = v * 200;
+          csvOverride = null;
+          updateT0Judge();
+          updateT0Attribution();
         });
       });
+
+      function renderT0() {
+        const t0 = DATA.t0_module || {};
+        $("t0HeadlineNote").innerHTML = `<strong>明牌账本：</strong>${t0.headline_note || ""}`;
+        $("t0KpiGrid").innerHTML = (t0.kpis || []).map((k) => `
+          <div class="kpi-box"><div class="kpi-label">${k.label}</div><div class="kpi-val num ${k.cls || ""}">${k.value}</div><div class="kpi-sub">${k.sub}</div></div>
+        `).join("");
+        $("t0AdvGrid").innerHTML = (t0.advantages || []).map((a) => `
+          <div class="step-card"><span class="step-num">${a.tag}</span><h3 class="step-title">${a.title}</h3><p class="step-desc">${a.desc}</p></div>
+        `).join("");
+      }
 
       async function boot() {
         if (window.location.protocol !== "file:") {
@@ -1492,19 +1419,19 @@
             if (dRes.ok) DATA = await dRes.json();
           } catch (e) {}
         }
-
         renderProfile();
         if (DATA) {
-          $("dataNote").textContent = DATA.data_note || ("交易日基准：" + (DATA.trade_date || ""));
+          $("dataNote").textContent = DATA.data_note || "";
           $("updatedAt").textContent = DATA.updated_at ? ("更新：" + DATA.updated_at) : "";
           renderRepo();
           renderIpo();
           renderEtfNationalTeam();
           renderT0();
         }
-        updateCalc();
-        updateT0Check();
-        updateT0Calc();
+        updateRepoCalc();
+        updateAllocation();
+        updateT0Judge();
+        updateT0Attribution();
       }
 
       boot();
