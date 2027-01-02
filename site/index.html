@@ -140,10 +140,10 @@
       flex-shrink: 0;
     }
 
-    /* 3-Tab Apple Segmented Control */
+    /* 4-Tab Apple Segmented Control */
     .segmented {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(4, 1fr);
       gap: 4px;
       padding: 3px;
       border-radius: 11px;
@@ -514,6 +514,42 @@
       line-height: 1.65;
     }
 
+
+    /* T0 Checklist */
+    .check-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .check-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 13px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-subtle);
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .check-item.checked {
+      border-color: #93C5FD;
+      background: var(--accent-blue-tint);
+    }
+    .check-item input {
+      margin-top: 3px;
+      width: 17px;
+      height: 17px;
+      accent-color: var(--accent-blue);
+      flex-shrink: 0;
+    }
+    .check-title { font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
+    .check-sub { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; }
+    @media (max-width: 760px) {
+      .check-grid { grid-template-columns: 1fr; }
+    }
+
     .toast {
       position: fixed;
       left: 50%;
@@ -539,7 +575,7 @@
       .calc-result { grid-template-columns: 1fr; }
       .card { padding: 16px; }
       .brand-sub, .hide-sm { display: none; }
-      .seg-btn { font-size: 13px; padding: 8px 4px; }
+      .seg-btn { font-size: 12px; padding: 8px 2px; }
       .wechat-box { align-items: flex-start; }
     }
   </style>
@@ -560,7 +596,8 @@
       <nav class="segmented" role="tablist" aria-label="核心工具切换">
         <button class="seg-btn active" role="tab" aria-selected="true" data-tab="repo">逆回购 · 双吃</button>
         <button class="seg-btn" role="tab" aria-selected="false" data-tab="ipo">打新日历</button>
-        <button class="seg-btn" role="tab" aria-selected="false" data-tab="etf">宽基 ETF · 国家队</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-tab="etf">宽基 · 国家队</button>
+        <button class="seg-btn" role="tab" aria-selected="false" data-tab="t0">T0 透视</button>
       </nav>
     </div>
   </header>
@@ -842,6 +879,124 @@
           </table>
         </div>
         <p class="card-sub" id="ntBoundaryNote" style="margin-top: 12px; line-height: 1.6;"></p>
+      </div>
+    </section>
+
+    <!-- TAB 4: T0 算法透视 -->
+    <section class="panel" id="panel-t0" role="tabpanel">
+      <div class="callout callout-amber" id="t0HeadlineNote"></div>
+
+      <div class="kpi-grid" id="t0KpiGrid"></div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">决定 T0 成败的三大硬变量</h2>
+            <p class="card-sub">满足以下全部三项条件，历史统计正收益比例可从 62% 跃升至 95%</p>
+          </div>
+          <span class="badge badge-up">62% → 95%</span>
+        </div>
+        <div class="steps-grid" id="t0VarsGrid"></div>
+
+        <div class="check-grid" id="t0CheckGrid">
+          <label class="check-item checked">
+            <input type="checkbox" class="t0-chk" checked />
+            <div>
+              <div class="check-title">底仓 20 日振幅 ≥ 2%</div>
+              <div class="check-sub">足够波动才能覆盖单次摩擦</div>
+            </div>
+          </label>
+          <label class="check-item checked">
+            <input type="checkbox" class="t0-chk" checked />
+            <div>
+              <div class="check-title">单票授权 ≤ 10%</div>
+              <div class="check-sub">分散风险，防极端行情卖飞</div>
+            </div>
+          </label>
+          <label class="check-item checked">
+            <input type="checkbox" class="t0-chk" checked />
+            <div>
+              <div class="check-title">坚持跑满 ≥ 3 个月</div>
+              <div class="check-sub">给足周期让统计优势兑现</div>
+            </div>
+          </label>
+        </div>
+        <div class="callout callout-blue" id="t0CheckResult" style="margin-bottom: 0;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">T0 真实佣金与摩擦账本测算</h2>
+            <p class="card-sub">按年换手近 200 倍、10 万底仓年佣金约 7,000 元的真实摩擦口径实算</p>
+          </div>
+          <span class="badge badge-blue">透明算账</span>
+        </div>
+
+        <div class="quick-pills" aria-label="T0 底仓快捷预设">
+          <button class="pill-btn active" type="button" data-t0-amt="10">10 万</button>
+          <button class="pill-btn" type="button" data-t0-amt="30">30 万</button>
+          <button class="pill-btn" type="button" data-t0-amt="50">50 万</button>
+          <button class="pill-btn" type="button" data-t0-amt="100">100 万</button>
+          <button class="pill-btn" type="button" data-t0-amt="300">300 万</button>
+        </div>
+
+        <div class="calc-grid">
+          <div class="field">
+            <label for="t0Amt">T0 授权底仓（万元）</label>
+            <input id="t0Amt" type="number" inputmode="decimal" value="10" min="1" step="10" />
+          </div>
+          <div class="field">
+            <label for="t0Turn">年化换手倍数（倍）</label>
+            <input id="t0Turn" type="number" inputmode="numeric" value="200" min="20" max="400" step="10" />
+          </div>
+          <div class="field">
+            <label for="t0CommWan">单边佣金率（万分之）</label>
+            <input id="t0CommWan" type="number" inputmode="decimal" value="1.75" min="0.5" max="10" step="0.1" />
+          </div>
+          <div class="field">
+            <label for="t0NetAlpha">预期扣费后净增强（%）</label>
+            <input id="t0NetAlpha" type="number" inputmode="decimal" value="6.0" min="-20" max="40" step="0.5" />
+          </div>
+        </div>
+
+        <div class="calc-result">
+          <div class="res-item">
+            <div class="res-label">年双边总成交额</div>
+            <div class="res-val num" id="t0ResVol">--</div>
+          </div>
+          <div class="res-item">
+            <div class="res-label">预估年佣金支出（不含印花税）</div>
+            <div class="res-val num up" id="t0ResComm">--</div>
+          </div>
+          <div class="res-item">
+            <div class="res-label">按预期净增强到手收益</div>
+            <div class="res-val num blue" id="t0ResNet">--</div>
+          </div>
+        </div>
+        <p class="card-sub" style="margin-top: 10px;">注：每回转 1 次包含买入与卖出双边成交，叠加印花税与盘口滑点后单次综合摩擦约 0.15%–0.20%；若佣金费率能谈低，省下来的每一分都直接变成你的净收益。</p>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">券商宣传口径 vs 客户真实账本</h2>
+            <p class="card-sub">把券商通常只讲 70% 胜率背后没展开的几笔账一次摊开</p>
+          </div>
+          <span class="badge badge-neutral">真话对照</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>对照维度</th>
+                <th>常见宣传口径</th>
+                <th>客户真实账本</th>
+              </tr>
+            </thead>
+            <tbody id="t0CompareBody"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -1244,6 +1399,88 @@
         $("ntBoundaryNote").textContent = block.boundary_note || "";
       }
 
+
+      function updateT0Check() {
+        const boxes = Array.from(document.querySelectorAll(".t0-chk"));
+        let checked = 0;
+        boxes.forEach((cb) => {
+          const item = cb.closest(".check-item");
+          if (cb.checked) {
+            checked++;
+            if (item) item.classList.add("checked");
+          } else {
+            if (item) item.classList.remove("checked");
+          }
+        });
+        const res = $("t0CheckResult");
+        if (checked === 3) {
+          res.className = "callout callout-blue";
+          res.innerHTML = "<strong>三条件全部满足：</strong>参考行业统计分布，该状态下 T0 正收益比例可从 62% 跃升至 <strong>95%</strong>。下一步重点盯紧账户佣金率，降低高频磨损。";
+        } else if (checked === 2) {
+          res.className = "callout callout-amber";
+          res.innerHTML = "<strong>缺少 1 项关键条件：</strong>短板会明显拉低净增强稳定性，历史正收益比例容易回落至 <strong>62%</strong> 附近，建议先补齐缺失条件再上量。";
+        } else {
+          res.className = "callout callout-amber";
+          res.innerHTML = "<strong>当前不建议盲目开跑 T0：</strong>振幅不足、单票过重或周期过短时，0.15%–0.20% 的单次回转摩擦大概率会吃掉价差，变成替券商打工。";
+        }
+      }
+
+      function updateT0Calc() {
+        const amtWan = Math.max(0, parseFloat($("t0Amt").value) || 0);
+        const turn = Math.max(0, parseFloat($("t0Turn").value) || 0);
+        const commWan = Math.max(0, parseFloat($("t0CommWan").value) || 0);
+        const netAlpha = parseFloat($("t0NetAlpha").value) || 0;
+
+        // 1倍换手 = 1买+1卖（双边2倍底仓成交）
+        const bilateralVolWan = amtWan * turn * 2;
+        const annualCommYuan = bilateralVolWan * 10000 * (commWan / 10000);
+        const annualNetYuan = amtWan * 10000 * (netAlpha / 100);
+
+        $("t0ResVol").textContent = bilateralVolWan >= 10000
+          ? (bilateralVolWan / 10000).toFixed(2) + " 亿元"
+          : Math.round(bilateralVolWan).toLocaleString("zh-CN") + " 万元";
+        $("t0ResComm").textContent = "¥" + Math.round(annualCommYuan).toLocaleString("zh-CN");
+        $("t0ResNet").textContent = (annualNetYuan >= 0 ? "+¥" : "-¥") + Math.round(Math.abs(annualNetYuan)).toLocaleString("zh-CN");
+        $("t0ResNet").className = "res-val num " + (annualNetYuan >= 0 ? "blue" : "down");
+      }
+
+      function renderT0() {
+        const t0 = DATA.t0_insight || {};
+        $("t0HeadlineNote").innerHTML = `<strong>先说大实话：</strong>${t0.headline_note || ""}`;
+        $("t0KpiGrid").innerHTML = (t0.kpis || []).map((k) => `
+          <div class="kpi-box">
+            <div class="kpi-label">${k.label}</div>
+            <div class="kpi-val num ${k.cls || ""}">${k.value}</div>
+            <div class="kpi-sub">${k.sub}</div>
+          </div>
+        `).join("");
+        $("t0VarsGrid").innerHTML = (t0.three_vars || []).map((v) => `
+          <div class="step-card">
+            <span class="step-num">${v.tag}</span>
+            <h3 class="step-title">${v.title}</h3>
+            <p class="step-desc">${v.desc}</p>
+          </div>
+        `).join("");
+        $("t0CompareBody").innerHTML = (t0.broker_vs_reality || []).map((r) => `
+          <tr>
+            <td><strong>${r.dim}</strong></td>
+            <td style="color:var(--text-tertiary);">${r.broker}</td>
+            <td style="color:var(--text-primary);">${r.reality}</td>
+          </tr>
+        `).join("");
+      }
+
+      document.querySelectorAll(".t0-chk").forEach((cb) => cb.addEventListener("change", updateT0Check));
+      ["t0Amt", "t0Turn", "t0CommWan", "t0NetAlpha"].forEach((id) => $(id).addEventListener("input", updateT0Calc));
+      document.querySelectorAll("[data-t0-amt]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("[data-t0-amt]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          $("t0Amt").value = btn.dataset.t0Amt;
+          updateT0Calc();
+        });
+      });
+
       async function boot() {
         if (window.location.protocol !== "file:") {
           try {
@@ -1263,8 +1500,11 @@
           renderRepo();
           renderIpo();
           renderEtfNationalTeam();
+          renderT0();
         }
         updateCalc();
+        updateT0Check();
+        updateT0Calc();
       }
 
       boot();
