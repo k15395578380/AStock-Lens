@@ -3,7 +3,7 @@ import {Alert,Button,Input,Segmented,Select,Space,Tag,message} from 'antd';
 import {apiFetch} from '../api';
 import {useAccessMode} from '../utils/accessMode';
 import {exportCardElementToPng,printCardElement} from '../utils/cardExport';
-import {checkHeadlineCompliance} from '../utils/complianceGuard';
+import {checkHeadlineCompliance,scanComplianceWords} from '../utils/complianceGuard';
 import {recordOpsAction} from '../utils/dailyOpsStore';
 import {ConversionToolkit} from './ConversionToolkit';
 import {Draft,Phase,marketFacts,richFactsContext,compose,limits,phases} from './dakangDraft';
@@ -15,8 +15,7 @@ type LayoutMode='card'|'split'|'research';
 
 const THEME_STORAGE_KEY='astock_dakang_card_theme_v1';
 const LAYOUT_STORAGE_KEY='astock_dakang_layout_mode_v1';
-const fields={title:'标题',view:'判断与应对',reason:'关键依据',watch:'接下来验证（每行一条，最多两条）'};
-const actions=['再精简','突出判断','补一层原因','换标题','更像 dakang','删套话','重选问题'];
+const secondaryActions=['换标题','再精简','删套话','突出判断','更像 dakang','AI 重新生成'];
 
 const PALETTES:Record<CardTheme,{
   bg:string;text:string;titleColor:string;muted:string;brand:string;accent:string;
@@ -91,6 +90,10 @@ function parseFactTile(raw:string):{label:string;value:string;tone:'up'|'down'|'
   return {label,value:formatted,tone};
 }
 
+function mergeFreeformNote(d:Draft):string{
+  return [d.view,d.reason,d.watch].map(s=>(s||'').trim()).filter(Boolean).join('\n\n');
+}
+
 export function Dakang(props:Props){
   return <Edition key={[props.phase,props.day,props.at].join('/')} {...props}/>;
 }
@@ -120,10 +123,13 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
   const valid=!!day&&(phase!=='intraday'||!!at);
   const gateBlocked=data?.fact_gate?.conclusion_allowed===false||!!data?.drafts?.gate_blocked||!!data?.gate_blocked;
   const gateReasons:string[]=Array.isArray(data?.fact_gate?.blocked_reasons)?data.fact_gate.blocked_reasons:[];
+  const freeformNote=mergeFreeformNote(draft);
+  const isPureDataCard=!freeformNote;
   const headlineCheck=checkHeadlineCompliance(draft.title);
-  const blocked=gateBlocked||!valid||!draft.view.trim()||!draft.title.trim()||!headlineCheck.passed;
-  const count=(draft.view+draft.reason+draft.watch).length;
-  const cues=draft.watch.split('\n').filter(Boolean);
+  const noteHits=scanComplianceWords(freeformNote);
+  const allComplianceHits=Array.from(new Set([...headlineCheck.hits,...noteHits]));
+  const blocked=gateBlocked||!valid||!draft.title.trim()||allComplianceHits.length>0;
+  const count=freeformNote.length;
   const pal=PALETTES[theme];
 
   const handleThemeChange=(next:CardTheme)=>{
@@ -146,20 +152,34 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
 
   const replace=(next:Draft)=>{setUndo(draft);setManual(next);setProposal(undefined)};
 
+  const switchToPureDataCard=()=>{
+    replace({title:draft.title,view:'',reason:'',watch:''});
+    message.info('已切换为纯数据卡（零 AI 文案），可直接复制长图或确认留稿');
+  };
+
   async function submit(action:string){
     const save=action==='confirm';
     setBusy(action);
+    const submitDraft=action==='合规微调'
+      ? {title:draft.title,view:freeformNote,reason:'',watch:''}
+      : draft;
     try{
       const r=await apiFetch('/api/dakang/'+(save?'confirm':'edit'),{method:'POST',
-        headers:{'Content-Type':'application/json'},body:JSON.stringify({day,phase,at,action,draft,
+        headers:{'Content-Type':'application/json'},body:JSON.stringify({day,phase,at,action,draft:submitDraft,
           manual_model:manualModel,versions:version,metrics:facts,original:initial,
           facts:richFactsContext(phase,data,facts,view,reason,watch||[])})});
       if(save){setSaved(r.latest);setManual(undefined);setVersion(r.versions);setEditing(false);setProposal(undefined);
         recordOpsAction({milestone:phase,label:`确认${phaseLabel}稿`});
-        message.success('确认稿已保存，后续时段将参考本次判断')}
-      else if(action==='AI 重新生成'||(action==='换标题'&&!headlineCheck.passed)){
+        message.success(isPureDataCard?'纯数据卡已确认留稿':'确认稿已保存，后续时段将参考本次判断')}
+      else if(action==='合规微调'||action==='AI 重新生成'||(action==='换标题'&&!headlineCheck.passed)){
         replace(r);
-        message.success(action==='换标题'?'已自动替换为合规标题':'已按新标准重新生成，满意后点「确认留稿」即可');
+        message.success(
+          action==='合规微调'
+            ? '已完成最小幅度合规微调，保留了你的原话与语气'
+            : action==='换标题'
+              ? '已自动替换为合规标题'
+              : '已重新生成，满意后点「确认留稿」即可',
+        );
       }
       else setProposal(r);
     }catch(e:any){message.error(e.message||'操作失败，原稿已保留')}
@@ -182,7 +202,7 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
     return printCardElement(id,`dakang · ${phaseLabel} · ${day}`,pal.bg);
   };
   const signals:string[]=data?.verified_signals||[];
-  const ready=!blocked&&version!=null&&cues.length<=2&&!busy;
+  const ready=!blocked&&version!=null&&!busy;
   const titleParts=draft.title.split('，');
   const parsedFacts=facts.map(parseFactTile);
   const gridCols=parsedFacts.length<=2?parsedFacts.length:parsedFacts.length===4?2:3;
@@ -197,19 +217,34 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
         description={gateReasons.length?gateReasons.join('；'):'请先刷新当日行情数据，待核心指标完整后再生成对客卡片。'}
         style={{marginBottom:10}}
       />}
-      {!headlineCheck.passed&&<Alert
-        type="error"
+      {allComplianceHits.length>0&&<Alert
+        type="warning"
         showIcon
-        message={`标题合规拦截：命中敏感词「${headlineCheck.hits.join('、')}」`}
-        action={<Button size="small" type="primary" danger loading={busy==='换标题'} disabled={!!busy||gateBlocked||!valid} onClick={()=>submit('换标题')}>一键合规换标题</Button>}
+        message={`命中合规红线词：${allComplianceHits.join('、')}`}
+        description="你可以直接把标红的词手动改掉，或点右侧按钮仅做最小幅度合规替换（保留原话与语气）。"
+        action={
+          <Space size={6}>
+            {noteHits.length>0&&<Button size="small" type="primary" loading={busy==='合规微调'} disabled={!!busy||gateBlocked||!valid} onClick={()=>submit('合规微调')}>合规微调（保原味）</Button>}
+            {!headlineCheck.passed&&<Button size="small" danger loading={busy==='换标题'} disabled={!!busy||gateBlocked||!valid} onClick={()=>submit('换标题')}>换合规标题</Button>}
+          </Space>
+        }
         style={{marginBottom:10}}
       />}
 
       <div style={{display:'flex',flexWrap:'wrap',justifyContent:'space-between',alignItems:'center',gap:8,
         background:'#F8FAFC',border:'1px solid #E2E8F0',borderRadius:10,padding:'8px 10px',marginBottom:10}}>
         <Space wrap size={6}>
-          <Button type="primary" size="small" loading={busy==='AI 重新生成'} disabled={!!busy||gateBlocked||!valid||!draft.view.trim()} onClick={()=>submit('AI 重新生成')}>AI 重新生成</Button>
-          <Button size="small" onClick={()=>setEditing(!editing)}>{editing?'收起编辑':'编辑与 AI 优化'}</Button>
+          <Button type="primary" size="small" onClick={()=>setEditing(!editing)}>{editing?'收起手记':'写大康手记'}</Button>
+          {!isPureDataCard&&(
+            <Button size="small" loading={busy==='合规微调'} disabled={!!busy||gateBlocked||!valid} onClick={()=>submit('合规微调')}>
+              合规微调（保原味）
+            </Button>
+          )}
+          {!isPureDataCard?(
+            <Button size="small" disabled={!!busy} onClick={switchToPureDataCard}>纯数据卡</Button>
+          ):(
+            <Button size="small" disabled={!!busy} onClick={()=>replace(initial)}>填入研究底稿</Button>
+          )}
           {undo&&<Button size="small" disabled={!!busy} onClick={()=>replace(undo)}>撤销</Button>}
         </Space>
         <Space wrap size={6}>
@@ -222,34 +257,53 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
 
       {editing&&<div style={{background:'#FFFFFF',border:'1px solid #E2E8F0',borderRadius:10,padding:14,marginBottom:12,
         display:'flex',flexDirection:'column',gap:10}}>
-        {(Object.keys(fields) as (keyof Draft)[]).map(k=><div key={k} style={{display:'flex',flexDirection:'column',gap:4}}>
-          <span style={{fontSize:12,fontWeight:600,color:'#475569'}}>{fields[k]}</span>
-          <Input.TextArea disabled={!!busy} autoSize={{minRows:k==='title'?1:2,maxRows:6}} value={draft[k]} onChange={e=>{
-            setManual({...draft,[k]:e.target.value});setProposal(undefined);
-          }}/>
-        </div>)}
-        <div style={{borderTop:'1px dashed #E2E8F0',paddingTop:10,display:'flex',flexDirection:'column',gap:8}}>
-          <div style={{fontSize:12,color:'#64748B'}}>AI 优化默认按任务调度；如需临时指定本机订阅模型，先读取后单次调用。</div>
-          <Space wrap size={6}>
-            <Button size="small" disabled={!!busy} onClick={async()=>{
-              try{setBusy('models');const [ag,mp]=await Promise.allSettled(['status','magpie'].map(k=>apiFetch('/api/settings/channels/'+k)));
-                if(ag.status==='rejected'&&mp.status==='rejected')throw Error('本机订阅均不可用');
-                setModels([...(mp.status==='fulfilled'?mp.value.models.map((x:string)=>'magpie/'+x):[]),...(ag.status==='fulfilled'?ag.value.models:[])])}
-              catch(e:any){message.error(e.message)}finally{setBusy('')}
-            }}>读取本机模型</Button>
-            <Select size="small" disabled={!!busy} value={manualModel} style={{width:235}} onChange={setModel}
-              options={[{value:'',label:'下一次 · 跟随任务设置'},...models.filter(x=>x.startsWith('gemini-')||x.startsWith('magpie/gemini-web/')).map(value=>({value,label:value}))]}/>
-          </Space>
-          <Space wrap size={6}>
-            {actions.map(a=><Button key={a} size="small" loading={busy===a} disabled={!!busy||!valid}
-              onClick={()=>submit(a)}>{a}</Button>)}
-            <Button size="small" disabled={!!busy} onClick={()=>replace(initial)}>取当前研究摘要</Button>
-            {undo&&<Button disabled={!!busy} size="small" onClick={()=>replace(undo)}>撤销替换</Button>}
-          </Space>
+        <div style={{display:'flex',flexDirection:'column',gap:4}}>
+          <span style={{fontSize:12,fontWeight:600,color:'#475569'}}>卡片标题</span>
+          <Input disabled={!!busy} value={draft.title} onChange={e=>{
+            setManual({...draft,title:e.target.value});setProposal(undefined);
+          }} placeholder="事实，一句直接的判断"/>
         </div>
+        <div style={{display:'flex',flexDirection:'column',gap:4}}>
+          <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
+            <span style={{fontSize:12,fontWeight:600,color:'#475569'}}>大康手记（自由发挥，留空即导出纯数据卡）</span>
+            {freeformNote&&<Button type="link" size="small" style={{padding:0,height:'auto',fontSize:12}} onClick={switchToPureDataCard}>清空变纯数据卡</Button>}
+          </div>
+          <Input.TextArea
+            disabled={!!busy}
+            autoSize={{minRows:4,maxRows:12}}
+            value={freeformNote}
+            placeholder="直接打你此刻的真实想法（方向明确就直说，不用凑两套剧本；没想法直接留空发纯数据卡）。"
+            onChange={e=>{
+              setManual({title:draft.title,view:e.target.value,reason:'',watch:''});
+              setProposal(undefined);
+            }}
+          />
+        </div>
+
+        <details style={{borderTop:'1px dashed #E2E8F0',paddingTop:8,fontSize:12,color:'#64748B'}}>
+          <summary style={{cursor:'pointer',userSelect:'none'}}>更多 AI 辅助工具（换标题 / 精简 / 指定本机模型）</summary>
+          <div style={{marginTop:8,display:'flex',flexDirection:'column',gap:8}}>
+            <Space wrap size={6}>
+              {secondaryActions.map(a=><Button key={a} size="small" loading={busy===a} disabled={!!busy||!valid||(isPureDataCard&&a!=='换标题'&&a!=='AI 重新生成')}
+                onClick={()=>submit(a)}>{a}</Button>)}
+              <Button size="small" disabled={!!busy} onClick={()=>replace(initial)}>取当前研究摘要</Button>
+            </Space>
+            <Space wrap size={6}>
+              <Button size="small" disabled={!!busy} onClick={async()=>{
+                try{setBusy('models');const [ag,mp]=await Promise.allSettled(['status','magpie'].map(k=>apiFetch('/api/settings/channels/'+k)));
+                  if(ag.status==='rejected'&&mp.status==='rejected')throw Error('本机订阅均不可用');
+                  setModels([...(mp.status==='fulfilled'?mp.value.models.map((x:string)=>'magpie/'+x):[]),...(ag.status==='fulfilled'?ag.value.models:[])])}
+                catch(e:any){message.error(e.message)}finally{setBusy('')}
+              }}>读取本机模型</Button>
+              <Select size="small" disabled={!!busy} value={manualModel} style={{width:235}} onChange={setModel}
+                options={[{value:'',label:'下一次 · 跟随任务设置'},...models.filter(x=>x.startsWith('gemini-')||x.startsWith('magpie/gemini-web/')).map(value=>({value,label:value}))]}/>
+            </Space>
+          </div>
+        </details>
+
         {proposal&&<div style={{background:'#F0F7FF',border:'1px solid #BAE0FF',borderRadius:8,padding:12,whiteSpace:'pre-line',fontSize:13,lineHeight:1.65}}>
           <div style={{fontWeight:700,color:'#0958D9',marginBottom:6}}>AI 候选稿预览</div>
-          {[proposal.title,proposal.view,proposal.reason,proposal.watch].filter(Boolean).join('\n\n')}
+          {[proposal.title,mergeFreeformNote(proposal)].filter(Boolean).join('\n\n')}
           <Space style={{marginTop:10}}>
             <Button size="small" type="primary" onClick={()=>replace(proposal)}>采纳候选稿</Button>
             <Button size="small" onClick={()=>setProposal(undefined)}>放弃</Button>
@@ -259,11 +313,16 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
 
       <div style={{display:'flex',flexWrap:'wrap',alignItems:'center',gap:6,fontSize:12,color:'#64748B',marginBottom:8}}>
         <Tag color={manual?'gold':saved?'green':'blue'} style={{marginInlineEnd:0}}>
-          {manual?'修改未确认':saved?`已确认 · 第 ${version} 版`:'研究摘要 · 待核对'}
+          {manual?'修改未确认':saved?`已确认 · 第 ${version} 版`:'默认底稿 · 可清空或改写'}
         </Tag>
-        <span>{count} / {limits[phase]} 字</span>
-        {count>limits[phase]&&<span style={{color:'#D97706'}}>· 偏长，建议精简重复表达</span>}
-        {cues.length>2&&<span style={{color:'#DC2626'}}>· 请合并至两条观察以内</span>}
+        {isPureDataCard?(
+          <Tag color="cyan" style={{marginInlineEnd:0}}>纯数据卡 · 零 AI 文案</Tag>
+        ):(
+          <>
+            <span>手记 {count} / {limits[phase]} 字</span>
+            {count>limits[phase]&&<span style={{color:'#D97706'}}>· 偏长，手机屏建议精简</span>}
+          </>
+        )}
       </div>
 
       <article id={id} style={{
@@ -300,22 +359,11 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
           {titleParts.map((part,i)=><React.Fragment key={i}>{i>0&&<br/>}{part}{i<titleParts.length-1?'，':''}</React.Fragment>)}
         </h2>
 
-        <div style={{
-          backgroundColor:pal.leadBg,
-          borderLeft:`3.5px solid ${pal.gold}`,
-          borderRadius:8,
-          padding:'12px 14px',
-          marginBottom:14,
-        }}>
-          <div style={{fontSize:11,fontWeight:700,color:pal.accent,letterSpacing:'0.08em',marginBottom:4}}>核心判断</div>
-          <div style={{fontSize:15.5,fontWeight:600,lineHeight:1.68,color:pal.titleColor,whiteSpace:'pre-line'}}>{draft.view}</div>
-        </div>
-
         {!!parsedFacts.length&&<div style={{
           display:'grid',
           gridTemplateColumns:`repeat(${Math.max(1,gridCols)}, minmax(0, 1fr))`,
           gap:8,
-          margin:'14px 0',
+          margin:'12px 0 14px',
         }}>
           {parsedFacts.map((item,i)=><div key={i} style={{
             backgroundColor:pal.tileBg,
@@ -336,38 +384,15 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
           </div>)}
         </div>}
 
-        {draft.reason&&<div style={{margin:'14px 0'}}>
-          <div style={{fontSize:11,fontWeight:700,color:pal.muted,letterSpacing:'0.08em',marginBottom:5}}>逻辑与依据</div>
-          <p style={{margin:0,fontSize:14.5,lineHeight:1.75,color:pal.text,whiteSpace:'pre-line'}}>{draft.reason}</p>
-        </div>}
-
-        {!!cues.length&&<div style={{
-          backgroundColor:pal.watchBg,
-          border:`1px solid ${pal.border}`,
-          borderLeft:`3px solid ${pal.accent}`,
+        {!!freeformNote&&<div style={{
+          backgroundColor:pal.leadBg,
+          borderLeft:`3.5px solid ${pal.gold}`,
           borderRadius:8,
-          padding:'11px 13px',
-          marginTop:14,
+          padding:'13px 15px',
+          margin:'12px 0 4px',
         }}>
-          <div style={{fontSize:12,fontWeight:700,color:pal.accent,marginBottom:6,letterSpacing:'0.04em'}}>
-            {phase==='morning'?'开盘看什么':phase==='intraday'?'接下来盯什么':'下个交易日看什么'}
-          </div>
-          <div style={{display:'flex',flexDirection:'column',gap:6}}>
-            {cues.map((s,i)=><div key={i} style={{display:'flex',alignItems:'flex-start',gap:8,fontSize:14,lineHeight:1.6,color:pal.titleColor}}>
-              <span style={{
-                flexShrink:0,
-                fontSize:10.5,
-                fontWeight:700,
-                color:pal.pillText,
-                backgroundColor:pal.pillBg,
-                borderRadius:999,
-                padding:'1px 6px',
-                marginTop:2,
-                fontVariantNumeric:'tabular-nums',
-              }}>0{i+1}</span>
-              <span style={{flex:1,minWidth:0}}>{s}</span>
-            </div>)}
-          </div>
+          <div style={{fontSize:11,fontWeight:700,color:pal.accent,letterSpacing:'0.08em',marginBottom:6}}>大康手记</div>
+          <div style={{fontSize:15,fontWeight:500,lineHeight:1.78,color:pal.titleColor,whiteSpace:'pre-line'}}>{freeformNote}</div>
         </div>}
 
         <footer style={{
@@ -399,6 +424,7 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
   );
 
   if(isClientView){
+    const savedNote=saved?mergeFreeformNote(saved):'';
     return <div style={{width:'100%',minWidth:0}}>
       {saved&&!gateBlocked&&(
         <div style={{
@@ -413,11 +439,11 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
           gap:4,
         }}>
           <div style={{display:'flex',flexWrap:'wrap',alignItems:'center',gap:8,fontSize:12,color:'#6E6A60'}}>
-            <strong style={{color:'#115E54'}}>主理人观察 · {phaseLabel}</strong>
+            <strong style={{color:'#115E54'}}>大康手记 · {phaseLabel}</strong>
             {meta&&<span>{meta}</span>}
             <span style={{fontWeight:600,color:'#142029'}}>{saved.title}</span>
           </div>
-          <div style={{fontSize:13.5,color:'#243038',lineHeight:1.6}}>{saved.view}</div>
+          {savedNote&&<div style={{fontSize:13.5,color:'#243038',lineHeight:1.6,whiteSpace:'pre-line'}}>{savedNote}</div>}
         </div>
       )}
       {children}

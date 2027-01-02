@@ -20,7 +20,7 @@ from ..db import (
     set_setting,
 )
 from . import cache, llm
-from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK
+from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK, strip_list_prefix
 from .intraday_brief_curator import curate_intraday_flash_brief
 from .utils import clean_json, safe_round
 
@@ -347,6 +347,36 @@ def _intraday_override_key(curve_date: str) -> str:
     return f"intraday_verdict_override_v2:{curve_date}"
 
 
+def _is_same_fresh_session(saved_time: str, current_time: str, max_gap_min: int = 60) -> bool:
+    """防止早盘旧文案跨时段残留到午后/尾盘卡片（AM/PM 跨时段或超时一律判定过期）。"""
+    sm = _hhmm_to_min(saved_time)
+    cm = _hhmm_to_min(current_time)
+    if sm is None or cm is None:
+        return False
+    if (sm < 12 * 60) != (cm < 12 * 60):
+        return False
+    return abs(cm - sm) <= max_gap_min
+
+
+def _override_is_fresh(override_v: dict[str, Any], snap_t: str) -> bool:
+    if not override_v:
+        return False
+    ov_time = str(override_v.get("snapshot_time") or "").strip()
+    if ov_time:
+        return _is_same_fresh_session(ov_time, snap_t, max_gap_min=60)
+    # 兼容历史未记录 snapshot_time 的旧覆盖稿：午后/收盘若含早盘字样直接判过期
+    cm = _hhmm_to_min(snap_t)
+    if cm is not None and cm >= 13 * 60:
+        blob = " ".join([
+            str(override_v.get("stage_verdict") or ""),
+            str(override_v.get("key_variables") or ""),
+            " ".join(str(x) for x in (override_v.get("watch_signals") or [])),
+        ])
+        if any(k in blob for k in ("早盘", "开盘前", "开盘半小时", "早间")):
+            return False
+    return True
+
+
 def save_intraday_scenarios_override(curve_date: str, payload: dict[str, Any]) -> dict[str, Any]:
     d = str(curve_date or datetime.now().strftime("%Y-%m-%d")).strip()
     raw_sigs = payload.get("watch_signals")
@@ -357,6 +387,7 @@ def save_intraday_scenarios_override(curve_date: str, payload: dict[str, Any]) -
     else:
         sigs = []
     saved = {
+        "snapshot_time": str(payload.get("snapshot_time") or "").strip(),
         "stage_verdict": str(payload.get("stage_verdict") or payload.get("interpretation") or "").strip(),
         "key_variables": str(payload.get("key_variables") or "").strip(),
         "watch_signals": sigs,
@@ -501,7 +532,7 @@ def build_intraday_instant_brief(
         down_sectors=down_sectors,
     )
     override_v = get_setting(_intraday_override_key(curve_date), {}) or {}
-    if not isinstance(override_v, dict):
+    if not isinstance(override_v, dict) or not _override_is_fresh(override_v, snap_t):
         override_v = {}
 
     stage_verdict = (
@@ -655,24 +686,34 @@ def save_intraday_snapshot(cockpit_data: dict[str, Any]) -> dict[str, Any]:
 
 def generate_intraday_ai_brief(cockpit_data: dict[str, Any], custom_focus: str = "") -> dict[str, Any]:
     """调用系统大模型，基于当前即时战报 + 投顾一句话定调，同步生成 200 字盘中简评与长卡黄金三段式（定调 / 核心变量 / 观察信号）。"""
-    import re
-
     brief = cockpit_data.get("instant_brief") or {}
     curve_date = str(brief.get("curve_date") or datetime.now().strftime("%Y-%m-%d"))
     focus_str = str(custom_focus or "").strip()
     from .tiger_memory import phase_prompt
-    sys_prompt = phase_prompt(curve_date, "intraday", at=brief.get("snapshot_time")) + "\n" + (
+    sh_pct = next(
+        (x.get("pct") for x in (brief.get("indices_summary") or []) if "上证" in str(x.get("name"))),
+        None,
+    )
+    br = brief.get("breadth_summary") or {}
+    vol = brief.get("volume_summary") or {}
+    i_ctx = {
+        "sh_pct": sh_pct,
+        "up_count": br.get("up_count"),
+        "down_count": br.get("down_count"),
+        "turnover_diff_yi": vol.get("vol_diff_yi"),
+    }
+    sys_prompt = phase_prompt(curve_date, "intraday", at=brief.get("snapshot_time"), regime_hint=focus_str, market_context=i_ctx) + "\n" + (
         "你是实战派买方盘中观察员与私人银行投顾主编。请根据当前时刻盘面客观数据与投顾一句话定调，"
         "同时输出【盘中即时战报简评】与同步至对客长卡的【黄金三段式：当前盘面定调 + 盘中核心变量 + 关键观察信号】。\n"
         "【硬性要求】：\n"
         "1. 严禁编造数据、游资黑话、具体个股代码或『空仓/满仓/做空/抄底』等喊单字眼；\n"
-        "2. **彻底废除涨跌平两头堵的绿/黄/红三态套话**：态度鲜明地钉死当前所处阶段（如普跌未出恐慌盘/未极致缩量时直接提示防守控回撤、不急着左侧接飞刀），只抓核心矛盾与 2 条真正值得盯的量能/主线锚点及中性仓位纪律（普跌没行情的板块直接跳过，严禁机械写观察是否企稳或硬塞红利底仓）；\n"
+        "2. **彻底废除涨跌平两头堵和说教式套话**：用大白话直接点破当前盘面资金真正在干什么（不要照抄 KPI 报菜名，不要写『大小盘剪刀差』『严控仓位』『不接飞刀』『留足现金』『等尾盘明朗』），只抓核心矛盾与 1~2 条后半程可验证的盘面转折或扩散信号（严禁把当前已经达到的数值写成未来阈值）；\n"
         + ANTI_AI_SLOP_PROMPT_BLOCK
         + "3. 严格返回 JSON 对象（无多余文字）：\n"
         '{"brief_text": "180~240字盘中简评", '
-        '"stage_verdict": "🎯当前盘面定调（1~2句，35~75字）", '
-        '"key_variables": "⚡盘中核心变量（1句，30~65字）", '
-        '"watch_signals": ["关键观察与应对信号1（28~58字，不带序号）", "关键观察与应对信号2"]}'
+        '"stage_verdict": "🎯当前盘面定调（1~2句，35~70字）", '
+        '"key_variables": "⚡盘中核心变量（1~2句，30~65字，讲清资金逻辑不报菜名）", '
+        '"watch_signals": ["关键观察信号1（25~55字，不带序号，标点清晰）", "关键观察信号2"]}'
     )
     user_payload = {
         "盘中客观战报快照": {
@@ -686,7 +727,7 @@ def generate_intraday_ai_brief(cockpit_data: dict[str, Any], custom_focus: str =
             "news_catalysts": brief.get("news_catalysts"),
             "fallback_note": brief.get("fallback_note"),
         },
-        "投顾盘中一句话定调": focus_str or "鲜明定调当前盘面水温与位置，点出最大核心变量与后半程关键观察信号",
+        "投顾盘中一句话定调": focus_str or "鲜明定调当前盘面水温与位置，用大白话点破核心资金矛盾与后半程可验证的观察信号",
     }
 
     raw_text, model_name = llm.chat(
@@ -695,7 +736,7 @@ def generate_intraday_ai_brief(cockpit_data: dict[str, Any], custom_focus: str =
             {"role": "user", "content": f"```json\n{json.dumps(user_payload, ensure_ascii=False, indent=2)}\n```"},
         ],
         scene="intraday_instant_brief",
-        temperature=0.2,
+        temperature=0.35,
     )
     cleaned = raw_text.strip()
     if "```" in cleaned:
@@ -711,9 +752,9 @@ def generate_intraday_ai_brief(cockpit_data: dict[str, Any], custom_focus: str =
     out_vars = str(parsed.get("key_variables") or brief.get("key_variables") or "").strip()
     raw_sigs = parsed.get("watch_signals")
     out_sigs = [
-        re.sub(r"^[\d①②③④•·.\s、]+", "", str(x).strip()).strip()
+        strip_list_prefix(x)
         for x in (raw_sigs if isinstance(raw_sigs, list) else [])
-        if str(x or "").strip()
+        if strip_list_prefix(x)
     ][:3] or (brief.get("watch_signals") or [])
 
     if out_verdict or out_sigs:
@@ -722,6 +763,7 @@ def generate_intraday_ai_brief(cockpit_data: dict[str, Any], custom_focus: str =
         save_intraday_scenarios_override(
             curve_date,
             {
+                "snapshot_time": str(brief.get("snapshot_time") or ""),
                 "stage_verdict": out_verdict,
                 "key_variables": out_vars,
                 "watch_signals": out_sigs,

@@ -30,7 +30,7 @@ from ..datasource.akshare_source import parse_cn_num, source
 from . import market_facts
 from ..db import NewsItem, SessionLocal, get_setting, set_setting
 from . import cache, llm, notifier
-from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK, HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop
+from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK, HUMAN_COMPLIANCE_FOOTER, audit_anti_ai_slop, strip_list_prefix
 from .data_watchdog import audit_morning_brief
 from .fact_gate import build_blocked_morning_drafts, gate_morning_brief_facts
 from .market_calendar import is_trade_date, latest_trade_date
@@ -726,6 +726,37 @@ def _fetch_overnight_public_news(limit: int = 30, force: bool = False, allow_syn
     return get_curated_morning_news_with_status(limit=limit, force=force, allow_sync_ai=allow_sync_ai)
 
 
+_MACRO_NOISE_BLACKLIST = (
+    "钻井总数", "石油钻井", "天然气钻井", "混杂钻井", "贝克休斯",
+    "API原油", "API汽油", "API精炼油", "EIA原油", "EIA天然气", "EIA汽油",
+    "MBA抵押", "红皮书", "拍卖", "净多头", "CFTC", "当周初请", "续请失业金",
+)
+_CORE_CN_MACRO_KWS = (
+    "CPI", "PPI", "PMI", "GDP", "社融", "M2", "LPR", "MLF", "降准", "降息",
+    "财政", "进出口", "消费品", "工业增加值", "国新办", "工作会议", "政治局", "央行",
+)
+_CORE_OVERSEAS_MACRO_KWS = (
+    "美联储", "FOMC", "利率决议", "CPI", "PCE", "非农", "GDP", "失业率",
+    "零售销售", "PMI", "鲍威尔", "议息", "关税", "欧央行", "欧洲央行",
+)
+
+
+def _is_relevant_morning_macro_event(area: str, ev_txt: str, importance: str) -> bool:
+    """只保留对 A 股开盘有实质定价权的宏观节点，剔除美国钻井总数等低价值海外周频噪音。"""
+    if not ev_txt or ev_txt.lower() == "nan":
+        return False
+    if any(bad in ev_txt for bad in _MACRO_NOISE_BLACKLIST):
+        return False
+    imp = str(importance or "").strip()
+    is_high_imp = imp in ("3", "高", "★★★")
+    up = ev_txt.upper()
+    if "中国" in area:
+        return is_high_imp or imp in ("2", "中", "★★") or any(k in up for k in _CORE_CN_MACRO_KWS)
+    if "美国" in area or "欧元" in area:
+        return is_high_imp or any(k in up for k in _CORE_OVERSEAS_MACRO_KWS)
+    return False
+
+
 def _fetch_today_macro_events(today_str: str) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     try:
@@ -740,15 +771,16 @@ def _fetch_today_macro_events(today_str: str) -> list[dict[str, Any]]:
                 if area and not any(k in area for k in ("中国", "美国", "欧元")):
                     continue
                 ev_txt = str(r.get(c_ev) or "").strip() if c_ev else ""
-                if not ev_txt or ev_txt == "nan":
+                imp_txt = str(r.get(c_imp) or "").strip() if c_imp else ""
+                if not _is_relevant_morning_macro_event(area, ev_txt, imp_txt):
                     continue
                 events.append({
                     "time": str(r.get(c_tm) or "")[:5] if c_tm else "",
                     "region": area,
                     "event": ev_txt,
-                    "importance": str(r.get(c_imp) or "") if c_imp else "",
+                    "importance": imp_txt,
                 })
-                if len(events) >= 6:
+                if len(events) >= 4:
                     break
     except Exception:
         pass
@@ -764,37 +796,51 @@ def _build_rule_morning_verdict(
     anchors: list[dict[str, Any]],
     selected_news: list[dict[str, Any]],
     today_events: list[dict[str, Any]],
+    *,
+    is_holiday: bool = False,
 ) -> tuple[str, str, list[str], str]:
-    """生成黄金三段式（当前盘面定调 + 今日核心变量 + 关键观察路标），不凑绿黄红三态、不两头和稀泥。"""
+    """生成黄金三段式（当前盘面定调 + 今日核心变量 + 关键观察路标），节假日自动静音开盘指令。"""
     th_str = "、".join(themes[:3]) or "昨日活跃方向"
     amount = f"成交{turnover_yi:g}亿" if turnover_yi else "成交待核"
-    stage_verdict = f"上一交易日沪指{sh_pct:+g}%，{amount}。" if turnover_yi else "上一交易日量价数据不全。"
-    if diff_pct is not None and diff_pct<0 and abs(sh_pct)<.4:
-        stage_verdict += "成交缩了，指数却没怎么动。开盘先看回踩时有没有人接，再看昨天活跃的方向能不能留住涨幅。"
-    elif sh_pct<-.7:
-        stage_verdict += "今天反弹的质量，要看昨天跌下去的股票有多少能收复失地。只靠权重拉指数，持股体验改善有限。"
-    elif sh_pct>.7:
-        stage_verdict += "昨天走强后，开盘冲多高并不关键。回落时仍能守住昨日收盘位置，才有利于延续。"
+    if is_holiday:
+        stage_verdict = (
+            f"今日 A 股休市。节前最后交易日沪指{sh_pct:+g}%，{amount}，假期仅跟踪外盘走势与重要消息面变化。"
+            if turnover_yi
+            else "今日 A 股休市，假期仅跟踪外盘走势与重要消息面变化。"
+        )
     else:
-        stage_verdict += "开盘先看上涨家数跟不跟得上指数，再决定对今天的行情抱多大预期。"
+        stage_verdict = f"上一交易日沪指{sh_pct:+g}%，{amount}。" if turnover_yi else "上一交易日量价数据不全。"
+        if diff_pct is not None and diff_pct<0 and abs(sh_pct)<.4:
+            stage_verdict += "成交缩了，指数却没怎么动。开盘先看回踩时有没有人接，再看昨天活跃的方向能不能留住涨幅。"
+        elif sh_pct<-.7:
+            stage_verdict += "今天反弹的质量，要看昨天跌下去的股票有多少能收复失地。只靠权重拉指数，持股体验改善有限。"
+        elif sh_pct>.7:
+            stage_verdict += "昨天走强后，开盘冲多高并不关键。回落时仍能守住昨日收盘位置，才有利于延续。"
+        else:
+            stage_verdict += "开盘先看上涨家数跟不跟得上指数，再决定对今天的行情抱多大预期。"
 
     # 2. 今日核心变量（只抓隔夜最大外盘扰动 + 今日最重磅资讯/日历）
     var_parts: list[str] = []
     movers = [a for a in anchors if a.get("pct") is not None]
     if movers:
         big = max(movers, key=lambda x: abs(float(x["pct"])))
-        var_parts.append(f"隔夜 {big['name']} {'+' if big['pct'] > 0 else ''}{big['pct']}% 对 A 股映射板块的开盘情绪传导")
+        var_parts.append(f"隔夜 {big['name']} {'+' if big['pct'] > 0 else ''}{big['pct']}% 的跨市场情绪映射")
     if selected_news:
         var_parts.append(f"核心消息面聚焦「{selected_news[0]['headline'][:34]}」")
     if today_events:
         e0 = today_events[0]
         var_parts.append(f"今日日历关注 {e0.get('time', '')} {e0.get('region', '')}{e0.get('event', '')}".strip())
-    key_variables = "；".join(var_parts[:2]) + "。" if var_parts else "隔夜线索不足，先核对开盘成交和个股反馈。"
+    key_variables = "；".join(var_parts[:2]) + "。" if var_parts else ("假期消息面整体平稳，等待节后开盘前统一核对。" if is_holiday else "隔夜线索不足，先核对开盘成交和个股反馈。")
 
-    watch_signals = [
-        "开盘半小时与昨日同时点比成交。指数抬升而上涨家数减少时，先降低对普涨的预期。",
-        f"跟踪{th_str}，重点看第一轮回落后有没有更多个股重新走强。"
-    ]
+    if is_holiday:
+        watch_signals = [
+            "休市期间只盯隔夜外盘波动与假期重磅政策动态，节后开盘前再结合最新量价确认节奏。",
+        ]
+    else:
+        watch_signals = [
+            "开盘半小时与昨日同时点比成交。指数抬升而上涨家数减少时，先降低对普涨的预期。",
+            f"跟踪{th_str}，重点看第一轮回落后有没有更多个股重新走强。"
+        ]
     return stage_verdict, key_variables, watch_signals, th_str
 
 
@@ -866,6 +912,7 @@ def _compose_structured_client_copy(
     diff_pct = rev.get("turnover_diff_pct")
     themes = [x.get("name") for x in (rev.get("main_themes") or [])[:3] if x.get("name")]
 
+    holiday_mode = not is_trade_date(date_label)
     rule_verdict, rule_vars, rule_signals, themes_text = _build_rule_morning_verdict(
         temp=temp,
         turnover_yi=turnover_yi,
@@ -875,6 +922,7 @@ def _compose_structured_client_copy(
         anchors=anchors,
         selected_news=selected_news,
         today_events=today_events,
+        is_holiday=holiday_mode,
     )
 
     saved_m = get_saved_morning_scenarios(date_label) or {}
@@ -932,6 +980,14 @@ def _compose_structured_client_copy(
         prev_turnover_yi=turnover_yi,
         top_sectors=[x.strip() for x in str(themes_text or "").split("、") if x.strip()],
     )
+    if holiday_mode:
+        movers_h = [a for a in anchors if a.get("pct") is not None]
+        big_h = max(movers_h, key=lambda x: abs(float(x["pct"]))) if movers_h else None
+        if big_h:
+            sign_h = "+" if float(big_h["pct"]) > 0 else ""
+            card_hero["headline"] = f"休市外盘跟踪：{big_h['name']}{sign_h}{big_h['pct']}%"
+        else:
+            card_hero["headline"] = "A 股休市 · 假期外盘与要闻速览"
 
     # 形态 A：微信精炼晨报（黄金 4 块：定调与路标 -> 隔夜与量价速览 -> 今日必做 -> 精选 3 条要闻）
     wechat_short = (
@@ -1234,12 +1290,29 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
     from .ledger_scorecard_service import build_ai_self_calibration_prompt
     from .tiger_memory import phase_prompt
     calibration_block = build_ai_self_calibration_prompt(days=30)
-    sys_prompt = phase_prompt(ws["today_date"], "morning") + "\n" + (
+    y_snap = ws.get("yesterday_snapshot") or {}
+    y_sh = next((x for x in (y_snap.get("indices") or []) if "上证" in str(x.get("name"))), {})
+    y_br = y_snap.get("breadth") or {}
+    y_tv = y_snap.get("total_turnover_yi")
+    y_prev_tv = y_snap.get("prev_turnover_yi")
+    m_ctx = {
+        "sh_pct": y_sh.get("pct"),
+        "up_count": y_br.get("up"),
+        "down_count": y_br.get("down"),
+        "turnover_diff_yi": (float(y_tv) - float(y_prev_tv)) if (y_tv is not None and y_prev_tv is not None) else None,
+    }
+    focus_directive = (
+        f"\n【最高优先级：投顾今日亲笔一句话定调（必须作为全篇观点的唯一主轴展开，所有数据与话术围绕它组织）】\n「{custom_focus}」\n"
+        if custom_focus
+        else ""
+    )
+    sys_prompt = phase_prompt(ws["today_date"], "morning", regime_hint=custom_focus, market_context=m_ctx) + "\n" + (
         "你是一位实战派买方首席与资深私人银行投顾主编，服务 50 万以上高净值客户，负责在开盘前撰写干脆、说人话、有明确主心骨且严守证券合规底线的《盘前速递》。\n"
-        "【硬性写作与合规准则】：\n"
+        + focus_directive
+        + "【硬性写作与合规准则】：\n"
         "1. 严禁出现游资黑话、严禁推荐具体个股代码或『空仓/满仓/做空/抄底』等个人单边喊单词、严禁编造输入之外的数据；\n"
         "2. **彻底废除涨跌平两头堵的绿/黄/红三态套话**！采用实战黄金三段式：\n"
-        "   - `stage_verdict`（🎯 当前盘面定调）：1~2句话（40~85字）态度鲜明地钉死市场当前所处位置、水温与总应对基调（例如急跌后未见恐慌出清与极致缩量则直接提示防守控回撤，不急着左侧接飞刀）；\n"
+        "   - `stage_verdict`（🎯 当前盘面定调）：1~2句话（40~85字）态度鲜明地钉死市场当前所处位置、水温与资金主矛盾，用白话直给观点、不说教；\n"
         "   - `key_variables`（⚡ 今日核心变量）：1~2句话（35~80字）只抓今天最影响盘面定价的 1~2 个核心增量变化（如外盘异动/交易机制变化、重磅会议或数据节点），不面面俱到；\n"
         "   - `watch_signals`（👀 关键观察与应对路标）：数组（1~3条字符串，每条28~60字，不带序号前缀），只写真正有博弈价值的量能/主线/政策验证锚点与中性仓位纪律；单边普跌、没行情的板块或大宗商品直接不提，严禁机械写「观察是否企稳」或无条件硬塞「红利底仓持有」；\n"
         "3. 针对每条勾选的核心资讯，写清『标题 + 具体内容 + 盘前观察点 + 涉及行业/方向 + 出处与时间（照抄输入）』；\n"
@@ -1254,7 +1327,6 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
         "   - `card_news`: 数组（对应勾选资讯，最多6条），每条含 `id`、`tag`、`title`、`detail`、`watchpoint`、`sector`。"
         + calibration_block
         + ANTI_AI_SLOP_PROMPT_BLOCK
-        + build_few_shot_style_prompt(scene_type="盘前早报", max_examples=2)
     )
 
     raw_text, model_name = llm.chat(
@@ -1263,7 +1335,7 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
             {"role": "user", "content": f"今日盘前客观事实包：\n```json\n{json.dumps(facts_pack, ensure_ascii=False, indent=2)}\n```"},
         ],
         scene="morning_client_brief",
-        temperature=0.25,
+        temperature=0.42,
     )
 
     parsed: dict[str, Any] = {}
@@ -1313,16 +1385,11 @@ def generate_morning_brief_ai(payload: dict[str, Any]) -> dict[str, Any]:
             for n in picked_news[:6]
         ]
 
-    import re as _re
-
-    def _clean_sig(s: Any) -> str:
-        return _re.sub(r"^[\d①②③④•·.\s、]+", "", str(s or "").strip()).strip()
-
     out_verdict = str(parsed.get("stage_verdict") or ws["drafts"]["card_spec"].get("stage_verdict") or "").strip()
     out_vars = str(parsed.get("key_variables") or ws["drafts"]["card_spec"].get("key_variables") or "").strip()
     raw_sigs = parsed.get("watch_signals")
     if isinstance(raw_sigs, list):
-        out_sigs = [_clean_sig(x) for x in raw_sigs if _clean_sig(x)][:3]
+        out_sigs = [strip_list_prefix(x) for x in raw_sigs if strip_list_prefix(x)][:3]
     else:
         out_sigs = ws["drafts"]["card_spec"].get("watch_signals") or []
 
@@ -1453,7 +1520,18 @@ def polish_morning_viewpoint(payload: dict[str, Any]) -> dict[str, Any]:
         },
     }
     from .tiger_memory import phase_prompt
-    sys_prompt = phase_prompt(ws["today_date"], "morning") + "\n" + (
+    y_snap = ws.get("yesterday_snapshot") or {}
+    y_sh = next((x for x in (y_snap.get("indices") or []) if "上证" in str(x.get("name"))), {})
+    y_br = y_snap.get("breadth") or {}
+    y_tv = y_snap.get("total_turnover_yi")
+    y_prev_tv = y_snap.get("prev_turnover_yi")
+    m_ctx = {
+        "sh_pct": y_sh.get("pct"),
+        "up_count": y_br.get("up"),
+        "down_count": y_br.get("down"),
+        "turnover_diff_yi": (float(y_tv) - float(y_prev_tv)) if (y_tv is not None and y_prev_tv is not None) else None,
+    }
+    sys_prompt = phase_prompt(ws["today_date"], "morning", regime_hint=stage_verdict, market_context=m_ctx) + "\n" + (
         "你是一位实战派买方首席与私人银行投顾主编。请将投顾填写的盘前原始想法，润色补全为干脆、说人话、有明确主心骨且符合证券合规规范的【黄金三段式观点】。\n"
         "【硬性要求】：\n"
         "1. 忠实保留投顾原有的判断立场（若投顾只写了简短定调，请结合今日外盘与昨日快照补全核心变量与 2~3 条关键观察信号）；\n"
@@ -1468,7 +1546,7 @@ def polish_morning_viewpoint(payload: dict[str, Any]) -> dict[str, Any]:
             {"role": "user", "content": json.dumps(facts_ctx, ensure_ascii=False, indent=2)},
         ],
         scene="morning_client_brief",
-        temperature=0.2,
+        temperature=0.35,
     )
     cleaned = raw_text.strip()
     if "```" in cleaned:
@@ -1481,7 +1559,7 @@ def polish_morning_viewpoint(payload: dict[str, Any]) -> dict[str, Any]:
     out_vars = str(parsed.get("key_variables") or key_variables).strip()
     p_sigs = parsed.get("watch_signals")
     if isinstance(p_sigs, list):
-        out_sigs = [re.sub(r"^[\d①②③④•·.\s、]+", "", str(x).strip()).strip() for x in p_sigs if str(x or "").strip()][:3]
+        out_sigs = [strip_list_prefix(x) for x in p_sigs if strip_list_prefix(x)][:3]
     else:
         out_sigs = sig_list[:3]
 

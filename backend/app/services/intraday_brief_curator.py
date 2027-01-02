@@ -20,7 +20,7 @@ from sqlalchemy import desc, select
 
 from ..db import NewsItem, SessionLocal, get_setting, set_setting
 from . import cache, llm
-from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK
+from .anti_ai_slop import ANTI_AI_SLOP_PROMPT_BLOCK, strip_list_prefix
 from .market_calendar import is_trade_date
 from .utils import extract_json_safely
 
@@ -68,10 +68,15 @@ def _prev_trade_date(ref_date_str: str) -> str:
 
 
 def compute_intraday_window(curve_date: str, snapshot_time: str) -> tuple[str, str]:
-    """计算盘中快报严格时间门禁：[上一交易日 15:00:00 ~ {curve_date} {snapshot_time}:59]。"""
+    """计算盘中快报严格时间门禁。
+    - 开盘初段（< 09:45）：允许回看上一交易日 15:00 后盘后/隔夜催化，用于解释早盘跳空与开盘主线；
+    - 正常盘中（>= 09:45，尤其午盘）：硬锁定仅看当日 09:00:00 至当前时刻，严防昨日旧闻混入盘中拉升归因。
+    """
     hhmm = (snapshot_time or "15:00").strip()[:5]
     if not re.match(r"^\d{2}:\d{2}$", hhmm):
         hhmm = "15:00"
+    if hhmm >= "09:45":
+        return f"{curve_date} 09:00:00", f"{curve_date} {hhmm}:59"
     prev_td = _prev_trade_date(curve_date)
     return f"{prev_td} 15:00:00", f"{curve_date} {hhmm}:59"
 
@@ -232,6 +237,8 @@ def _collect_intraday_candidates(
                 "title": clean_sent,
                 "raw_body": _clean_prefix(raw_b or raw_t)[:260],
                 "sector_hit": bool(sector_hit),
+                "is_today": bool(is_today),
+                "freshness_tag": f"今日 {pt[11:16]}" if is_today else f"昨日/盘前 {pt[5:16]}",
             },
         ))
 
@@ -265,6 +272,7 @@ def _build_market_snapshot_context(
         "current_turnover_yi": vp.get("current_turnover_yi"),
         "est_full_day_yi": vp.get("est_full_day_yi"),
         "vol_diff_pct": vp.get("vol_diff_pct"),
+        "vol_diff_yi": vp.get("vol_diff_yi"),
         "volume_label": vp.get("label"),
         "scissors_pct": ss.get("scissors_pct"),
         "style_label": ss.get("label"),
@@ -294,19 +302,29 @@ def _ai_curate_single_pass(
     ]
 
     from .tiger_memory import phase_prompt
-    sys_prompt = phase_prompt(market_ctx["curve_date"], "intraday", at=market_ctx.get("snapshot_time")) + "\n" + (
+    sh_pct = next(
+        (x.get("pct") for x in (market_ctx.get("indices") or []) if "上证" in str(x.get("name"))),
+        None,
+    )
+    i_ctx = {
+        "sh_pct": sh_pct,
+        "up_count": market_ctx.get("up_count"),
+        "down_count": market_ctx.get("down_count"),
+        "turnover_diff_yi": market_ctx.get("vol_diff_yi"),
+    }
+    sys_prompt = phase_prompt(market_ctx["curve_date"], "intraday", at=market_ctx.get("snapshot_time"), market_context=i_ctx) + "\n" + (
         "你是 A 股【盘中快报总编兼风控定稿官】。请基于当前时刻真实盘面快照与候选电报，"
         f"一次性完成：1) 挑选最多 {limit} 条真正能解释今日 A 股大盘或领涨主线的核心催化；"
         "2) 校验定调徽章与四大指数正负方向及涨跌家数是否一致；"
-        "3) 写出态度鲜明、不说两头堵套话的盘中黄金三段式。\n"
+        "3) 写出说人话、有穿透力、绝不说正确废话的盘中黄金三段式。\n"
         "【硬性风控要求】：\n"
         "1. 时间与因果门禁：只能从给定候选电报中选取 `id`，必须与今日领涨主线或 A 股宏观流动性直接相关。若只有无关海外琐讯或广告，**必须输出空数组 `[]`**，绝不硬凑；\n"
         "2. 文本完整与合规：催化润色为客观完整的一句话（严禁 `...` 截断、严禁编造数据、游资黑话、个股代码、买卖指令或收益承诺）；\n"
         "3. 徽章一致性：若拟定徽章与指数正负方向矛盾（如指数多数收绿但个股普涨却写了“权重普涨”），请给出修正后的 `badge_text`（不超过14字）；\n"
-        "4. 黄金三段式：\n"
-        "   - `stage_verdict`（当前盘面定调）：1~2句（35~75字），明确钉死当前水温与基调；\n"
-        "   - `key_variables`（盘中核心变量）：1句（30~65字），点出量能预估、大小盘剪刀差或主线分化中的最大矛盾；\n"
-        "   - `watch_signals`（关键观察与应对路标）：数组（1~2条，每条28~58字，不带序号），只点明后半程/尾盘真正有博弈价值的量能/主线验证锚点与中性仓位纪律；单边普跌没行情的板块直接跳过，严禁机械写观察是否企稳或硬塞红利底仓；\n"
+        "4. 黄金三段式（像给熟悉客户发微信一样自然干脆）：\n"
+        "   - `stage_verdict`（核心判断）：1~2句（35~70字），直接点破盘面本质（谁在撑、谁在跌、体感为什么差），禁止照抄卡片里已有的全部涨跌数字当报菜名；\n"
+        "   - `key_variables`（逻辑与依据）：1~2句（30~65字），用大白话讲清『钱为什么这么走 / 核心矛盾在哪』（如放量普跌说明资金借护盘兑现高位筹码），严禁出现『大小盘剪刀差』『放量却没换来普涨承接』这类机械套话或同义反复；\n"
+        "   - `watch_signals`（接下来盯什么）：数组（1~2条，每条25~55字，不带序号，标点清晰、多板块用顿号隔开），只写后半程真正可核验的转折或扩散信号；**严禁把当前已经达到的数值写成未来阈值**（如当前跌停已25家绝不能写跌停超24家，当前已放量绝不能写成交仍跟不上），**严禁说教空话**（如严控仓位、不接飞刀、留足现金、等尾盘明朗）；\n"
         "   - `polished_headline`：18~32字标题，前半用真实异动，后半给出观点，不用第一人称。\n"
         + ANTI_AI_SLOP_PROMPT_BLOCK
         + "严格仅输出一个 JSON 对象，不要附加任何解释文字：\n"
@@ -331,7 +349,7 @@ def _ai_curate_single_pass(
                 },
             ],
             scene="intraday_catalyst_editor",
-            temperature=0.15,
+            temperature=0.35,
             max_tokens=900,
             expected_type=dict,
             read_timeout=28.0,
@@ -384,9 +402,9 @@ def _ai_curate_single_pass(
     k_vars = str(parsed.get("key_variables") or "").strip()
     raw_sigs = parsed.get("watch_signals")
     sigs = [
-        re.sub(r"^[\d①②③④•·.\s、]+", "", str(x).strip()).strip()
+        strip_list_prefix(x)
         for x in (raw_sigs if isinstance(raw_sigs, list) else [])
-        if str(x or "").strip()
+        if strip_list_prefix(x)
     ][:3]
     polished_headline = str(parsed.get("polished_headline") or "").strip()
 
@@ -446,15 +464,35 @@ def _execute_curate_pipeline(
         "ai_pending": False,
     }
 
-    # 仅在 AI 真正成功产出时写入 30 分钟缓存与持久化记录；失败则触发 120s 负缓存冷却，绝不毒化缓存也不重试风暴
+    # 仅在 AI 真正成功产出时写入 20 分钟缓存与持久化记录；失败则触发 120s 负缓存冷却，绝不毒化缓存也不重试风暴
     global _fail_cooldown_until
     if ai_ok:
         _fail_cooldown_until = 0.0
-        cache.set(cache_key, res, ttl=1800)
+        cache.set(cache_key, res, ttl=1200)
         set_setting(f"intraday_flash_last:{curve_date}", res)
     else:
         _fail_cooldown_until = time.monotonic() + _FAIL_COOLDOWN_SEC
     return res
+
+
+def _is_fresh_intraday_cache(last_valid: Any, snapshot_time: str, max_gap_min: int = 45) -> bool:
+    """校验盘中兜底缓存是否仍处于同一交易半场且未超时，防止早盘旧文案串入午后/尾盘卡片。"""
+    if not isinstance(last_valid, dict) or "catalysts" not in last_valid:
+        return False
+    saved_t = str(last_valid.get("snapshot_time") or "").strip()
+    cur_t = str(snapshot_time or "").strip()
+    def _to_min(s: str) -> int | None:
+        parts = s.split(":")
+        if len(parts) < 2 or not parts[0].isdigit() or not parts[1][:2].isdigit():
+            return None
+        return int(parts[0]) * 60 + int(parts[1][:2])
+    sm = _to_min(saved_t)
+    cm = _to_min(cur_t)
+    if sm is None or cm is None:
+        return False
+    if (sm < 12 * 60) != (cm < 12 * 60):
+        return False
+    return abs(cm - sm) <= max_gap_min
 
 
 def curate_intraday_flash_brief(
@@ -470,27 +508,34 @@ def curate_intraday_flash_brief(
     force: bool = False,
     allow_sync_ai: bool = True,
 ) -> dict[str, Any]:
-    """对外统一入口：按 30 分钟桶 + 主线 + 徽章 + 最新 P1 快讯 ID 稳定缓存，普通 P2 不击穿缓存、突发 P1 及时刷新。"""
+    """对外统一入口：按 20 分钟桶 + 沪指正负方向 + 徽章 + 最新 P1 快讯 ID 缓存，避免旧文案与实时 KPI 瓷砖打架。"""
     up_names = [str(x.get("name") or "") for x in (up_sectors or [])[:3] if x.get("name")]
     candidates, _max_id, window = _collect_intraday_candidates(curve_date, snapshot_time, up_names, max_pool=20)
     rule_badge = build_rule_verdict_badge(indices_bar, me, vp, ss)
 
-    hh = (snapshot_time or "15:00").split(":")[0].strip()
-    bucket_60m = f"{hh.zfill(2)}00" if hh.isdigit() else "1500"
-    # 稳定 60 分钟桶指纹：移除高频轮动的领涨第一板块，仅在盘面定调颜色切换或窗口内出现新 P1 重磅快讯时刷新归因
+    t_parts = (snapshot_time or "15:00").split(":")
+    hh = t_parts[0].strip().zfill(2) if t_parts and t_parts[0].strip().isdigit() else "15"
+    mm_val = int(t_parts[1].strip()[:2]) if len(t_parts) > 1 and t_parts[1].strip()[:2].isdigit() else 0
+    bucket_20m = f"{hh}{(mm_val // 20) * 20:02d}"
+    sh_pct_val = next(
+        (float(x.get("pct")) for x in (indices_bar or []) if "上证" in str(x.get("name")) and x.get("pct") is not None),
+        0.0,
+    )
+    sh_sign = "pos" if sh_pct_val > 0.02 else ("neg" if sh_pct_val < -0.02 else "flat")
     max_p1_id = max((int(c["id"]) for c in candidates if c.get("level") == "P1"), default=0)
-    cache_key = f"intraday:curated_flash:v8:{curve_date}:{bucket_60m}:{rule_badge['bg']}:p1_{max_p1_id}"
+    cache_key = f"intraday:curated_flash:v10:{curve_date}:{bucket_20m}:{rule_badge['bg']}:{sh_sign}:p1_{max_p1_id}"
     if not force:
         cached_res = cache.get(cache_key)
         if isinstance(cached_res, dict) and "catalysts" in cached_res and "verdict_badge" in cached_res:
             return cached_res
 
-    last_valid = get_setting(f"intraday_flash_last:{curve_date}")
+    raw_last = get_setting(f"intraday_flash_last:{curve_date}")
+    last_valid = raw_last if _is_fresh_intraday_cache(raw_last, snapshot_time, max_gap_min=45) else None
 
-    # 失败负缓存冷却期或当日自动配额已耗尽：直接返回最近一次健康快照，0 LLM 消耗
+    # 失败负缓存冷却期或当日自动配额已耗尽：仅在同半场且未超时时复用最近一次健康快照，0 LLM 消耗
     if not force:
         if time.monotonic() < _fail_cooldown_until:
-            if isinstance(last_valid, dict) and "catalysts" in last_valid:
+            if last_valid is not None:
                 return {**last_valid, "verdict_badge": rule_badge, "ai_pending": False}
             return {
                 "window": f"{window[0]} ~ {window[1]}",
@@ -500,7 +545,7 @@ def curate_intraday_flash_brief(
                 "ai_pending": False,
             }
         if not llm.check_scene_daily_quota("intraday_catalyst_editor", is_manual=False, consume=False):
-            if isinstance(last_valid, dict) and "catalysts" in last_valid:
+            if last_valid is not None:
                 return {**last_valid, "verdict_badge": rule_badge, "ai_pending": False}
             return {
                 "window": f"{window[0]} ~ {window[1]}",
@@ -540,7 +585,7 @@ def curate_intraday_flash_brief(
 
         threading.Thread(target=_bg, daemon=True).start()
 
-    if isinstance(last_valid, dict) and "catalysts" in last_valid:
+    if last_valid is not None:
         return {**last_valid, "verdict_badge": rule_badge, "ai_pending": True}
 
     return {
