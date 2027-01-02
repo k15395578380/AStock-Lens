@@ -102,13 +102,15 @@ def main() -> int:
     existing = _load_existing(out_path)
     payload = build_site_payload(existing)
 
-    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    raw_json = json.dumps(payload, ensure_ascii=False, indent=2)
+    out_path.write_text(raw_json + "\n", encoding="utf-8")
+    (out_path.parent / "latest.js").write_text(f"window.__SITE_DATA__ = {raw_json};\n", encoding="utf-8")
     ipo_cnt = len((payload.get("ipo_calendar") or {}).get("items") or [])
     etf_cnt = len((payload.get("etf_national_team") or {}).get("items") or [])
     print(f"已更新 {out_path}（交易日：{payload.get('trade_date')}，打新节点 {ipo_cnt} 项，宽基 ETF {etf_cnt} 只）")
 
     if args.push:
-        subprocess.run(["git", "add", "site/data/latest.json"], cwd=ROOT, check=True)
+        subprocess.run(["git", "add", "site/data/latest.json", "site/data/latest.js"], cwd=ROOT, check=True)
         diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=ROOT)
         if diff.returncode == 0:
             print("site/data/latest.json 无变化，无需推送。")

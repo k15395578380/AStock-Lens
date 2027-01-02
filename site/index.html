@@ -673,7 +673,7 @@
 
         <div class="calc-result">
           <div class="res-item">
-            <div class="res-label">第一份 · 逆回购净息（已扣万0.1佣金）</div>
+            <div class="res-label">第一份 · 逆回购净息（已扣 1 折佣金 1元/百万）</div>
             <div class="res-val num" id="resRepoNet">--</div>
           </div>
           <div class="res-item">
@@ -685,7 +685,7 @@
             <div class="res-val num blue" id="resTotalNet">--</div>
           </div>
         </div>
-        <p class="card-sub" style="margin-top: 10px;">注：测算按逆回购标准佣金 1 元/10 万、货基平价免佣估算；实际操作若货基买价偏高或账户未免佣，第二份收益会相应减少。</p>
+        <p class="card-sub" style="margin-top: 10px;">注：测算按逆回购 1 折佣金（1 元/百万元，即 0.0001%）、货基平价免佣估算；若账户未开通 1 折或货基未免佣/买价偏高，实际净收益会相应减少。</p>
       </div>
     </section>
 
@@ -871,6 +871,7 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+  <script src="data/latest.js"></script>
   <script>
     (function () {
       let PROFILE = {
@@ -885,7 +886,7 @@
         disclaimer: "本页面仅提供公开市场客观数据整理与现金管理工具测算，不构成任何证券投资建议、个股推荐或收益承诺。"
       };
 
-      let DATA = null;
+      let DATA = window.__SITE_DATA__ || null;
       let currentIpoCat = "all";
       let currentEtfGroup = "全部";
 
@@ -1035,7 +1036,7 @@
         const mmDays = Math.max(0, repoDays - 1);
 
         const repoGross = principal * repoRate * (repoDays / 365);
-        const repoFee = principal * 0.00001;
+        const repoFee = principal * 0.000001; // 1折佣金：1元/百万元
         const repoNet = Math.max(0, repoGross - repoFee);
         const mmNet = principal * mmRate * (mmDays / 365);
         const totalNet = repoNet + mmNet;
@@ -1244,14 +1245,16 @@
       }
 
       async function boot() {
-        try {
-          const [pRes, dRes] = await Promise.all([
-            fetch("data/profile.json?v=" + Date.now()),
-            fetch("data/latest.json?v=" + Date.now())
-          ]);
-          if (pRes.ok) PROFILE = Object.assign(PROFILE, await pRes.json());
-          if (dRes.ok) DATA = await dRes.json();
-        } catch (e) {}
+        if (window.location.protocol !== "file:") {
+          try {
+            const [pRes, dRes] = await Promise.all([
+              fetch("data/profile.json?v=" + Date.now()),
+              fetch("data/latest.json?v=" + Date.now())
+            ]);
+            if (pRes.ok) PROFILE = Object.assign(PROFILE, await pRes.json());
+            if (dRes.ok) DATA = await dRes.json();
+          } catch (e) {}
+        }
 
         renderProfile();
         if (DATA) {
