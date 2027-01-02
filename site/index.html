@@ -290,6 +290,10 @@
       outline: none;
     }
     .price-guard-input-row input:focus { border-color: var(--accent-blue); box-shadow: 0 0 0 3px rgba(0, 102, 204, 0.12); }
+    .meter-wrap { margin: 12px 0 10px; }
+    .meter-labels { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-tertiary); margin-bottom: 5px; }
+    .meter-track { position: relative; height: 10px; border-radius: 999px; background: linear-gradient(90deg, #DCFCE7 0%, #BBF7D0 40%, #FEF3C7 70%, #FECACA 100%); overflow: hidden; border: 1px solid rgba(15, 23, 42, 0.08); }
+    .meter-fill { height: 100%; border-radius: 999px; transition: width 0.2s ease, background 0.2s ease; }
 
     .agenda-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px; }
     .agenda-card {
@@ -580,10 +584,10 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">闲钱收益测算 + 次日「华宝添益 511990」买价红线</h2>
-            <p class="card-sub" id="repoHistoryRange">按 1 折佣金（1 元/百万元）代码实算 · 历史区间参考不作利率预测</p>
+            <h2 class="card-title">闲钱收益测算 + 次日「华宝添益 511990」防买贵直查</h2>
+            <p class="card-sub" id="repoHistoryRange">按 1 折佣金（1 元/百万元）实算 · 顶部与下方联动扣除真实买卖价差，全屏统一口径</p>
           </div>
-          <span class="badge badge-blue">1 折佣金 · 现价直查</span>
+          <span class="badge badge-blue">1 折佣金 · 实盘价差联动</span>
         </div>
 
         <div class="quick-pills" aria-label="快捷资金与节点预设">
@@ -604,16 +608,57 @@
           </div>
           <div class="field">
             <label for="calcRepoRate">逆回购参考年化（%）</label>
-            <input id="calcRepoRate" type="number" inputmode="decimal" value="2.50" min="0" step="0.1" />
+            <input id="calcRepoRate" type="number" inputmode="decimal" value="2.00" min="0" step="0.1" />
           </div>
           <div class="field">
             <label for="calcRepoDays">享息天数（天）</label>
             <input id="calcRepoDays" type="number" inputmode="numeric" value="11" min="1" max="30" step="1" />
           </div>
           <div class="field">
-            <label for="calcMmRate">货基参考年化（%）</label>
-            <input id="calcMmRate" type="number" inputmode="decimal" value="1.50" min="0" step="0.05" />
+            <label for="calcMmRate">511990 自身 7 日年化（%）</label>
+            <input id="calcMmRate" type="number" inputmode="decimal" value="1.05" min="0" step="0.05" />
           </div>
+        </div>
+
+        <div class="price-guard-box" style="margin-top:0;margin-bottom:14px;">
+          <div class="price-guard-top">
+            <div>
+              <strong style="font-size:14.5px;">次日早盘：直接填软件看到的 511990 盘口现价</strong>
+              <div style="font-size:12.5px;color:var(--text-tertiary);margin-top:2px;">
+                本次保本买价红线：<strong class="blue num" id="mmCeilingPrice">100.032 元</strong> · 提示：请看 511990 自身 7 日年化，勿用场外货基代替
+              </div>
+            </div>
+            <div class="price-guard-input-row">
+              <label for="live511990Price" style="font-size:12.5px;color:var(--text-secondary);">盘口现价（元）：</label>
+              <input id="live511990Price" type="number" inputmode="decimal" value="100.005" min="99" max="102" step="0.001" />
+            </div>
+          </div>
+
+          <div class="quick-pills" style="margin-bottom:8px;">
+            <span style="font-size:12px;color:var(--text-tertiary);">模拟盘口：</span>
+            <button class="pill-btn" type="button" data-live-px="99.998">99.998（折价）</button>
+            <button class="pill-btn active" type="button" data-live-px="100.005">100.005（微溢）</button>
+            <button class="pill-btn" type="button" data-live-px="100.018">100.018（偏贵）</button>
+            <button class="pill-btn" type="button" data-live-px="100.035">100.035（亏本）</button>
+          </div>
+
+          <div class="quick-pills" style="margin-bottom:4px;">
+            <span style="font-size:12px;color:var(--text-tertiary);">节后卖出方式：</span>
+            <button class="pill-btn active" type="button" data-sell-px="100.000">挂 100.000 等成交 / 赎回（无折价）</button>
+            <button class="pill-btn" type="button" data-sell-px="99.995">节后早盘急卖（按 99.995 折价计）</button>
+          </div>
+
+          <div class="meter-wrap">
+            <div class="meter-labels num">
+              <span id="meterLeftLbl">买卖价差吞噬：15.8%</span>
+              <span id="meterRightLbl">保住货基收益：84.2%</span>
+            </div>
+            <div class="meter-track">
+              <div class="meter-fill" id="meterFill" style="width:16%;background:#157F3C;"></div>
+            </div>
+          </div>
+
+          <div class="callout callout-green" id="mmLiveVerdict" style="margin-bottom:0;"></div>
         </div>
 
         <div class="calc-result">
@@ -622,29 +667,13 @@
             <div class="res-val num" id="resRepoNet">--</div>
           </div>
           <div class="res-item">
-            <div class="res-label">次日顺手买货基多赚（<span id="resMmDaysLbl">11</span>天）</div>
+            <div class="res-label">双吃 511990 扣价差后实得（<span id="resMmDaysLbl">11</span>天）</div>
             <div class="res-val num up" id="resMmNet">--</div>
           </div>
           <div class="res-item">
-            <div class="res-label">一鱼双吃合计到手</div>
+            <div class="res-label" id="resTotalLbl">一鱼双吃实际合计到手</div>
             <div class="res-val num blue" id="resTotalNet">--</div>
           </div>
-        </div>
-
-        <div class="price-guard-box">
-          <div class="price-guard-top">
-            <div>
-              <strong style="font-size:14.5px;">次日早盘防买贵速查（直接填交易软件看到的 511990 现价）</strong>
-              <div style="font-size:12.5px;color:var(--text-tertiary);margin-top:2px;">
-                本次双吃保本买价红线：<strong class="blue num" id="mmCeilingPrice">100.045 元</strong>（高于此价买会反亏，直接放弃双吃）
-              </div>
-            </div>
-            <div class="price-guard-input-row">
-              <label for="live511990Price" style="font-size:12.5px;color:var(--text-secondary);">盘口现价（元）：</label>
-              <input id="live511990Price" type="number" inputmode="decimal" value="100.000" min="99" max="102" step="0.005" />
-            </div>
-          </div>
-          <div class="callout callout-green" id="mmLiveVerdict" style="margin-bottom:0;"></div>
         </div>
 
         <div class="hook-bar">
@@ -1199,6 +1228,8 @@
         $("repoHistoryRange").textContent = (cal.history_rate_range || "") + " · 按 1 折佣金（1 元/百万元）实算";
       }
 
+      let currentSellPx = 100.000;
+
       function updateRepoCalc() {
         const amtWan = Math.max(0, parseFloat($("calcAmt").value) || 0);
         const principal = amtWan * 10000;
@@ -1213,31 +1244,85 @@
         const repoNet = Math.max(0, principal * repoRate * (repoDays / 365) - repoFee);
 
         const mmGross = principal * mmRate * (mmDays / 365);
-        const premPer100 = Math.max(0, livePrice - 100);
-        const premCost = (principal / 100) * premPer100;
-        const mmNet = mmGross - premCost;
-        const ceilingPrice = 100 + 100 * mmRate * (mmDays / 365);
+        const spreadPer100 = livePrice - currentSellPx; // 正值=买卖价差损耗，负值=折价多赚
+        const spreadCost = (principal / 100) * spreadPer100;
+        const mmNet = mmGross - spreadCost;
+        const ceilingPrice = currentSellPx + 100 * mmRate * (mmDays / 365);
 
+        const eatenPct = mmGross > 0 ? (spreadCost / mmGross) * 100 : (spreadCost > 0 ? 100 : 0);
+        const keptPct = Math.max(0, 100 - Math.max(0, eatenPct));
+        const meterWidth = Math.max(0, Math.min(100, eatenPct));
+
+        $("mmCeilingPrice").textContent = ceilingPrice.toFixed(3) + " 元";
         $("resRepoDaysLbl").textContent = String(repoDays);
         $("resMmDaysLbl").textContent = String(mmDays);
         $("resRepoNet").textContent = "¥" + repoNet.toFixed(2);
-        $("resMmNet").textContent = "+¥" + mmGross.toFixed(2);
-        $("resTotalNet").textContent = "¥" + (repoNet + mmGross).toFixed(2);
-        $("mmCeilingPrice").textContent = ceilingPrice.toFixed(3) + " 元";
+
+        const sellNote = currentSellPx < 100
+          ? `（已按节后早盘急卖 ${currentSellPx.toFixed(3)} 折价计入价差）`
+          : `（假设节后按 100.000 卖出或赎回；若节后早盘急卖遇 99.995 折价会再少赚 ¥${Math.round(principal / 100 * 0.005)}）`;
+
+        const fillEl = $("meterFill");
+        if (eatenPct <= 0) {
+          $("meterLeftLbl").textContent = `无价差损耗${spreadCost < 0 ? `（折价倒赚 ¥${Math.abs(spreadCost).toFixed(2)}）` : ""}`;
+          $("meterRightLbl").textContent = "保住 100% 货基收益";
+          fillEl.style.width = "4%";
+          fillEl.style.background = "#157F3C";
+        } else {
+          $("meterLeftLbl").textContent = `买卖价差吞噬：${Math.min(999, eatenPct).toFixed(1)}%（损耗 ¥${spreadCost.toFixed(2)}）`;
+          $("meterRightLbl").textContent = `保住货基收益：${keptPct.toFixed(1)}%`;
+          fillEl.style.width = meterWidth.toFixed(1) + "%";
+          fillEl.style.background = eatenPct < 40 ? "#157F3C" : (eatenPct < 85 ? "#D97706" : "#C81E1E");
+        }
 
         const vBox = $("mmLiveVerdict");
-        if (livePrice >= ceilingPrice) {
+        if (mmNet <= 0 || eatenPct >= 85) {
+          // 红灯：直接建议放弃双吃，下方合计只显示逆回购
+          $("resMmNet").textContent = mmNet <= 0 ? ("-¥" + Math.abs(mmNet).toFixed(2)) : ("+¥" + mmNet.toFixed(2));
+          $("resMmNet").className = "res-val num " + (mmNet <= 0 ? "down" : "");
+          $("resTotalLbl").textContent = "建议放弃双吃 · 仅拿逆回购到手";
+          $("resTotalNet").textContent = "¥" + repoNet.toFixed(2);
           vBox.className = "callout callout-red";
-          vBox.innerHTML = `<strong>不要买！盘口 ${livePrice.toFixed(3)} 元已经太贵了：</strong>买贵多花 ¥${premCost.toFixed(2)}，已经超过 ${mmDays} 天货基收益（¥${mmGross.toFixed(2)}），买进去反亏 ¥${Math.abs(mmNet).toFixed(2)}。<strong>果断放弃双吃，只拿第一份逆回购净息 ¥${repoNet.toFixed(2)}！</strong>`;
-        } else if (livePrice > 100) {
+          vBox.innerHTML = mmNet <= 0
+            ? `<strong>不要买！盘口 ${livePrice.toFixed(3)} 元已经亏本：</strong>买卖价差损耗 ¥${spreadCost.toFixed(2)} 已超过 ${mmDays} 天货基收益（¥${mmGross.toFixed(2)}），买进去反亏 ¥${Math.abs(mmNet).toFixed(2)}。<strong>果断放弃双吃，只拿逆回购 ¥${repoNet.toFixed(2)}！</strong>`
+            : `<strong>不建议买！溢价已吃掉 ${eatenPct.toFixed(0)}% 收益：</strong>折腾一圈仅剩 ¥${mmNet.toFixed(2)}，还要承担节后折价风险，建议放弃双吃、只拿逆回购 ¥${repoNet.toFixed(2)}。`;
+        } else if (eatenPct >= 40) {
+          // 黄灯：偏贵
+          $("resMmNet").textContent = "+¥" + mmNet.toFixed(2);
+          $("resMmNet").className = "res-val num up";
+          $("resTotalLbl").textContent = "一鱼双吃实际合计到手";
+          $("resTotalNet").textContent = "¥" + (repoNet + mmNet).toFixed(2);
           vBox.className = "callout callout-amber";
-          vBox.innerHTML = `<strong>可以买（但已接近上限）：</strong>按现价 ${livePrice.toFixed(3)} 元买入，扣掉买贵成本 ¥${premCost.toFixed(2)} 后，仍能净多赚 <strong>+¥${mmNet.toFixed(2)}</strong>（双吃合计到手 <strong>¥${(repoNet + mmNet).toFixed(2)}</strong>）。若盘中继续涨破 ${ceilingPrice.toFixed(3)} 元就别追。`;
+          vBox.innerHTML = `<strong>溢价偏高（已吃掉 ${eatenPct.toFixed(0)}% 收益）：</strong>现价 ${livePrice.toFixed(3)} 元买入，扣掉价差 ¥${spreadCost.toFixed(2)} 后仅剩 <strong>+¥${mmNet.toFixed(2)}</strong>。若不急着用钱可等盘中回落再买，涨破 ${ceilingPrice.toFixed(3)} 元千万别追。${sellNote}`;
         } else {
-          const discGain = (principal / 100) * Math.max(0, 100 - livePrice);
+          // 绿灯：划算可买（含平价/折价/轻度溢价<40%）
+          $("resMmNet").textContent = "+¥" + mmNet.toFixed(2);
+          $("resMmNet").className = "res-val num up";
+          $("resTotalLbl").textContent = "一鱼双吃实际合计到手";
+          $("resTotalNet").textContent = "¥" + (repoNet + mmNet).toFixed(2);
           vBox.className = "callout callout-green";
-          vBox.innerHTML = `<strong>非常划算，放心双吃！</strong>按现价 ${livePrice.toFixed(3)} 元买入无溢价损耗${discGain > 0 ? `（还额外折价赚 ¥${discGain.toFixed(2)}）` : ""}，${mmDays} 天稳稳多赚 <strong>+¥${(mmGross + discGain).toFixed(2)}</strong>，双吃合计到手 <strong>¥${(repoNet + mmGross + discGain).toFixed(2)}</strong>。`;
+          vBox.innerHTML = spreadCost <= 0
+            ? `<strong>非常划算，放心双吃！</strong>现价 ${livePrice.toFixed(3)} 元无溢价损耗${spreadCost < 0 ? `（折价还多赚 ¥${Math.abs(spreadCost).toFixed(2)}）` : ""}，实得货基增厚 <strong>+¥${mmNet.toFixed(2)}</strong>，双吃合计到手 <strong>¥${(repoNet + mmNet).toFixed(2)}</strong>。${sellNote}`
+            : `<strong>划算可买（保住 ${keptPct.toFixed(0)}% 收益）：</strong>现价 ${livePrice.toFixed(3)} 元仅轻微溢价（损耗 ¥${spreadCost.toFixed(2)}），离保本红线 ${ceilingPrice.toFixed(3)} 元还有 ${(ceilingPrice - livePrice).toFixed(3)} 元安全空间，实得货基增厚 <strong>+¥${mmNet.toFixed(2)}</strong>。${sellNote}`;
         }
       }
+
+      document.querySelectorAll("[data-live-px]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("[data-live-px]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          $("live511990Price").value = btn.dataset.livePx;
+          updateRepoCalc();
+        });
+      });
+      document.querySelectorAll("[data-sell-px]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("[data-sell-px]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          currentSellPx = parseFloat(btn.dataset.sellPx) || 100.0;
+          updateRepoCalc();
+        });
+      });
 
       ["calcAmt", "calcRepoRate", "calcRepoDays", "calcMmRate", "live511990Price"].forEach((id) => $(id).addEventListener("input", updateRepoCalc));
       document.querySelectorAll("[data-amt]").forEach((btn) => {
@@ -1448,7 +1533,7 @@
         const benchStressPct = b.eq * (-0.20) + b.bd * 0.02 + b.gd * 0.08 + b.cs * 0.015;
 
         // 现金闲置效率损耗：按活期 0.2% vs 逆回购/货基滚动 2.0%（利差 1.8%）估算
-        const cashDragYuan = Math.round(cs * 10000 * 0.018);
+        const cashDragYuan = Math.round(cs * 10000 * 0.015);
 
         // 对冲缓冲垫：固收+黄金+现金
         const defensePct = pBd + pGd + pCs;
@@ -1465,7 +1550,7 @@
             <div class="kpi-sub">其中黄金低相关对冲占 ${pGd.toFixed(1)}%（${gd.toFixed(0)} 万）</div>
           </div>
           <div class="kpi-box">
-            <div class="kpi-label">现金躺平年机会成本（按 1.8% 利差估）</div>
+            <div class="kpi-label">现金躺平年机会成本（按 1.5% 利差估）</div>
             <div class="kpi-val num blue">约 ¥${cashDragYuan.toLocaleString("zh-CN")}/年</div>
             <div class="kpi-sub">${cs.toFixed(0)} 万若仅留活期 vs 滚动逆回购/货基的年化差额</div>
           </div>
