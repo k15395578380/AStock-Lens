@@ -1,10 +1,17 @@
 {
   "brand_name": "dakang",
-  "brand_tag": "私享投研与现金效率站",
-  "advisor_title": "高净值资产配置与现金管理服务",
-  "wechat_id": "",
-  "qr_image": "assets/wecom-qr.png",
+  "brand_tag": "现金效率与机构筹码工具",
+  "advisor_name": "大康",
+  "advisor_title": "高净值现金管理与资产配置服务",
+  "wechat_id": "Dakang_0",
+  "wechat_label": "个人微信",
+  "qr_image": "assets/wechat-qr.png",
   "wechat_channel_name": "东八区手记",
-  "service_hours": "交易日 08:30 – 17:30 · 企微 1 对 1 响应",
-  "disclaimer": "本页面仅提供公开市场客观数据整理与现金管理工具测算，不构成任何证券投资建议、个股推荐或收益承诺。市场有风险，投资需谨慎。"
+  "service_hours": "交易日 08:30 – 17:30 · 微信 1 对 1 沟通",
+  "service_topics": [
+    "逆回购与场内货基费率核实",
+    "北交所新规前资金效率测算",
+    "宽基 ETF 与机构筹码跟踪"
+  ],
+  "disclaimer": "本页面仅提供公开市场客观数据整理与现金管理工具测算，不构成任何证券投资建议、个股推荐或收益承诺。债券通用质押式回购逆回购（原俗称“国债逆回购”）存在流动性、利率波动、操作及对手方等市场风险；ETF 申赎及机构持仓代理指标均基于公开信息估算，不代表官方实时动向。市场有风险，投资需谨慎。"
 }

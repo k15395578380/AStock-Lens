@@ -1,24 +1,13 @@
-# dakang 高净值工具站（Cloudflare Pages 零成本部署）
+# dakang 现金效率与机构筹码工具站（Cloudflare Pages 静态站）
 
-本目录为纯静态站点，无需构建工具、无需服务器、零月费。
+纯静态前端工具站（Apple 浅色极简风格、适配微信内置浏览器），聚焦三大高频客观工具：
 
-## 3 步上线（Cloudflare Pages + 你的免费域名）
+1. **逆回购 · 一鱼双吃**（2026-04-30 合规双轨命名 `通用回购逆回购（原俗称：国债逆回购）`、2027 全年法定节假日 T-2 安排、大白话 3 步双吃指南与 4 格清爽收益测算器）
+2. **打新日历**（2027 年 1 月近期申购与缴款节点、2026-12-31 北交所市值配售征求意见稿预警、A股/北交所/可转债三轨资金规则速查）
+3. **宽基 ETF · 国家队透视**（同一模块打通：六大宽基分组单日/5日/20日净申赎 + 2025 年报国家队实名持仓 + 数学下限核验 + 19 只核心宽基逐只明细与国家队占比）
 
-1. 登录 Cloudflare Dashboard → 左侧 **Workers & Pages** → **Create** → **Pages** → **Connect to Git**，选择 `AStock-Lens` 仓库。
-2. 构建配置：
-   - **Production branch**：`feat/dakang-freeform-card`（或合并后的 `main`）
-   - **Framework preset**：`None`
-   - **Build command**：留空
-   - **Build output directory**：`site`
-3. 点 **Save and Deploy**（约 20 秒上线），随后在 **Custom domains** 里填入你的免费域名，因为域名已在 Cloudflare 托管，会自动配置 CNAME 与 HTTPS。
+## 配置与替换说明
 
-## 换上你自己的企微二维码与微信号
-
-1. 把企微二维码图片保存为 `site/assets/wecom-qr.png`。
-2. 编辑 `site/data/profile.json`，把 `wechat_id` 改成你的企微号或微信号。
-
-## 每日从 AStock Lens 一键同步最新硬数据并发布
-
-```bash
-./.venv/bin/python scripts/publish_site.py --push
-```
+- **个人微信**：`site/data/profile.json` 已配置为 `Dakang_0`。
+- **微信二维码（可选）**：放至 `site/assets/wechat-qr.png` 自动显示；未放时自动隐藏。
+- **每日盘后同步**：运行 `python3 scripts/publish_site.py --push` 同步最新客观硬数据并推送至 GitHub 触发 Cloudflare Pages 自动部署。

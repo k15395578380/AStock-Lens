@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""将 AStock Lens 最新客观硬数据同步导出至 site/data/latest.json，可选直接提交并推送到 GitHub 触发 Cloudflare Pages 更新。
+"""将 AStock Lens 最新公开硬数据同步至 site/data/latest.json，可选直接提交并推送到 GitHub 触发 Cloudflare Pages 更新。
 
-物理隔离原则：仅导出公开市场客观指数、量能、涨跌广度、板块涨跌及打新日历节点，绝不导出个人持仓、备注或 AI 主观文案。
+物理隔离原则：
+- 仅同步公开市场客观数据（指数、打新日历、宽基 ETF 份额与收盘估算），绝不导出个人持仓、备注或 AI 主观文案。
+- 保留 2027 逆回购官方节点表、北交所新规预警、国家队 2025 年报实名基准与数学下限核验结构。
 """
 from __future__ import annotations
 
@@ -20,9 +22,23 @@ from app.services.market_calendar import latest_trade_date  # noqa: E402
 from app.services.review_service import build_market_review_data  # noqa: E402
 
 
-def build_site_payload() -> dict:
+def _load_existing(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def build_site_payload(existing: dict) -> dict:
     td = latest_trade_date(require_closed=False)
-    rev = build_market_review_data(td, force=False) or {}
+    rev = {}
+    try:
+        rev = build_market_review_data(td, force=False) or {}
+    except Exception:
+        rev = {}
+
     ipo = {}
     try:
         ipo = get_today_ipo_banner() or {}
@@ -38,65 +54,58 @@ def build_site_payload() -> dict:
         for x in (rev.get("indices") or [])[:6]
         if x.get("name")
     ]
-    breadth_raw = rev.get("breadth") or {}
-    breadth = {
-        "up": breadth_raw.get("up"),
-        "down": breadth_raw.get("down"),
-        "limit_up": breadth_raw.get("limit_up"),
-        "limit_down": breadth_raw.get("limit_down"),
-        "median_pct": breadth_raw.get("median_pct"),
-    }
-    top_sectors = [
-        {"name": str(x.get("name") or ""), "pct": x.get("pct")}
-        for x in (rev.get("industry_top") or [])[:4]
-        if x.get("name")
-    ]
-    bottom_sectors = [
-        {"name": str(x.get("name") or ""), "pct": x.get("pct")}
-        for x in (rev.get("industry_bottom") or [])[:4]
-        if x.get("name")
-    ]
-    ipo_nodes = [
-        {
-            "time_window": str(it.get("time_window") or "今日"),
-            "tag": str(it.get("tag") or "打新"),
-            "title": f"{it.get('name') or ''}({it.get('code') or ''})" if it.get("code") else str(it.get("name") or ""),
-            "detail": str(it.get("detail") or ""),
-        }
-        for it in (ipo.get("items") or [])[:6]
-        if it.get("name")
-    ]
 
-    return {
-        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "trade_date": str(rev.get("date") or td),
-        "phase": "review",
-        "phase_label": "最新收盘硬数据",
-        "turnover_yi": rev.get("total_turnover_yi"),
-        "turnover_diff_yi": rev.get("turnover_diff_yi"),
-        "indices": indices,
-        "breadth": breadth,
-        "top_sectors": top_sectors,
-        "bottom_sectors": bottom_sectors,
-        "ipo_nodes": ipo_nodes,
-    }
+    ipo_items = []
+    for it in (ipo.get("items") or [])[:12]:
+        if not it.get("name"):
+            continue
+        tag = str(it.get("tag") or "打新")
+        category = "cb" if ("转债" in tag or "债" in str(it.get("name"))) else (
+            "bse" if ("北交" in tag or "北证" in tag or str(it.get("code") or "").startswith(("8", "9", "4"))) else "ashare"
+        )
+        ipo_items.append({
+            "category": category,
+            "time_window": str(it.get("time_window") or "今日"),
+            "tag": tag,
+            "code": str(it.get("code") or ""),
+            "name": str(it.get("name") or ""),
+            "detail": str(it.get("detail") or ""),
+        })
+
+    payload = dict(existing) if existing else {}
+    payload["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    if rev.get("date") or td:
+        payload["trade_date"] = str(rev.get("date") or td)
+
+    if indices:
+        payload["data_note"] = f"已同步 {payload['trade_date']} 公开市场收盘数据；宽基 ETF 份额按交易所 T+1 披露口径更新"
+        payload["market_snapshot"] = {
+            "turnover_yi": rev.get("total_turnover_yi"),
+            "turnover_diff_yi": rev.get("turnover_diff_yi"),
+            "indices": indices,
+        }
+
+    ipo_cal = dict(payload.get("ipo_calendar") or {})
+    ipo_cal["items"] = ipo_items
+    payload["ipo_calendar"] = ipo_cal
+    return payload
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="导出 AStock Lens 客观硬数据到高净值静态站点")
+    parser = argparse.ArgumentParser(description="导出 AStock Lens 公开硬数据到高净值工具站")
     parser.add_argument("--push", action="store_true", help="自动 git commit 并 push 触发 Cloudflare Pages 更新")
     parser.add_argument("--branch", default="feat/dakang-freeform-card", help="推送目标远程分支")
     args = parser.parse_args()
 
     out_path = ROOT / "site" / "data" / "latest.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = build_site_payload()
-    if not payload["indices"] and out_path.exists():
-        print("未拉到有效指数数据，保留现有 site/data/latest.json 不覆盖。")
-        return 1
+    existing = _load_existing(out_path)
+    payload = build_site_payload(existing)
 
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"已更新 {out_path}（交易日：{payload['trade_date']}，指数 {len(payload['indices'])} 项，打新节点 {len(payload['ipo_nodes'])} 项）")
+    ipo_cnt = len((payload.get("ipo_calendar") or {}).get("items") or [])
+    etf_cnt = len((payload.get("etf_national_team") or {}).get("items") or [])
+    print(f"已更新 {out_path}（交易日：{payload.get('trade_date')}，打新节点 {ipo_cnt} 项，宽基 ETF {etf_cnt} 只）")
 
     if args.push:
         subprocess.run(["git", "add", "site/data/latest.json"], cwd=ROOT, check=True)
@@ -104,7 +113,7 @@ def main() -> int:
         if diff.returncode == 0:
             print("site/data/latest.json 无变化，无需推送。")
             return 0
-        msg = f"data(site): 更新 {payload['trade_date']} 盘面硬数据与资金节点"
+        msg = f"data(site): 更新 {payload.get('trade_date')} 客观数据与打新节点"
         subprocess.run(["git", "commit", "-m", msg], cwd=ROOT, check=True)
         subprocess.run(["git", "push", "origin", f"HEAD:refs/heads/{args.branch}"], cwd=ROOT, check=True)
         print(f"已推送到 origin/{args.branch}，Cloudflare Pages 将自动更新。")
