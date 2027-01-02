@@ -6,6 +6,7 @@ import {exportCardElementToPng,printCardElement} from '../utils/cardExport';
 import {checkHeadlineCompliance,scanComplianceWords} from '../utils/complianceGuard';
 import {recordOpsAction} from '../utils/dailyOpsStore';
 import {ConversionToolkit} from './ConversionToolkit';
+import {PureDataCardBody} from './PureDataCardBody';
 import {Draft,Phase,marketFacts,richFactsContext,compose,limits,phases} from './dakangDraft';
 
 type Props={phase:Phase;day:string;at?:string;id:string;data:any;title:string;view:string;
@@ -350,7 +351,9 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
           </div>
           <div style={{display:'flex',alignItems:'center',gap:6}}>
             <span style={{fontSize:11,fontWeight:700,color:pal.pillText,backgroundColor:pal.pillBg,
-              padding:'2px 8px',borderRadius:999,letterSpacing:'0.03em'}}>{phaseLabel}</span>
+              padding:'2px 8px',borderRadius:999,letterSpacing:'0.03em'}}>
+              {isPureDataCard?(phase==='morning'?'盘前数据':phase==='intraday'?'盘中数据':'收盘数据'):phaseLabel}
+            </span>
             {meta&&<span style={{fontSize:11.5,color:pal.muted,fontVariantNumeric:'tabular-nums'}}>{meta}</span>}
           </div>
         </header>
@@ -359,41 +362,47 @@ function Edition({phase,day,at='',id,data,title,view,reason,watch,footer,childre
           {titleParts.map((part,i)=><React.Fragment key={i}>{i>0&&<br/>}{part}{i<titleParts.length-1?'，':''}</React.Fragment>)}
         </h2>
 
-        {!!parsedFacts.length&&<div style={{
-          display:'grid',
-          gridTemplateColumns:`repeat(${Math.max(1,gridCols)}, minmax(0, 1fr))`,
-          gap:8,
-          margin:'12px 0 14px',
-        }}>
-          {parsedFacts.map((item,i)=><div key={i} style={{
-            backgroundColor:pal.tileBg,
-            border:`1px solid ${pal.tileBorder}`,
-            borderRadius:8,
-            padding:'7px 9px',
-            minWidth:0,
-          }}>
-            {item.label&&<div style={{fontSize:11,color:pal.muted,lineHeight:1.3,marginBottom:2,
-              overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{item.label}</div>}
-            <div style={{
-              fontSize:13.5,
-              fontWeight:700,
-              lineHeight:1.3,
-              fontVariantNumeric:'tabular-nums',
-              color:item.tone==='up'?pal.up:item.tone==='down'?pal.down:pal.neutral,
-            }}>{item.value}</div>
-          </div>)}
-        </div>}
+        {isPureDataCard && data ? (
+          <PureDataCardBody phase={phase} data={data} pal={pal}/>
+        ) : (
+          <>
+            {!!parsedFacts.length&&<div style={{
+              display:'grid',
+              gridTemplateColumns:`repeat(${Math.max(1,gridCols)}, minmax(0, 1fr))`,
+              gap:8,
+              margin:'12px 0 14px',
+            }}>
+              {parsedFacts.map((item,i)=><div key={i} style={{
+                backgroundColor:pal.tileBg,
+                border:`1px solid ${pal.tileBorder}`,
+                borderRadius:8,
+                padding:'7px 9px',
+                minWidth:0,
+              }}>
+                {item.label&&<div style={{fontSize:11,color:pal.muted,lineHeight:1.3,marginBottom:2,
+                  overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{item.label}</div>}
+                <div style={{
+                  fontSize:13.5,
+                  fontWeight:700,
+                  lineHeight:1.3,
+                  fontVariantNumeric:'tabular-nums',
+                  color:item.tone==='up'?pal.up:item.tone==='down'?pal.down:pal.neutral,
+                }}>{item.value}</div>
+              </div>)}
+            </div>}
 
-        {!!freeformNote&&<div style={{
-          backgroundColor:pal.leadBg,
-          borderLeft:`3.5px solid ${pal.gold}`,
-          borderRadius:8,
-          padding:'13px 15px',
-          margin:'12px 0 4px',
-        }}>
-          <div style={{fontSize:11,fontWeight:700,color:pal.accent,letterSpacing:'0.08em',marginBottom:6}}>大康手记</div>
-          <div style={{fontSize:15,fontWeight:500,lineHeight:1.78,color:pal.titleColor,whiteSpace:'pre-line'}}>{freeformNote}</div>
-        </div>}
+            {!!freeformNote&&<div style={{
+              backgroundColor:pal.leadBg,
+              borderLeft:`3.5px solid ${pal.gold}`,
+              borderRadius:8,
+              padding:'13px 15px',
+              margin:'12px 0 4px',
+            }}>
+              <div style={{fontSize:11,fontWeight:700,color:pal.accent,letterSpacing:'0.08em',marginBottom:6}}>大康手记</div>
+              <div style={{fontSize:15,fontWeight:500,lineHeight:1.78,color:pal.titleColor,whiteSpace:'pre-line'}}>{freeformNote}</div>
+            </div>}
+          </>
+        )}
 
         <footer style={{
           fontSize:11,
