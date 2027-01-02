@@ -305,7 +305,18 @@
     .light-card.fail .light-dot { background: var(--market-up); }
     .light-title { font-size: 13.5px; font-weight: 650; }
     .light-val { font-size: 12.5px; font-weight: 600; }
-    .light-desc { font-size: 12px; color: var(--text-secondary); margin: 0; }
+    .light-math {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.55;
+      background: rgba(255, 255, 255, 0.78);
+      border: 1px solid rgba(15, 23, 42, 0.08);
+      border-radius: 8px;
+      padding: 7px 9px;
+      margin: 8px 0 6px;
+      color: var(--text-primary);
+    }
+    .light-desc { font-size: 12px; color: var(--text-secondary); margin: 0; line-height: 1.5; }
 
     .csv-drop {
       display: flex;
@@ -565,6 +576,7 @@
         </div>
         <div id="ipoListWrap"></div>
         <div class="source-line">规矩说明：发行价、市盈率、顶格市值凡尚未由交易所正式披露的，一律明标「未取得」，绝不使用预估值替代；本表仅作节点提醒，不构成申购建议，不代客操作。</div>
+        <div class="source-line" style="margin-top:6px;">规则注释：为什么未申购新股先有「顶格市值」却无「发行价」？按沪深发行流程，招股意向书（约 T-5）先公布网上申购上限股数，顶格市值只按股数换算（沪市 1 万元/1,000 股、深市 5,000 元/500 股），与股价无关；发行价与市盈率需待机构询价结束（T-2/T-1）后公告。</div>
       </div>
 
       <div class="card">
@@ -714,17 +726,16 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">工具 A · T0 适配判定器（三红绿灯）</h2>
-            <p class="card-sub">先测你的底仓适不适合跑 T0，再决定要不要上车；不承诺增厚、不代开权限</p>
+            <h2 class="card-title">工具 A · T0 适配判定器（白盒算式 · 拒绝黑盒）</h2>
+            <p class="card-sub">每盏红绿灯都直接亮出底层数学公式与中间值，改任意参数都能看见为什么达标或为什么劝退</p>
           </div>
-          <span class="badge badge-up">62% → 95% 分水岭</span>
+          <span class="badge badge-blue">白盒透明公式</span>
         </div>
 
-        <div class="quick-pills" aria-label="快捷底仓 presets">
-          <button class="pill-btn" type="button" data-t0-cap="50">50 万底仓</button>
-          <button class="pill-btn active" type="button" data-t0-cap="100">100 万底仓</button>
-          <button class="pill-btn" type="button" data-t0-cap="300">300 万底仓</button>
-          <button class="pill-btn" type="button" data-t0-cap="500">500 万底仓</button>
+        <div class="quick-pills" aria-label="典型持仓场景对比">
+          <button class="pill-btn active" type="button" data-t0-scene="dividend">场景 1：低波银行/红利（1.1% · 劝退）</button>
+          <button class="pill-btn" type="button" data-t0-scene="concentrated">场景 2：单票过重（占比 40% · 预警）</button>
+          <button class="pill-btn" type="button" data-t0-scene="qualified">场景 3：高波分散达标（3.2% · 试跑）</button>
         </div>
 
         <div class="calc-grid">
@@ -734,20 +745,21 @@
           </div>
           <div class="field">
             <label for="t0SinglePct">单票授权占总仓位（%）</label>
-            <input id="t0SinglePct" type="number" inputmode="decimal" value="10" min="1" max="100" step="1" />
+            <input id="t0SinglePct" type="number" inputmode="decimal" value="15" min="1" max="100" step="1" />
           </div>
           <div class="field">
             <label for="t0Amp">底仓近 20 日振幅（%）</label>
-            <input id="t0Amp" type="number" inputmode="decimal" value="2.5" min="0.1" max="20" step="0.1" />
+            <input id="t0Amp" type="number" inputmode="decimal" value="1.1" min="0.1" max="20" step="0.1" />
           </div>
           <div class="field">
             <label for="t0Months">计划坚持运行（个月）</label>
-            <input id="t0Months" type="number" inputmode="numeric" value="3" min="1" max="36" step="1" />
+            <input id="t0Months" type="number" inputmode="numeric" value="2" min="1" max="36" step="1" />
           </div>
         </div>
 
         <div class="light-grid" id="t0LightsGrid"></div>
-        <div class="callout callout-green" id="t0VerdictBox" style="margin-bottom: 0;"></div>
+        <div class="callout callout-red" id="t0VerdictBox" style="margin-bottom: 0;"></div>
+        <div class="source-line">白盒口径说明：① 固定摩擦中值 0.17% = 双边万 3 佣金（0.06%）+ 卖方万 5 印花税（0.05%）+ 盘口滑点中值（0.06%）；② 算法日内有效捕获率按行业经验均值 15% 估算（非承诺值）；③ 单边压测按单次 5% 方向偏离测算总仓冲击；④ 交易日样本按 20 交易日/月折算。</div>
       </div>
 
       <div class="card">
@@ -1270,47 +1282,69 @@
         $("ntBoundaryNote").textContent = block.boundary_note || "";
       }
 
-      // ===== MODULE 4: T0 JUDGE + ATTRIBUTION =====
+      // ===== MODULE 4: T0 JUDGE (WHITE-BOX) + ATTRIBUTION =====
       function updateT0Judge() {
         const cap = Math.max(0, parseFloat($("t0Cap").value) || 0);
         const singlePct = Math.max(0, parseFloat($("t0SinglePct").value) || 0);
         const amp = Math.max(0, parseFloat($("t0Amp").value) || 0);
         const months = Math.max(0, parseFloat($("t0Months").value) || 0);
 
+        // White-box calculations
+        const frictionMid = 0.17; // 0.06% 万3双边 + 0.05% 卖方印花税 + 0.06% 滑点中值
+        const grossSpread = amp * 0.15; // 日内算法平均有效捕获率按 15% 测算
+        const netSpread = grossSpread - frictionMid;
         const passAmp = amp >= 2.0;
+
+        const impactPct = singlePct * 0.05; // 极端单边 5% 方向偏离压力测试
+        const impactYuan = Math.round(cap * 10000 * (impactPct / 100));
         const passSingle = singlePct > 0 && singlePct <= 10;
+
+        const sampleDays = Math.round(months * 20); // 20 交易日/月
         const passMonths = months >= 3;
+
         const passCount = (passAmp ? 1 : 0) + (passSingle ? 1 : 0) + (passMonths ? 1 : 0);
 
         $("t0LightsGrid").innerHTML = `
           <div class="light-card ${passAmp ? "pass" : "fail"}">
-            <div class="light-top"><span class="light-title"><span class="light-dot"></span>20 日振幅 ≥ 2%</span><span class="light-val num">${amp.toFixed(1)}% · ${passAmp ? "绿灯达标" : "红灯偏窄"}</span></div>
-            <p class="light-desc">${passAmp ? "日内弹性足以覆盖 0.15%–0.20% 单次回转摩擦。" : "波动过窄，净价差难盖过万3佣金+印花税摩擦。"}</p>
+            <div class="light-top"><span class="light-title"><span class="light-dot"></span>① 摩擦覆盖算式（≥ 2.0%）</span><span class="light-val num">${amp.toFixed(1)}% · ${passAmp ? "绿灯" : "红灯"}</span></div>
+            <div class="light-math num">
+              毛价差 = ${amp.toFixed(1)}% × 15%捕获 = ${grossSpread.toFixed(3)}%<br />
+              净空间 = ${grossSpread.toFixed(3)}% − 0.170%摩擦 = <strong>${netSpread >= 0 ? "+" : ""}${netSpread.toFixed(3)}%</strong>
+            </div>
+            <p class="light-desc">${passAmp ? "单次净空间留有正安全垫，足以覆盖万 3 佣金 + 万 5 印花税 + 滑点。" : "毛价差低于或逼近 0.17% 综合摩擦，高频回转大概率倒贴税费。"}</p>
           </div>
           <div class="light-card ${passSingle ? "pass" : "fail"}">
-            <div class="light-top"><span class="light-title"><span class="light-dot"></span>单票授权 ≤ 10%</span><span class="light-val num">${singlePct.toFixed(0)}% · ${passSingle ? "绿灯达标" : "红灯过重"}</span></div>
-            <p class="light-desc">${passSingle ? "单票风险可控，降低极端行情卖飞或接飞刀拖累。" : "单票占比过高，单边行情极易拖垮整体账户体验。"}</p>
+            <div class="light-top"><span class="light-title"><span class="light-dot"></span>② 单边冲击算式（≤ 10%）</span><span class="light-val num">${singlePct.toFixed(0)}% · ${passSingle ? "绿灯" : "红灯"}</span></div>
+            <div class="light-math num">
+              压测：单票单边偏离 5%<br />
+              总仓冲击 = ${singlePct.toFixed(0)}% × 5% = <strong>${impactPct.toFixed(2)}%</strong>（约 ¥${impactYuan.toLocaleString("zh-CN")}）
+            </div>
+            <p class="light-desc">${passSingle ? "单次极端偏离冲击 ≤ 0.50% 总仓位，1–2 个月增强即可消化。" : "单次失误即拖累总仓超 0.50%，极易一次卖飞吞掉数月 T0 增强。"}</p>
           </div>
           <div class="light-card ${passMonths ? "pass" : "fail"}">
-            <div class="light-top"><span class="light-title"><span class="light-dot"></span>坚持跑满 ≥ 3 个月</span><span class="light-val num">${months} 个月 · ${passMonths ? "绿灯达标" : "红灯过短"}</span></div>
-            <p class="light-desc">${passMonths ? "周期足够平滑短期行情扰动，发挥统计优势。" : "周期偏短，容易在阶段性回撤时中途离场。"}</p>
+            <div class="light-top"><span class="light-title"><span class="light-dot"></span>③ 样本收敛算式（≥ 3 个月）</span><span class="light-val num">${months} 个月 · ${passMonths ? "绿灯" : "红灯"}</span></div>
+            <div class="light-math num">
+              样本量 = ${months} 月 × 20 交易日 = <strong>${sampleDays} 交易日</strong><br />
+              统计收敛基准：≥ 60 交易日
+            </div>
+            <p class="light-desc">${passMonths ? "样本量达 60 交易日以上，能平滑短期风格扰动、兑现正期望。" : "样本量不足 60 交易日，随机波动方差大，易在短期回撤中放弃。"}</p>
           </div>
         `;
 
         const box = $("t0VerdictBox");
-        const capTip = cap < 50 ? `（注：当前输入底仓 ${cap} 万低于 50 万常规开通门槛，建议先按规则观望或补足规模）` : "";
+        const capTip = cap < 50 ? `（注：当前底仓 ${cap} 万低于 50 万常规门槛，建议先按规则观望）` : "";
         if (passCount === 3 && cap >= 50) {
           box.className = "callout callout-green";
-          box.innerHTML = `<strong>判定结论：适合小仓位试跑。</strong>三项硬变量全绿，参考行业统计分布，该状态下正收益比例可从 62% 跃升至 <strong>95%</strong>。建议在万 3 固定底线下严守 10% 单票上限、跑满 3 个月复盘（不承诺收益、不代开权限）。`;
+          box.innerHTML = `<strong>白盒判定：满足试跑条件（3/3 绿灯）。</strong>单次理论净空间 <strong>+${netSpread.toFixed(3)}%</strong>、单边极端冲击仅 <strong>${impactPct.toFixed(2)}%</strong>、样本 <strong>${sampleDays}</strong> 交易日。参考行业统计分布，该组合正收益比例参考 <strong>95%</strong>（不承诺收益、不代开权限）。`;
         } else if (passCount === 3 && cap < 50) {
           box.className = "callout callout-amber";
-          box.innerHTML = `<strong>判定结论：三变量达标，但底仓未满 50 万门槛。</strong>${capTip}`;
+          box.innerHTML = `<strong>白盒判定：三项算式达标，但底仓未满 50 万门槛。</strong>${capTip}`;
         } else if (passCount === 2) {
           box.className = "callout callout-amber";
-          box.innerHTML = `<strong>判定结论：暂不建议直接上量（仅 ${passCount}/3 绿灯）。</strong>缺少关键变量时正收益参考易回落至 <strong>62%</strong>，建议先调降单票比例或替换高振幅底仓后再跑。${capTip}`;
+          box.innerHTML = `<strong>白盒判定：暂不建议直接上量（仅 ${passCount}/3 绿灯）。</strong>当前存在明确短板（净空间 ${netSpread >= 0 ? "+" : ""}${netSpread.toFixed(3)}% / 单边冲击 ${impactPct.toFixed(2)}% / ${sampleDays} 交易日），行业统计正收益参考易回落至 <strong>62%</strong>，请先修正红灯项。${capTip}`;
         } else {
           box.className = "callout callout-red";
-          box.innerHTML = `<strong>判定结论：不适合跑 T0（劝退 · 仅 ${passCount}/3 绿灯）。</strong>在万 3 双边佣金 + 万 5 卖方印花税（0.11% 固定底线）及盘口滑点下，当前参数大概率沦为替券商打工，强烈建议暂不开跑。${capTip}`;
+          box.innerHTML = `<strong>白盒判定：明确劝退（仅 ${passCount}/3 绿灯）。</strong>按上述算式，单次净空间仅 <strong>${netSpread >= 0 ? "+" : ""}${netSpread.toFixed(3)}%</strong>、单边极端冲击 <strong>${impactPct.toFixed(2)}%</strong>，强行跑 T0 大概率沦为替券商交税费，强烈建议暂不开跑。${capTip}`;
         }
       }
 
@@ -1383,14 +1417,23 @@
       ["t0Cap", "t0SinglePct", "t0Amp", "t0Months"].forEach((id) => $(id).addEventListener("input", updateT0Judge));
       ["attrBase", "attrVol", "attrSlip"].forEach((id) => $(id).addEventListener("input", () => { csvOverride = null; updateT0Attribution(); }));
 
-      document.querySelectorAll("[data-t0-cap]").forEach((btn) => {
+      const T0_SCENES = {
+        dividend: { cap: 100, singlePct: 15, amp: 1.1, months: 2 },
+        concentrated: { cap: 100, singlePct: 40, amp: 2.8, months: 3 },
+        qualified: { cap: 100, singlePct: 8, amp: 3.2, months: 6 }
+      };
+      document.querySelectorAll("[data-t0-scene]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          document.querySelectorAll("[data-t0-cap]").forEach((b) => b.classList.remove("active"));
+          document.querySelectorAll("[data-t0-scene]").forEach((b) => b.classList.remove("active"));
           btn.classList.add("active");
-          const v = Number(btn.dataset.t0Cap);
-          $("t0Cap").value = v;
-          $("attrBase").value = v;
-          $("attrVol").value = v * 200;
+          const s = T0_SCENES[btn.dataset.t0Scene];
+          if (!s) return;
+          $("t0Cap").value = s.cap;
+          $("t0SinglePct").value = s.singlePct;
+          $("t0Amp").value = s.amp;
+          $("t0Months").value = s.months;
+          $("attrBase").value = s.cap;
+          $("attrVol").value = s.cap * 200;
           csvOverride = null;
           updateT0Judge();
           updateT0Attribution();
